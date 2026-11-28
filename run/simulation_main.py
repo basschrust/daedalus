@@ -39,6 +39,13 @@ from marketsim.scenarios.gpw import prepare as prepare_gpw
 from marketsim.scenarios.prepared_cache import PreparedDatasetCache
 from marketsim.scenarios.wig20 import prepare as prepare_wig20
 from marketsim.simulator import Simulator
+from marketsim.simulator.checkpoint import (
+    CheckpointError,
+    prepare_run_inputs,
+    resume_run,
+    run_days,
+    validate_checkpoint_serializable,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 INPUT_DIR = ROOT / "input"
@@ -356,7 +363,12 @@ def check_scenarios() -> bool:
     return not invalid
 
 
-def run_simulation(config_file: str, *, realism_enabled: bool = False) -> None:
+def run_simulation(
+    config_file: str,
+    *,
+    realism_enabled: bool = False,
+    stop_after_day: int | None = None,
+) -> None:
     config = load_config(config_file)
     _verify_simulation_config(config_file=config_file, config=config)
     if ensure_historical_input(config_file=config_file, scenario=config):
@@ -380,12 +392,17 @@ def run_simulation(config_file: str, *, realism_enabled: bool = False) -> None:
             f"Invalid simulation calendar in '{Path(config_file).name}': {exc}"
         ) from exc
 
+    if stop_after_day is not None and not 1 <= stop_after_day <= int(config["days"]):
+        raise ScenarioConfigurationError(f"--stop-after-day must be between 1 and {config['days']}")
+
     output_dir = create_run_directory()
     # Preserve the resolved configuration for inspection and reproducibility.
     with (output_dir / "market_structure.yaml").open("w", encoding="utf-8") as stream:
         yaml.safe_dump(config, stream, sort_keys=False, default_flow_style=False)
 
     config["output_dir"] = output_dir
+    if stop_after_day is not None:
+        prepare_run_inputs(config=config, input_dir=INPUT_DIR, run_dir=output_dir)
 
     sim_kwargs = kwargs_for(Simulator, config)
     sim_kwargs["historical_ohlcv_by_symbol"] = historical
@@ -408,16 +425,30 @@ def run_simulation(config_file: str, *, realism_enabled: bool = False) -> None:
             # The effective local calibration has its own immutable ID. Keep
             # the copied run configuration reproducible; leave input/ untouched.
             persisted = {key: value for key, value in config.items() if key != "output_dir"}
-            with (output_dir / "market_structure.yaml").open("w", encoding="utf-8") as stream:
-                yaml.safe_dump(persisted, stream, sort_keys=False, default_flow_style=False)
-        simulator.run()
-        if realism_report is not None:
+            if stop_after_day is not None:
+                prepare_run_inputs(config=persisted, input_dir=INPUT_DIR, run_dir=output_dir)
+            else:
+                with (output_dir / "market_structure.yaml").open("w", encoding="utf-8") as stream:
+                    yaml.safe_dump(persisted, stream, sort_keys=False, default_flow_style=False)
+        if stop_after_day is None:
+            simulator.run()
+            completed = True
+        else:
+            validate_checkpoint_serializable(simulator=simulator)
+            completed = run_days(simulator=simulator, stop_after_day=stop_after_day)
+        if completed and realism_report is not None:
             report = realism_report.generate(simulator, output_dir)
             print(f"Market realism report: {report['symbol'].nunique()} instruments analyzed")
     finally:
         close = getattr(simulator.repository, "close", None)
         if callable(close):
             close()
+
+    if not completed:
+        print(
+            f"Simulation paused; resume with: python -m run.simulation_main --continue {output_dir}"
+        )
+        return
 
     # Never open a second connection while DuckDB is still held by the simulator.
     if config.get("risk_greeks", {}).get("enabled", False):
@@ -466,10 +497,64 @@ def main(argv: list[str] | None = None) -> None:
         type=Path,
         help="Optional immutable Ikaros DuckDB snapshot (default: input/market_data/ikaros.duckdb)",
     )
+    parser.add_argument(
+        "--continue",
+        dest="continue_run",
+        type=Path,
+        help="Resume a paused EoD checkpoint inside an existing run directory",
+    )
+    parser.add_argument(
+        "--stop-after-day",
+        type=int,
+        help="Pause immediately after this 1-based EoD; resume in the same run directory",
+    )
+    parser.add_argument(
+        "--recover-checkpoint",
+        action="store_true",
+        help="On resume, DISCARD later DB changes and roll back to the checkpoint copy",
+    )
     args = parser.parse_args(argv)
 
+    if args.continue_run is not None:
+        continue_dir = args.continue_run
+        if not continue_dir.is_dir() and continue_dir.parent == Path("."):
+            continue_dir = ROOT / "output" / continue_dir
+        if (
+            args.config
+            or args.dataset
+            or args.prepare_only
+            or args.check_scenarios
+            or args.refresh_data
+            or args.ikaros_db is not None
+            or args.source != "duckdb"
+        ):
+            parser.error("--continue cannot be combined with a scenario or dataset selection")
+        try:
+            finished = resume_run(
+                run_dir=continue_dir,
+                stop_after_day=args.stop_after_day,
+                recover=args.recover_checkpoint,
+            )
+        except (CheckpointError, ValueError, OSError) as exc:
+            parser.exit(2, f"Checkpoint resume failed: {exc}\n")
+        if finished:
+            saved = continue_dir.resolve() / "market_structure.yaml"
+            if saved.is_file():
+                resolved = yaml.safe_load(saved.read_text(encoding="utf-8")) or {}
+                if (resolved.get("risk_greeks") or {}).get("enabled", False):
+                    plot_wig20_greeks_after_run(output_dir=continue_dir.resolve())
+        return
+    if args.recover_checkpoint:
+        parser.error("--recover-checkpoint requires --continue")
+
     if args.check_scenarios:
-        if args.config or args.dataset or args.prepare_only or args.refresh_data:
+        if (
+            args.config
+            or args.dataset
+            or args.prepare_only
+            or args.refresh_data
+            or args.stop_after_day is not None
+        ):
             parser.error("--check-scenarios cannot be combined with a simulation or dataset")
         try:
             success = check_scenarios()
@@ -483,6 +568,8 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("Specify either a YAML configuration or --dataset, not both")
     if args.prepare_only and not args.dataset:
         parser.error("--prepare-only requires --dataset")
+    if args.prepare_only and args.stop_after_day is not None:
+        parser.error("--stop-after-day cannot be combined with --prepare-only")
     if args.refresh_data and not args.dataset:
         parser.error("--refresh-data requires --dataset")
     if args.source == "duckdb" and args.refresh_data:
@@ -511,8 +598,20 @@ def main(argv: list[str] | None = None) -> None:
         realism_enabled = False
 
     try:
-        run_simulation(config_file, realism_enabled=realism_enabled)
-    except (ScenarioConfigurationError, ScenarioInputError, GreeksCalibrationSetupError) as exc:
+        if args.stop_after_day is None:
+            run_simulation(config_file, realism_enabled=realism_enabled)
+        else:
+            run_simulation(
+                config_file,
+                realism_enabled=realism_enabled,
+                stop_after_day=args.stop_after_day,
+            )
+    except (
+        ScenarioConfigurationError,
+        ScenarioInputError,
+        GreeksCalibrationSetupError,
+        CheckpointError,
+    ) as exc:
         parser.exit(2, f"Daedalus setup: {exc}\n")
 
 

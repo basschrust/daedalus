@@ -106,7 +106,10 @@ def _historical_reporting_if_enabled(*, db_path: Path, output_dir: Path) -> None
         raise ValueError("Invalid risk_backtesting settings in run configuration")
     if not settings.get("enabled", False):
         return
-    historical = load_historical_prices(config=config, config_dir=ROOT / "input")
+    # Checkpointed runs carry their own immutable historical input for portability.
+    local = db_path.parent / "inputs" / "historical_ohlcv.csv"
+    config_dir = db_path.parent if local.is_file() else ROOT / "input"
+    historical = load_historical_prices(config=config, config_dir=config_dir)
     write_post_run_backtests(
         db_path=db_path,
         output_dir=output_dir,
