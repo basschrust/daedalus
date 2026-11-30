@@ -10,7 +10,6 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 
-
 authors = [
     { name = "Andrzej Kuropatwinski" }
 ]
@@ -27,6 +26,8 @@ dependencies = [
     "duckdb>=1.5.5",
     "python-dotenv>=1.0",
     "arch>=7.0",
+    "six>=1.16.0",
+    "cloudpickle>=3.0",
 ]
 
 [project.optional-dependencies]
@@ -51,7 +52,7 @@ include = ["marketsim", "marketsim.*"]
 
 [tool.black]
 line-length = 100
-target-version = ["py312"]
+target-version = "py312"
 
 [tool.ruff]
 line-length = 100
@@ -59,16 +60,15 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = [
-    "E4",    # Import errors
-    "E7",    # Statement errors
-    "E9",    # Syntax errors
-    "F",     # Pyflakes: unused imports, variables, undefined names
-    "I",     # Import sorting (isort)
+    "E4",
+    "E7",
+    "E9",
+    "F",
+    "I",
 ]
 
 [tool.ruff.lint.isort]
 combine-as-imports = true
-
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

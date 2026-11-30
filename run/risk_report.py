@@ -1,4 +1,4 @@
-"""Offline VaR plots, Greeks and one-day Kupiec APL diagnostics from a simulation run.
+"""Offline VaR plots, Greeks and one-day Kupiec APL/HPL diagnostics.
 
 Usage:
     python -m run.risk_report
@@ -12,12 +12,14 @@ import argparse
 from pathlib import Path
 
 import duckdb
+import yaml
 
-from marketsim.database.risk_reporting_queries import (
+from marketsim.database.risk.risk_reporting_queries import (
     load_derivative_exposure,
     load_risk_report_data,
     load_wig20_greeks,
 )
+from marketsim.market.historical_prices import load_historical_prices
 from marketsim.plot.risk_report import (
     add_var_percent,
     agent_ranking_plot,
@@ -28,6 +30,7 @@ from marketsim.plot.risk_report import (
     group_summary,
     select_var,
 )
+from marketsim.risk.backtesting_runner import write_post_run_backtests
 from marketsim.risk.var_backtesting import kupiec_report, one_day_apl
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +42,81 @@ def latest_run_db(*, root: Path = ROOT) -> Path:
     if not candidates:
         raise FileNotFoundError("No output/run_*/daedalus.duckdb; use --run-dir")
     return candidates[0]
+
+
+def _risk_modes(db_path: Path) -> tuple[bool, bool] | None:
+    """Risk settings from the immutable configuration saved with this run."""
+    snapshot = db_path.parent / "market_structure.yaml"
+    if not snapshot.is_file():
+        return None
+    with snapshot.open(encoding="utf-8") as stream:
+        config = yaml.safe_load(stream)
+    if not isinstance(config, dict):
+        raise ValueError(f"Invalid saved run configuration: {snapshot}")
+
+    def enabled(section: str) -> bool:
+        settings = config.get(section)
+        if settings is None:
+            return False
+        if not isinstance(settings, dict) or not isinstance(settings.get("enabled", False), bool):
+            raise ValueError(f"Invalid {section} settings in {snapshot}")
+        return settings.get("enabled", False)
+
+    return enabled("risk_var"), enabled("risk_greeks")
+
+
+def _greeks_only_report(*, db_path: Path, output_dir: Path) -> list[Path]:
+    """Generate WIG20 option Greeks when VaR itself is not requested."""
+    greeks = load_wig20_greeks(db_path)
+    if greeks.empty:
+        reason = greeks.attrs.get("diagnostic", "no WIG20 option Greeks recorded")
+        print(f"Greeks: no plots ({reason}).")
+        return []
+    exposure = load_derivative_exposure(db_path)
+    option_agents = sorted(
+        exposure.loc[exposure["options_any_eod"] > 0, "agent_id"].astype(int).tolist()
+    )
+    greeks = greeks.loc[greeks["agent_id"].isin(option_agents)].copy()
+    if greeks.empty:
+        print("Greeks: no agents held WIG20 options at EoD; no plots.")
+        return []
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    greeks.to_csv(output_dir / "greeks_wig20.csv", index=False)
+    plots = greeks_evolution_plots(greeks, out=output_dir, agent_ids=option_agents)
+    print(f"Greeks: {len(plots)} WIG20 Delta/Gamma plots saved to {output_dir}.")
+    return plots
+
+
+def _historical_reporting_if_enabled(*, db_path: Path, output_dir: Path) -> None:
+    """Invoke the historical walk-forward model from the existing report command.
+
+    Read the run's saved configuration, not the current, possibly modified YAML.
+    Never fetch fresh Ikaros prices here: historical reports must be reproducible.
+    """
+    saved = db_path.parent / "market_structure.yaml"
+    if not saved.is_file():
+        return
+    with saved.open(encoding="utf-8") as stream:
+        config = yaml.safe_load(stream)
+    if not isinstance(config, dict):
+        raise ValueError(f"Invalid saved run configuration: {saved}")
+    settings = config.get("risk_backtesting") or {}
+    if not isinstance(settings, dict):
+        raise ValueError("Invalid risk_backtesting settings in run configuration")
+    if not settings.get("enabled", False):
+        return
+    # Checkpointed runs carry their own immutable historical input for portability.
+    local = db_path.parent / "inputs" / "historical_ohlcv.csv"
+    config_dir = db_path.parent if local.is_file() else ROOT / "input"
+    historical = load_historical_prices(config=config, config_dir=config_dir)
+    write_post_run_backtests(
+        db_path=db_path,
+        output_dir=output_dir,
+        historical=historical,
+        risk_config=config.get("risk_var") or {},
+        settings=settings,
+    )
 
 
 def generate_report(
@@ -54,6 +132,16 @@ def generate_report(
     """Read simulation only; save figures/CSVs under output_dir."""
     if horizon < 1 or not 0.5 < confidence < 1 or top_agents < 1 or max_ranked < 1:
         raise ValueError("Invalid horizon, confidence, top-agents or max-ranked value")
+
+    modes = _risk_modes(db_path)
+    if modes is not None and not modes[0]:
+        print("VaR: not enabled in this scenario; skipping VaR plots and Kupiec test.")
+        if modes[1]:
+            return _greeks_only_report(db_path=db_path, output_dir=output_dir)
+        print("Greeks: not enabled in this scenario; skipping Greeks plots.")
+        print("Risk report: nothing to generate.")
+        return []
+
     risk, equity = load_risk_report_data(db_path)
     exposure = load_derivative_exposure(db_path)
     greeks = load_wig20_greeks(db_path)
@@ -141,6 +229,7 @@ def generate_report(
         print(f"Kupiec one-day APL tests: {len(kupiec)}; LOW_POWER: {low}")
     print("CAUTION: Backtest uses realized equity P&L (APL), not frozen-book HPL.")
     print("A short run has very low power; no model validation is implied.")
+    _historical_reporting_if_enabled(db_path=db_path, output_dir=output_dir)
     return images
 
 
