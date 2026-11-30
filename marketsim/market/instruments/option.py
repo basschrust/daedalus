@@ -7,6 +7,7 @@ from pathlib import Path
 import pandas as pd
 from typing_extensions import TYPE_CHECKING
 
+from marketsim.database.risk.volatility_reporting import record_option_pricing_volatility
 from marketsim.market.instruments.security import Security
 from marketsim.market.price import Price
 from marketsim.market.valuation_libs.BlackScholes import BSCall, BSPut
@@ -129,9 +130,11 @@ class Option(Security):
         source = getattr(self, "volatility_source", "fixed")
         fallback = getattr(self, "volatility_fallback", getattr(self, "volatility", 0.157))
         if source == "fixed":
+            self.volatility_fallback_used = False
             return fallback
         closes = self._underlying_historical_closes()
         if closes.empty:
+            self.volatility_fallback_used = True
             return fallback
         dates = (
             getattr(self, "simulation_dates", None)
@@ -168,6 +171,7 @@ class Option(Security):
             lookback_sessions=getattr(self, "volatility_lookback_sessions", 60),
             min_returns=getattr(self, "volatility_min_returns", 20),
         )
+        self.volatility_fallback_used = estimated is None
         return fallback if estimated is None else estimated
 
     def calculate_greeks(self):
@@ -397,6 +401,47 @@ class Option(Security):
                 # Option fixtures that omit the optional volatility policy.
                 if hasattr(self, "volatility_source"):
                     self.volatility = self._historical_volatility(as_of_day=self.current_day)
+                    # Snapshot the model input used for this day's option opening
+                    # mark. All WIG20 strikes share an underlying, but recording
+                    # option IDs keeps configuration variants auditable.
+                    calendar = getattr(self, "simulation_dates", None)
+                    if self.current_day > 0 and calendar is not None:
+                        as_of_date = pd.Timestamp(calendar[self.current_day - 1]).date()
+                    else:
+                        history = self._underlying_historical_closes()
+                        if calendar is not None and len(calendar):
+                            cutoff = pd.Timestamp(calendar[0]).normalize()
+                            history = history.loc[history.index < cutoff]
+                        as_of_date = history.index[-1].date() if not history.empty else None
+                    source = self.volatility_source
+                    # Lightweight market fixtures may use a mock repository.
+                    # Production DuckDB/Snowflake repositories hold a real
+                    # connection in their instance state.
+                    if "connection" in vars(self.repository):
+                        record_option_pricing_volatility(
+                            repository=self.repository,
+                            day=self.current_day,
+                            asset_id=self.asset_id,
+                            underlying_id=self.underlying.asset_id,
+                            underlying_symbol=(
+                                getattr(self.underlying, "symbol", None)
+                                or getattr(self.underlying, "short_name", None)
+                                or getattr(self.underlying, "name", "")
+                            ),
+                            as_of_date=as_of_date,
+                            source=source,
+                            status=(
+                                "fixed"
+                                if source == "fixed"
+                                else "fallback"
+                                if self.volatility_fallback_used
+                                else "historical"
+                            ),
+                            lookback_sessions=self.volatility_lookback_sessions,
+                            min_returns=self.volatility_min_returns,
+                            annualization_days=248,
+                            annual_sigma=self.volatility,
+                        )
                 theoretical_price = self.get_theoretical_price()
                 # The opening candle already uses this theoretical mark. Keep
                 # the market's reference/mark in sync so agents and portfolio

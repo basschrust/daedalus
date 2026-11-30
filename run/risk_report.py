@@ -30,6 +30,7 @@ from marketsim.plot.risk_report import (
     group_summary,
     select_var,
 )
+from marketsim.plot.volatility_report import write_volatility_report
 from marketsim.risk.backtesting_runner import write_post_run_backtests
 from marketsim.risk.var_backtesting import kupiec_report, one_day_apl
 
@@ -193,10 +194,17 @@ def generate_report(
     if modes is not None and not modes[0]:
         print("VaR: not enabled in this scenario; skipping VaR plots and Kupiec test.")
         if modes[1]:
-            return _greeks_only_report(db_path=db_path, output_dir=output_dir)
-        print("Greeks: not enabled in this scenario; skipping Greeks plots.")
-        print("Risk report: nothing to generate.")
-        return []
+            plots = _greeks_only_report(db_path=db_path, output_dir=output_dir)
+        else:
+            print("Greeks: not enabled in this scenario; skipping Greeks plots.")
+            plots = []
+        volatility_plot = write_volatility_report(db_path=db_path, output_dir=output_dir)
+        if volatility_plot is not None:
+            plots.append(volatility_plot)
+            print(f"Volatility history: {volatility_plot}")
+        elif not plots:
+            print("Risk report: nothing to generate.")
+        return plots
 
     risk, equity = load_risk_report_data(db_path)
     exposure = load_derivative_exposure(db_path)
@@ -270,6 +278,10 @@ def generate_report(
         if low:
             print(f"Backtesting note: {low}/{len(kupiec)} Kupiec APL series have low power.")
     historical_done = _historical_reporting_if_enabled(db_path=db_path, output_dir=output_dir)
+    volatility_plot = write_volatility_report(db_path=db_path, output_dir=output_dir)
+    if volatility_plot is not None:
+        images.append(volatility_plot)
+        print(f"Volatility history: {volatility_plot}")
     _print_completion_summary(
         output_dir=output_dir,
         methods=set(risk["method"].dropna().astype(str)),
