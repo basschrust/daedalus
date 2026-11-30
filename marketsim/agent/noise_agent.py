@@ -9,6 +9,7 @@ import numpy as np
 
 from marketsim.agent.agent import Agent
 from marketsim.agent.helpers.fundamental_signal import fundamental_reference
+from marketsim.agent.helpers.option_liquidity import option_otm_distance, otm_penalty
 from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
@@ -53,6 +54,9 @@ class NoiseAgent(Agent):
             "volume_activity_sensitivity": 0.40,
             "volume_activity_min_multiplier": 0.35,
             "volume_activity_max_multiplier": 2.5,
+            "option_otm_threshold": 0.75,
+            "option_otm_activity_strength": 0.0,
+            "option_otm_size_strength": 0.0,
         }
         self.configuration = default_configuration | (
             configuration if configuration is not None else {}
@@ -87,6 +91,19 @@ class NoiseAgent(Agent):
 
             orders = []
             activity = self.lam
+            otm_distance = 0.0
+            if market.instrument_class == "option":
+                active_otm_policy = (
+                    float(self.configuration["option_otm_activity_strength"]) > 0
+                    or float(self.configuration["option_otm_size_strength"]) > 0
+                )
+                if active_otm_policy:
+                    otm_distance = option_otm_distance(market)
+                activity /= otm_penalty(
+                    otm_distance,
+                    threshold=float(self.configuration["option_otm_threshold"]),
+                    strength=float(self.configuration["option_otm_activity_strength"]),
+                )
             if market.instrument_class == "future":
                 activity *= float(self.configuration["future_lam_multiplier"])
             # The shared daily volume regime changes participation as well
@@ -131,6 +148,14 @@ class NoiseAgent(Agent):
                     max_quantity=self.q_max,
                 )
 
+            if market.instrument_class == "option" and quantity > 0:
+                size_penalty = otm_penalty(
+                    otm_distance,
+                    threshold=float(self.configuration["option_otm_threshold"]),
+                    strength=float(self.configuration["option_otm_size_strength"]),
+                )
+                quantity = max(1, int(quantity / size_penalty))
+
             if quantity <= 0:
                 continue
 
@@ -154,6 +179,10 @@ class NoiseAgent(Agent):
 
             if market.instrument_class == "future":
                 reference = float(market.calculate_theoretical_value())
+            elif market.instrument_class == "option":
+                # Don't anchor today's options order flow to the final trade
+                # of the historical cutoff day or a stale previous EoD.
+                reference = float(market.get_theoretical_price())
             else:
                 reference = fundamental_reference(self, market, reference)
 

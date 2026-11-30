@@ -91,6 +91,11 @@ noise_wide:
   number: 8
   config:
     lam: 0.2
+    # As OTM log-moneyness exceeds 0.75 maturity-adjusted sigma,
+    # speculative order arrival frequency and depth fall smoothly.
+    option_otm_threshold: 0.75
+    option_otm_activity_strength: 1.2
+    option_otm_size_strength: 0.8
     mean_volume: 250
     mean_spread: 4.0
     validity_period: 20
@@ -140,13 +145,22 @@ option_market_makers:
   markets: ALL
   config:
     K: 3
-    xi: 0.1
-    omega: 0.1
+    xi: 0.01
+    omega: 0.02
     rebalance_period: 5
     volume: 2
     volume_fraction: 0.05
     q_max: 300
     option_inventory_fraction: 1.0
+    # Allow small exploratory quotes when Ikaros lists the option but
+    # shows zero historical executions. Stock/future limits are unchanged.
+    option_quote_untraded: true
+    option_untraded_inventory_limit: 30
+    option_untraded_daily_volume_limit: 60
+    # Quoted spread widens and resting size declines for deep OTM options.
+    option_otm_threshold: 0.75
+    option_otm_spread_strength: 1.5
+    option_otm_size_strength: 0.8
 momentum_fast:
   agent_class: MomentumAgent
   instrument_classes:

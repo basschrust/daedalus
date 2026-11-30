@@ -689,6 +689,9 @@ class Simulator:
             self.repository.get_execution_volumes_by_group(),
             output_dir=Path(self.output_dir) / "execution_volumes",
             labels_map=labels_map,
+            filename_stems={
+                asset_id: market.candle_plot_stem() for asset_id, market in self.markets.items()
+            },
             include_asset_ids=[
                 asset_id
                 for asset_id, market in self.markets.items()

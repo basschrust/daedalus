@@ -12,8 +12,7 @@ from marketsim.market.valuation_libs.BlackScholes import BSCall, BSPut
 from marketsim.plot.candle import plot_candlestick_derivative
 
 if TYPE_CHECKING:
-    from database.connectors.duckdb_storage import Repository
-
+    from marketsim.database.connectors.duckdb_storage import Repository
     from marketsim.market.fourheap import MatchedOrder
 
 
@@ -151,106 +150,86 @@ class Option(Security):
                     price_row["theoretical"] = put_option.get("price", 100)
 
     def get_theoretical_history(self) -> pd.Series | None:
-        """Historical and simulated EOD Black-Scholes theoretical prices."""
+        """Black-Scholes values on every available underlying-market session.
+
+        Historical option trades are deliberately not consulted: an option can be
+        untraded while its theoretical value is still defined by the underlying
+        close, contract parameters, and remaining trading time. On simulation
+        dates we retain the theoretical EoD values already recorded by the run.
+        """
         if self.simulation_dates is None:
             return None
 
         simulation_dates = pd.DatetimeIndex(pd.to_datetime(self.simulation_dates)).normalize()
-
         if simulation_dates.empty:
             return None
+        if simulation_dates.has_duplicates:
+            raise ValueError("Duplicate simulation dates in option theoretical history")
 
-        # 1. Historical theoretical prices from underlying closing prices.
-        historical_values = {}
-
-        option_history = self.historical_ohlcv
+        start_date = simulation_dates.min()
+        historical_values: dict[pd.Timestamp, float] = {}
         underlying_history = getattr(self.underlying, "historical_ohlcv", None)
 
-        if (
-            isinstance(option_history, pd.DataFrame)
-            and not option_history.empty
-            and isinstance(underlying_history, pd.DataFrame)
-            and not underlying_history.empty
-        ):
-            option_dates = pd.DatetimeIndex(
-                pd.to_datetime(
-                    option_history["date"]
-                    if "date" in option_history.columns
-                    else option_history.index
-                )
-            ).normalize()
-
+        if isinstance(underlying_history, pd.DataFrame) and not underlying_history.empty:
             underlying = underlying_history.copy()
             if "date" in underlying.columns:
                 underlying = underlying.set_index("date")
+            if "close" not in underlying.columns:
+                raise ValueError("Underlying historical OHLCV missing close column")
 
             underlying.index = pd.DatetimeIndex(pd.to_datetime(underlying.index)).normalize()
+            underlying = underlying.loc[underlying.index < start_date].sort_index()
+            if underlying.index.has_duplicates:
+                raise ValueError("Duplicate underlying dates in option theoretical history")
 
-            underlying = underlying.sort_index()
-            historical_dates = (
-                option_dates[option_dates < simulation_dates[0]].sort_values().unique()
+            # Time to expiry is measured in trading sessions, not option trades.
+            # This also includes sessions when the option did not trade at all.
+            dates = underlying.index
+            model = (
+                BSCall
+                if self.option_side.upper() == "CALL"
+                else BSPut
+                if self.option_side.upper() == "PUT"
+                else None
             )
+            if model is None:
+                raise ValueError(f"Unknown option side: {self.option_side}")
 
-            # One additional trading session into the past means
-            # one additional day until option expiration.
-            for i, dt in enumerate(historical_dates):
-                if dt not in underlying.index:
+            for i, dt in enumerate(dates):
+                spot = pd.to_numeric(underlying.at[dt, "close"], errors="coerce")
+                if pd.isna(spot) or not 0 < float(spot) < float("inf"):
                     continue
-
-                spot = pd.to_numeric(underlying.loc[dt, "close"], errors="coerce")
-
-                if pd.isna(spot) or float(spot) <= 0:
-                    continue
-
-                days_before_start = len(historical_dates) - i
-                remaining = self.expiration + days_before_start
-
-                model = (
-                    BSCall
-                    if self.option_side.upper() == "CALL"
-                    else BSPut
-                    if self.option_side.upper() == "PUT"
-                    else None
-                )
-                if model is None:
-                    raise ValueError(f"Unknown option side: {self.option_side}")
-
-                result = model(
+                remaining = self.expiration + len(dates) - i
+                theoretical = model(
                     S=float(spot),
                     K=float(self.strike),
                     r=self.r,
                     volatility=self.volatility,
-                    Time=remaining / 248.0,
+                    Time=max(0, remaining) / 248.0,
                     d=0.0,
-                )
-                historical_values[dt] = float(result["price"])
+                )["price"]
+                historical_values[dt] = float(theoretical)
 
         historical = pd.Series(historical_values, dtype=float, name="theoretical")
 
-        # 2. Existing simulated theoretical prices from repository.
+        # Preserve the simulation's actual recorded EoD model marks; this change
+        # intentionally does not alter option valuation or market trading logic.
         eod = self.repository.get_eod_prices(asset_id=self.asset_id)
-
         simulated = pd.Series(dtype=float, name="theoretical")
-
         if eod is not None and not eod.empty and {"day", "theoretical"}.issubset(eod.columns):
             values = eod[["day", "theoretical"]].copy()
             values["theoretical"] = pd.to_numeric(values["theoretical"], errors="coerce")
             values = values.dropna(subset=["theoretical"])
-
             days = values["day"].astype(int).to_numpy()
-
             if ((days < 0) | (days >= len(simulation_dates))).any():
                 raise ValueError("Option EOD day outside simulation calendar")
-
             simulated = pd.Series(
                 values["theoretical"].to_numpy(dtype=float),
                 index=simulation_dates.take(days),
                 name="theoretical",
             )
 
-        # 3. Return one continuous date-indexed series.
         combined = pd.concat([historical, simulated]).sort_index()
-
         return combined if not combined.empty else None
 
     def roll_traded_prices(self, current_time: int) -> None:
@@ -317,6 +296,11 @@ class Option(Security):
 
             if self.eod_status == "open":
                 theoretical_price = self.get_theoretical_price()
+                # The opening candle already uses this theoretical mark. Keep
+                # the market's reference/mark in sync so agents and portfolio
+                # valuation do not revert to the pre-simulation cutoff price.
+                # This is an indicative opening MARK, not a recorded execution.
+                self.last_traded_price = Price(theoretical_price)
                 self.traded_prices = {
                     0: {
                         "open": Price(theoretical_price),

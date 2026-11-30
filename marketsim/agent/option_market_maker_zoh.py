@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from marketsim.agent.agent import Agent
 from marketsim.agent.helpers.mm_instrument_limits import InstrumentLimitMixin, historical_volume
+from marketsim.agent.helpers.option_liquidity import option_otm_distance, otm_penalty
 from marketsim.market import FXRateProvider, Price, Security
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
@@ -41,6 +42,9 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
             "q_max": 3000,
             "rebalance_by": "time",
             "rebalance_volume": 70,
+            "option_otm_threshold": 0.75,
+            "option_otm_spread_strength": 0.0,
+            "option_otm_size_strength": 0.0,
         }
         final_configuration = default_configuration | (
             configuration if configuration is not None else {}
@@ -159,18 +163,37 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
                 estimate = Price(option_market.get_theoretical_price())
 
                 self.logger.info(f"Last traded price: {estimate}")
+                threshold = float(self.configuration["option_otm_threshold"])
+                active_otm_policy = (
+                    float(self.configuration["option_otm_spread_strength"]) > 0
+                    or float(self.configuration["option_otm_size_strength"]) > 0
+                )
+                distance = option_otm_distance(option_market) if active_otm_policy else 0.0
+                spread_penalty = otm_penalty(
+                    distance,
+                    threshold=threshold,
+                    strength=float(self.configuration["option_otm_spread_strength"]),
+                )
+                size_penalty = otm_penalty(
+                    distance,
+                    threshold=threshold,
+                    strength=float(self.configuration["option_otm_size_strength"]),
+                )
                 HALF = Decimal("0.5")
-                st = estimate + HALF * self.omega
-                bt = estimate - HALF * self.omega
+                # Spread and depth respond to standardized OTM distance.
+                # The spread is an absolute premium spread, not a percentage of
+                # an option premium which can approach zero far OTM.
+                width = self.omega * Decimal(str(spread_penalty))
+                st = estimate + HALF * width
+                bt = estimate - HALF * width
                 if best_bid is not None and math.isfinite(float(best_bid)):
                     st = max(st, Price(best_bid))
                 if best_ask is not None and math.isfinite(float(best_ask)):
                     bt = min(bt, Price(best_ask))
 
                 self.logger.info(f"Setting basic spread to: {bt}, {st}")
-                buy_volume, sell_volume = self.limited_quote_sizes(
-                    option_id, self.volume_by_asset[option_id], self.K
-                )
+                desired = max(1, int(self.volume_by_asset[option_id] / size_penalty))
+                buy_volume, sell_volume = self.limited_quote_sizes(option_id, desired, self.K)
                 # TODO: adjust the spread for position rebalancing
                 # if abs(self.position) > self.q_max/2:
                 #     if self.position > 0:
