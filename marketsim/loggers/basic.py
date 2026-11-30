@@ -10,14 +10,15 @@ if TYPE_CHECKING:
     from marketsim.agent.agent import Agent
     from marketsim.market.instruments.security import Security
 
-# Keep reference to the real console
+# Keep reference to the real console for explicit simulation progress output.
+# Importing the logger must never change stdout for unrelated CLI commands.
 terminal = sys.stdout
 
-# remove printing to console
+# Remove the default Loguru console handler; run-specific file handlers are
+# configured explicitly in setup_logger/setup_subject_logger below.
 logger.remove()
 
 
-# One file per each run:
 def setup_logger(
     config, output_dir, subject: str = "market", subject_id: int | None = None
 ) -> None:
@@ -46,7 +47,6 @@ def setup_logger(
             ),
         )
     else:
-        # so to the main
         logger.add(
             sink=output_dir / "main.log",
             format="{elapsed} | {message}",
@@ -104,6 +104,8 @@ def setup_agent_logger(*, agent: Agent, output_dir: Path | str = "tmp"):
 
 
 class StreamToLogger:
+    """Optional explicit adapter; never installed globally during module import."""
+
     def write(self, log):
         log = log.strip()
         if log:
@@ -111,8 +113,3 @@ class StreamToLogger:
 
     def flush(self):
         pass
-
-
-sys.stdout = StreamToLogger()
-# unhash if you want the errors be shown in the log, not console:
-# sys.stderr = StreamToLogger()
