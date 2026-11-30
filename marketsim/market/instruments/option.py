@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 
@@ -9,10 +10,12 @@ from typing_extensions import TYPE_CHECKING
 from marketsim.market.instruments.security import Security
 from marketsim.market.price import Price
 from marketsim.market.valuation_libs.BlackScholes import BSCall, BSPut
+from marketsim.market.valuation_libs.historical_volatility import annualized_historical_volatility
 from marketsim.plot.candle import plot_candlestick_derivative
 
 if TYPE_CHECKING:
-    from marketsim.database.connectors.duckdb_storage import Repository
+    from database.connectors.duckdb_storage import Repository
+
     from marketsim.market.fourheap import MatchedOrder
 
 
@@ -69,7 +72,23 @@ class Option(Security):
         self.option_side = derivatives_config["option_side"]  # CALL/PUT
         self.option_type = derivatives_config.get("option_type", "European")
         self.r = 0  # the risk-free financing rate
-        self.volatility = 0.157  # annualized volatility of the underlying security
+        # Volatility is a market-data assumption, not a constant option attribute.
+        # A future volatility-surface provider can replace this estimator.
+        self.volatility_source = derivatives_config.get("volatility_source", "historical")
+        if self.volatility_source not in {"historical", "fixed"}:
+            raise ValueError(f"Unsupported option volatility_source: {self.volatility_source}")
+        self.volatility_fallback = float(derivatives_config.get("volatility", 0.157))
+        if not math.isfinite(self.volatility_fallback) or self.volatility_fallback <= 0:
+            raise ValueError("Option fallback volatility must be positive and finite")
+        self.volatility_lookback_sessions = int(
+            derivatives_config.get("volatility_lookback_sessions", 60)
+        )
+        self.volatility_min_returns = int(derivatives_config.get("volatility_min_returns", 20))
+        if not 2 <= self.volatility_min_returns <= self.volatility_lookback_sessions:
+            raise ValueError("Invalid option historical volatility window/minimum")
+        self.volatility = self._historical_volatility(
+            as_of_day=0, simulation_dates=simulation_dates
+        )
         if short_name is None:
             self.short_name = f"{self.option_side} {self.underlying.short_name} {self.strike}"
         else:
@@ -87,6 +106,69 @@ class Option(Security):
             historical_ohlcv=historical_ohlcv,
             simulation_dates=simulation_dates,
         )
+
+    def _underlying_historical_closes(self) -> pd.Series:
+        """Historical closes from the underlying, never option trade history."""
+        frame = getattr(self.underlying, "historical_ohlcv", None)
+        if not isinstance(frame, pd.DataFrame) or frame.empty or "close" not in frame:
+            return pd.Series(dtype=float)
+        closes = frame["close"].copy()
+        if "date" in frame.columns:
+            closes.index = pd.to_datetime(frame["date"])
+        else:
+            closes.index = pd.to_datetime(closes.index)
+        closes.index = pd.DatetimeIndex(closes.index).normalize()
+        if closes.index.has_duplicates:
+            raise ValueError("Duplicate underlying sessions for option volatility")
+        return closes.sort_index()
+
+    def _historical_volatility(self, *, as_of_day: int, simulation_dates=None) -> float:
+        """Trailing realized sigma using only sessions strictly before simulation day."""
+        # Legacy callers/tests may construct an Option without invoking __init__.
+        # Such objects have only the original `volatility` field. Preserve it.
+        source = getattr(self, "volatility_source", "fixed")
+        fallback = getattr(self, "volatility_fallback", getattr(self, "volatility", 0.157))
+        if source == "fixed":
+            return fallback
+        closes = self._underlying_historical_closes()
+        if closes.empty:
+            return fallback
+        dates = (
+            getattr(self, "simulation_dates", None)
+            if simulation_dates is None
+            else simulation_dates
+        )
+        if dates is not None and len(dates):
+            start = pd.Timestamp(dates[0]).normalize()
+            closes = closes.loc[closes.index < start]
+        if as_of_day > 0:
+            # Index EoD closes are stored separately from tradable securities.
+            if getattr(self.underlying, "instrument_class", None) == "index":
+                eod = self.repository.get_eod_index_values(index_id=self.underlying.asset_id)
+            else:
+                eod = self.repository.get_eod_prices(asset_id=self.underlying.asset_id)
+            if (
+                isinstance(eod, pd.DataFrame)
+                and not eod.empty
+                and {"day", "close"} <= set(eod.columns)
+            ):
+                values = eod.loc[pd.to_numeric(eod["day"], errors="coerce") < as_of_day]
+                values = values.loc[pd.to_numeric(values["day"], errors="coerce") >= 0]
+                if dates is not None and len(dates) and not values.empty:
+                    day_numbers = values["day"].astype(int).to_numpy()
+                    if (day_numbers >= len(dates)).any() or values["day"].duplicated().any():
+                        raise ValueError("Invalid underlying EoD sessions for option volatility")
+                    updated = pd.Series(
+                        values["close"].to_numpy(),
+                        index=pd.DatetimeIndex(pd.to_datetime(dates)).normalize().take(day_numbers),
+                    )
+                    closes = pd.concat([closes, updated]).sort_index()
+        estimated = annualized_historical_volatility(
+            closes=closes,
+            lookback_sessions=getattr(self, "volatility_lookback_sessions", 60),
+            min_returns=getattr(self, "volatility_min_returns", 20),
+        )
+        return fallback if estimated is None else estimated
 
     def calculate_greeks(self):
         pass
@@ -200,11 +282,27 @@ class Option(Security):
                 if pd.isna(spot) or not 0 < float(spot) < float("inf"):
                     continue
                 remaining = self.expiration + len(dates) - i
+                # Minimal legacy option fixtures expose `volatility` alone.
+                # They retain their explicit fixed sigma; initialized options
+                # normally use rolling history with point-in-time calibration.
+                source = getattr(self, "volatility_source", "fixed")
+                fallback = getattr(self, "volatility_fallback", getattr(self, "volatility", 0.157))
+                historical_sigma = None
+                if source == "historical":
+                    historical_sigma = annualized_historical_volatility(
+                        closes=underlying.loc[underlying.index <= dt, "close"],
+                        lookback_sessions=getattr(self, "volatility_lookback_sessions", 60),
+                        min_returns=getattr(self, "volatility_min_returns", 20),
+                    )
                 theoretical = model(
                     S=float(spot),
                     K=float(self.strike),
                     r=self.r,
-                    volatility=self.volatility,
+                    volatility=(
+                        fallback
+                        if source == "fixed" or historical_sigma is None
+                        else historical_sigma
+                    ),
                     Time=max(0, remaining) / 248.0,
                     d=0.0,
                 )["price"]
@@ -295,6 +393,10 @@ class Option(Security):
             super().sod()
 
             if self.eod_status == "open":
+                # The opening-mark path is also exercised by lightweight
+                # Option fixtures that omit the optional volatility policy.
+                if hasattr(self, "volatility_source"):
+                    self.volatility = self._historical_volatility(as_of_day=self.current_day)
                 theoretical_price = self.get_theoretical_price()
                 # The opening candle already uses this theoretical mark. Keep
                 # the market's reference/mark in sync so agents and portfolio

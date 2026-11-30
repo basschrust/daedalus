@@ -1029,3 +1029,6 @@ class Repository:
 
     def save_eod_greek_results(self, day, calibration_id, options, agents) -> None:
         persist_eod_greek_results(self, day, calibration_id, options, agents)
+
+    def close(self) -> None:
+        self.connection.close()
