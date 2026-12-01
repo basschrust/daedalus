@@ -464,10 +464,12 @@ def run_simulation(
     sim_kwargs["market_realism_report"] = realism_report
 
     print(f"Historical series loaded: {len(historical)} instruments")
-    print(
-        f"Simulation calendar: {len(simulation_dates)} sessions, "
-        f"{simulation_dates[0]} to {simulation_dates[-1]}"
-    )
+
+    if simulation_dates is not None and len(simulation_dates) > 0:
+        print(
+            f"Simulation calendar: {len(simulation_dates)} sessions, "
+            f"{simulation_dates[0]} to {simulation_dates[-1]}"
+        )
     print("Output directory:", output_dir)
 
     simulator = DailyCalibratedSimulator(risk_var=config.get("risk_var"), **sim_kwargs)
