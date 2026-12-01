@@ -30,6 +30,7 @@ from marketsim.plot.risk_report import (
     group_summary,
     select_var,
 )
+from marketsim.plot.spot_shock_report import write_spot_shock_report
 from marketsim.plot.volatility_report import write_volatility_report
 from marketsim.risk.backtesting_runner import write_post_run_backtests
 from marketsim.risk.var_backtesting import kupiec_report, one_day_apl
@@ -198,6 +199,10 @@ def generate_report(
         else:
             print("Greeks: not enabled in this scenario; skipping Greeks plots.")
             plots = []
+        scenario_plots = write_spot_shock_report(db_path=db_path, output_dir=output_dir)
+        plots.extend(scenario_plots)
+        if scenario_plots:
+            print(f"  WIG20 shocked/shadow gamma: {len(scenario_plots)} charts")
         volatility_plot = write_volatility_report(db_path=db_path, output_dir=output_dir)
         if volatility_plot is not None:
             plots.append(volatility_plot)
@@ -278,6 +283,10 @@ def generate_report(
         if low:
             print(f"Backtesting note: {low}/{len(kupiec)} Kupiec APL series have low power.")
     historical_done = _historical_reporting_if_enabled(db_path=db_path, output_dir=output_dir)
+    scenario_plots = write_spot_shock_report(db_path=db_path, output_dir=output_dir)
+    images.extend(scenario_plots)
+    if scenario_plots:
+        print(f"  WIG20 shocked/shadow gamma: {len(scenario_plots)} charts")
     volatility_plot = write_volatility_report(db_path=db_path, output_dir=output_dir)
     if volatility_plot is not None:
         images.append(volatility_plot)
