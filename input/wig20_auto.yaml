@@ -27,15 +27,15 @@ agents:
     agent_class: IndexFuturesArbitrageAgent
     number: 5
     config:
-      entry_threshold: 0.0015
-      exit_threshold: 0.0004
-      order_quantity: 25
-      max_order_quantity: 100
+      entry_threshold: 0.0006
+      exit_threshold: 0.0002
+      order_quantity: 5
+      max_order_quantity: 25
       max_position: 500
       max_gross_exposure_pln: 100000000
       volume_aggression: 8.0
       max_stock_order_quantity: 10000
-      validity_period: 1
+      validity_period: 2
       initial_cash:
         PLN: 100000000
   noise_tight:
@@ -58,11 +58,6 @@ agents:
       volume_basis: notional
       initial_cash:
         PLN: 30000000
-      future_lam_multiplier: 1.5
-      future_mean_contracts: 75
-      future_max_order_contracts: 180
-      future_max_position_contracts: 1800
-      future_max_daily_contracts: 2500
       stock_coverage_fraction: 0.3
       min_noise_agents_per_stock: 3
       stock_volume_coverage_scale: 1.0
@@ -84,11 +79,6 @@ agents:
       volume_basis: notional
       initial_cash:
         PLN: 30000000
-      future_lam_multiplier: 1.8
-      future_mean_contracts: 100
-      future_max_order_contracts: 240
-      future_max_position_contracts: 2400
-      future_max_daily_contracts: 3500
       stock_coverage_fraction: 0.3
       min_noise_agents_per_stock: 3
       stock_volume_coverage_scale: 1.0
@@ -110,11 +100,6 @@ agents:
       volume_basis: notional
       initial_cash:
         PLN: 30000000
-      future_lam_multiplier: 2.0
-      future_mean_contracts: 130
-      future_max_order_contracts: 300
-      future_max_position_contracts: 3000
-      future_max_daily_contracts: 4500
       min_noise_agents_per_stock: 3
       stock_coverage_fraction: 0.3
       stock_volume_coverage_scale: 1.0

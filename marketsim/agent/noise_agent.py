@@ -77,7 +77,14 @@ class NoiseAgent(Agent):
         self.mean_spread = self.configuration["mean_spread"]
         self.withdraw_old = self.configuration["withdraw_old"]
         self.validity_period = self.configuration["validity_period"]
+        # Only explicit YAML limits should override historical futures calibration.
+        self.future_explicit_limits = set(configuration or {})
         self.future_daily_volume: dict[int, int] = {}
+        self.future_historical_volume = {
+            asset_id: historical_volume(market)
+            for asset_id, market in self.markets.items()
+            if market.instrument_class == "future"
+        }
         self.option_daily_orders: dict[int, int] = {}
         self.option_historical_volume = {
             asset_id: historical_volume(market)
@@ -175,14 +182,57 @@ class NoiseAgent(Agent):
             elif market.instrument_class == "future":
                 mean_contracts = float(self.configuration["future_mean_contracts"])
                 max_order = int(self.configuration["future_max_order_contracts"])
+                daily_limit = int(self.configuration["future_max_daily_contracts"])
+                daily = self.future_historical_volume.get(asset_id)
+                fraction = self.configuration.get("volume_fraction")
+                if daily is not None and fraction is not None:
+                    # The existing fraction is a GROUP share of observed volume.
+                    # Divide the daily contracts deterministically among its agents.
+                    fraction = float(fraction)
+                    if not math.isfinite(fraction) or not 0 < fraction <= 1:
+                        raise ValueError("Invalid futures volume_fraction")
+                    members = sorted(
+                        {self.agent_id}
+                        | {
+                            agent.agent_id
+                            for agent in getattr(market, "agents", {}).values()
+                            if agent.group == self.group
+                        }
+                    )
+                    group_budget = int(daily * fraction)
+                    slot = members.index(self.agent_id)
+                    allowance = group_budget // len(members) + int(
+                        slot < group_budget % len(members)
+                    )
+                    daily_limit = allowance
+                    if "future_max_daily_contracts" in self.future_explicit_limits:
+                        daily_limit = min(
+                            daily_limit, int(self.configuration["future_max_daily_contracts"])
+                        )
+                    # Match order sizes to the *actual* arrival rate, rather
+                    # than keeping the 1.5-contract synthetic-market fallback.
+                    arrivals = (self.sim_time or 40) * max(activity, 1e-9)
+                    calibrated_mean = allowance / arrivals
+                    mean_contracts = (
+                        min(mean_contracts, calibrated_mean)
+                        if "future_mean_contracts" in self.future_explicit_limits
+                        else calibrated_mean
+                    )
+                    if "future_max_order_contracts" not in self.future_explicit_limits:
+                        max_order = max(max_order, math.ceil(3 * mean_contracts))
                 quantity = min(int(np.random.poisson(mean_contracts)), max_order)
                 position = int(self.futures_position.get(asset_id, 0))
                 max_position = int(self.configuration["future_max_position_contracts"])
+                if (
+                    daily is not None
+                    and fraction is not None
+                    and "future_max_position_contracts" not in self.future_explicit_limits
+                ):
+                    max_position = max(max_position, 2 * max_order)
                 if side == BUY:
                     quantity = min(quantity, max(0, max_position - position))
                 else:
                     quantity = min(quantity, max(0, max_position + position))
-                daily_limit = int(self.configuration["future_max_daily_contracts"])
                 used = self.future_daily_volume.get(asset_id, 0)
                 quantity = min(quantity, max(0, daily_limit - used))
             else:
