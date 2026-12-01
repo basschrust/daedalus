@@ -33,9 +33,7 @@ from marketsim.database.ikaros.ikaros_local import (
 )
 from marketsim.database.ikaros.ikaros_queries import connect
 from marketsim.database.prepared_snapshot_restore import restore_historical_csv
-from marketsim.database.risk.risk_reporting_queries import load_wig20_greeks
 from marketsim.market.historical_prices import load_historical_prices, load_simulation_dates
-from marketsim.plot.risk_report import greeks_evolution_plots
 from marketsim.risk.calibration_sync import (
     GreeksCalibrationSetupError,
     sync_greeks_calibration,
@@ -53,6 +51,7 @@ from marketsim.simulator.checkpoint import (
     run_days,
     validate_checkpoint_serializable,
 )
+from run.reporting import report_after_completion
 
 ROOT = Path(__file__).resolve().parents[1]
 INPUT_DIR = ROOT / "input"
@@ -223,31 +222,6 @@ def prepare_dataset(
         print(f"Prepared GPW: {prepared_path}; cutoff={cutoff}; markets={detail}")
 
     return generated_file, realism_enabled
-
-
-def plot_wig20_greeks_after_run(*, output_dir: Path) -> list[Path]:
-    """Create WIG20 Delta/Gamma plots after the simulation DB is closed."""
-    db = output_dir / "daedalus.duckdb"
-    if not db.is_file():
-        print("WIG20 Greeks plots: no local DuckDB for this run")
-        return []
-
-    try:
-        values = load_wig20_greeks(db)
-    except (ValueError, OSError, duckdb.Error) as exc:
-        print(f"WIG20 Greeks plots skipped: {exc}")
-        return []
-    if values.empty:
-        print(f"WIG20 Greeks plots: {values.attrs.get('diagnostic', 'no EoD option Greeks')}")
-        return []
-
-    report_dir = output_dir / "risk_report"
-    report_dir.mkdir(parents=True, exist_ok=True)
-    values.to_csv(report_dir / "greeks_wig20.csv", index=False)
-    agent_ids = sorted(values.agent_id.astype(int).unique().tolist())
-    images = greeks_evolution_plots(values, out=report_dir, agent_ids=agent_ids)
-    print(f"WIG20 Greeks plots: {len(images)} charts in {report_dir}")
-    return images
 
 
 class ScenarioInputError(Exception):
@@ -464,7 +438,6 @@ def run_simulation(
     sim_kwargs["market_realism_report"] = realism_report
 
     print(f"Historical series loaded: {len(historical)} instruments")
-
     if simulation_dates is not None and len(simulation_dates) > 0:
         print(
             f"Simulation calendar: {len(simulation_dates)} sessions, "
@@ -505,11 +478,9 @@ def run_simulation(
         )
         return
 
-    # Never open a second connection while DuckDB is still held by the simulator.
-    if config.get("risk_greeks", {}).get("enabled", False):
-        plot_wig20_greeks_after_run(output_dir=output_dir)
-    elif any(m.instrument_class == "option" for m in simulator.markets.values()):
-        print("Greeks plots skipped: risk_greeks is disabled for this scenario")
+    # This is deliberately post-run: reporting owns its own read-only database
+    # connection and must never overlap the simulator's writable connection.
+    report_after_completion(run_dir=output_dir)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -593,11 +564,8 @@ def main(argv: list[str] | None = None) -> None:
         except (CheckpointError, ValueError, OSError) as exc:
             parser.exit(2, f"Checkpoint resume failed: {exc}\n")
         if finished:
-            saved = continue_dir.resolve() / "market_structure.yaml"
-            if saved.is_file():
-                resolved = yaml.safe_load(saved.read_text(encoding="utf-8")) or {}
-                if (resolved.get("risk_greeks") or {}).get("enabled", False):
-                    plot_wig20_greeks_after_run(output_dir=continue_dir.resolve())
+            # resume_run has returned after releasing its database resources.
+            report_after_completion(run_dir=continue_dir.resolve())
         return
     if args.recover_checkpoint:
         parser.error("--recover-checkpoint requires --continue")
