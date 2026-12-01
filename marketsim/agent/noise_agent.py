@@ -13,6 +13,7 @@ from marketsim.agent.helpers.option_liquidity import option_otm_distance, otm_pe
 from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
+from marketsim.market.historical_volume import historical_volume
 from marketsim.market.instruments.security import Security
 from marketsim.market.price import Price
 
@@ -77,6 +78,12 @@ class NoiseAgent(Agent):
         self.withdraw_old = self.configuration["withdraw_old"]
         self.validity_period = self.configuration["validity_period"]
         self.future_daily_volume: dict[int, int] = {}
+        self.option_daily_orders: dict[int, int] = {}
+        self.option_historical_volume = {
+            asset_id: historical_volume(market)
+            for asset_id, market in self.markets.items()
+            if market.instrument_class == "option"
+        }
 
     def get_id(self) -> int:
         return self.agent_id
@@ -128,7 +135,44 @@ class NoiseAgent(Agent):
 
             side = random.choice([BUY, SELL])
 
-            if market.instrument_class == "future":
+            if market.instrument_class == "option":
+                # No market history (e.g. a synthetic scenario): allow a single
+                # exploratory contract, never a stock-sized fallback order.
+                daily = self.option_historical_volume.get(asset_id)
+                if daily is None:
+                    quantity = min(1, self.q_max)
+                else:
+                    # A zero-volume observation is evidence of no trading.
+                    # Share the existing volume_fraction across group members.
+                    fraction = float(self.configuration.get("volume_fraction", 0.0))
+                    if not math.isfinite(fraction) or not 0 <= fraction <= 1:
+                        raise ValueError("Invalid option volume_fraction")
+                    peers = max(
+                        1, sum(agent.group == self.group for agent in market.agents.values())
+                    )
+                    budget = daily * fraction / peers
+                    if budget <= 0:
+                        continue
+                    daily_limit = math.ceil(budget)
+                    remaining = daily_limit - self.option_daily_orders.get(asset_id, 0)
+                    if remaining <= 0:
+                        continue
+                    # Apportion the historical-volume budget across expected
+                    # arrivals; position and submitted volume share this cap.
+                    expected_orders = (self.sim_time or 40) * self.lam
+                    if expected_orders <= 0:
+                        continue
+                    quantity = min(
+                        int(np.random.poisson(budget / expected_orders)),
+                        remaining,
+                        self.q_max,
+                    )
+                    position = int(self.position.get(asset_id, 0))
+                    if side == BUY:
+                        quantity = min(quantity, max(0, daily_limit - position))
+                    else:
+                        quantity = min(quantity, max(0, daily_limit + position))
+            elif market.instrument_class == "future":
                 mean_contracts = float(self.configuration["future_mean_contracts"])
                 max_order = int(self.configuration["future_max_order_contracts"])
                 quantity = min(int(np.random.poisson(mean_contracts)), max_order)
@@ -219,6 +263,10 @@ class NoiseAgent(Agent):
                 self.future_daily_volume[asset_id] = (
                     self.future_daily_volume.get(asset_id, 0) + quantity
                 )
+            elif market.instrument_class == "option":
+                self.option_daily_orders[asset_id] = (
+                    self.option_daily_orders.get(asset_id, 0) + quantity
+                )
 
     def __str__(self) -> str:
         return f"Noise_{self.agent_id}"
@@ -234,6 +282,7 @@ class NoiseAgent(Agent):
     def sod(self):
         super().sod()
         self.future_daily_volume.clear()
+        self.option_daily_orders.clear()
 
     def get_order_volume_multiplier(self, asset_id: int) -> float:
         market = self.markets[asset_id]

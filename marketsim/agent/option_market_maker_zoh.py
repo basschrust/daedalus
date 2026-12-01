@@ -183,7 +183,38 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
                 # Spread and depth respond to standardized OTM distance.
                 # The spread is an absolute premium spread, not a percentage of
                 # an option premium which can approach zero far OTM.
-                width = self.omega * Decimal(str(spread_penalty))
+                # Option spreads reflect the premium and its exposure to one
+                # quote interval of underlying volatility, not stock amplitude.
+                spot = float(option_market.underlying.last_traded_price)
+                sigma = float(option_market.volatility)
+                years = max(0, option_market.expiration - self.current_day) / 252
+                greek_model = BSCall if option_market.option_side == "CALL" else BSPut
+                delta = float(
+                    greek_model(
+                        S=spot,
+                        K=option_market.strike,
+                        r=option_market.r,
+                        volatility=sigma,
+                        Time=years,
+                        d=0.0,
+                    )["delta"]
+                )
+                premium_risk = (
+                    0.08
+                    * abs(delta)
+                    * spot
+                    * sigma
+                    * math.sqrt(self.rebalance_period / (max(1, self.sim_time or 40) * 252))
+                )
+                width = Decimal(
+                    str(
+                        max(
+                            float(self.omega),
+                            0.02 * float(estimate),
+                            premium_risk,
+                        )
+                    )
+                ) * Decimal(str(spread_penalty))
                 st = estimate + HALF * width
                 bt = estimate - HALF * width
                 if best_bid is not None and math.isfinite(float(best_bid)):
@@ -193,7 +224,17 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
 
                 self.logger.info(f"Setting basic spread to: {bt}, {st}")
                 desired = max(1, int(self.volume_by_asset[option_id] / size_penalty))
-                buy_volume, sell_volume = self.limited_quote_sizes(option_id, desired, self.K)
+                available = max(
+                    0,
+                    self.daily_volume_limit_by_asset[option_id]
+                    - self.daily_executed_volume_by_asset[option_id],
+                )
+                # Sparse books need one useful top-of-book quote, not three
+                # levels whose integer-division sizes collapse to zero.
+                levels = 1 if available < 4 * self.K else self.K
+                if levels == 1:
+                    desired = max(desired, available // 2)
+                buy_volume, sell_volume = self.limited_quote_sizes(option_id, desired, levels)
                 # TODO: adjust the spread for position rebalancing
                 # if abs(self.position) > self.q_max/2:
                 #     if self.position > 0:
@@ -217,7 +258,7 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
 
                 self.logger.info(f"Basic spread (option market) adjusted to: {bt}, {st}")
 
-                for k in range(self.K):
+                for k in range(levels):
                     price_bid = Price(bt - (k + 1) * self.xi)
                     if price_bid > 0 and buy_volume > 0:
                         orders.append(
