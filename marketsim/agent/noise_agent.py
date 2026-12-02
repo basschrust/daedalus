@@ -22,6 +22,14 @@ if TYPE_CHECKING:
     from database.connectors.duckdb_storage import Repository
 
 
+# WIG20 futures turnover is principally a liquidity problem: historical-volume
+# shares that work for equities do not yield enough futures order flow.
+# This factor applies only to futures with observed historical volume.  It is
+# deliberately internal, keeping the scenario YAML unchanged.
+_FUTURES_PARTICIPATION_FACTOR = 6.0
+_FUTURES_ACTIVITY_FACTOR = 3.0
+
+
 class NoiseAgent(Agent):
     """
     Noise agent - aware only of last traded price and his own position (but this also only roughly)
@@ -124,6 +132,13 @@ class NoiseAgent(Agent):
                 )
             if market.instrument_class == "future":
                 activity *= float(self.configuration["future_lam_multiplier"])
+                if (
+                    self.future_historical_volume.get(asset_id) is not None
+                    and "future_lam_multiplier" not in self.future_explicit_limits
+                ):
+                    # Increase real-market futures arrivals without changing
+                    # the public default or explicit synthetic-market settings.
+                    activity *= _FUTURES_ACTIVITY_FACTOR
             # The shared daily volume regime changes participation as well
             # as order size. Order-size scaling remains in Agent.get_order_mean_volume.
             regime = getattr(self, "volume_regime", None)
@@ -203,7 +218,15 @@ class NoiseAgent(Agent):
                             if agent.group == self.group
                         }
                     )
-                    group_budget = int(daily * fraction)
+                    # Futures require deeper two-sided noise flow than the
+                    # equity participation share alone provides.  Preserve
+                    # group-level sharing and explicit per-agent limits.
+                    participation = fraction
+                    if "future_lam_multiplier" not in self.future_explicit_limits:
+                        # Automatic liquidity recovery only: callers opting
+                        # into explicit futures activity retain legacy budgets.
+                        participation = min(1.0, fraction * _FUTURES_PARTICIPATION_FACTOR)
+                    group_budget = int(daily * participation)
                     slot = members.index(self.agent_id)
                     allowance = group_budget // len(members) + int(
                         slot < group_budget % len(members)
@@ -309,6 +332,23 @@ class NoiseAgent(Agent):
             max_offset = reference * max_deviation
             offset = max(-max_offset, min(max_offset, raw_offset))
             price = reference + offset
+            if (
+                market.instrument_class == "future"
+                and self.future_historical_volume.get(asset_id) is not None
+                and offset_std > 0
+                and "future_lam_multiplier" not in self.future_explicit_limits
+                and random.random() < 0.25
+            ):
+                # A minority of noise orders take available liquidity.  The
+                # opposite quote must be reasonably close to fair value; the
+                # rest remain passive and continue providing book depth.
+                opposing = best_ask if side == BUY else best_bid
+                if (
+                    opposing is not None
+                    and opposing > 0
+                    and abs(opposing - reference) <= max_offset
+                ):
+                    price = max(price, opposing) if side == BUY else min(price, opposing)
             if not math.isfinite(price) or price <= 0:
                 continue
 

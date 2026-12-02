@@ -54,11 +54,21 @@ class RelativeMomentumAgent(Agent):
             output_dir=output_dir,
             fx_rate_provider=fx_rate_provider,
         )
+        lookback = int(config["lookback_sessions"])
+        portfolio_size = int(config["portfolio_size"])
+        # Distinct but persistent selection horizons and portfolio breadth.
+        # Shorter horizons stay within the available historical calibration.
+        if group.lower() == "relative_momentum":
+            horizons = (0.50, 0.65, 0.85, 1.00)
+            breadths = (0.80, 1.00, 1.20, 1.00)
+            profile = self.agent_id % len(horizons)
+            lookback = max(1, round(lookback * horizons[profile]))
+            portfolio_size = max(1, round(portfolio_size * breadths[profile]))
         self.settings = MomentumSettings(
-            lookback_sessions=int(config["lookback_sessions"]),
+            lookback_sessions=lookback,
             turnover_sessions=int(config["turnover_sessions"]),
             min_median_turnover=float(config["min_median_turnover"]),
-            portfolio_size=int(config["portfolio_size"]),
+            portfolio_size=portfolio_size,
         )
         self.rebalance_sessions = int(config["rebalance_sessions"])
         if self.rebalance_sessions < 1:
