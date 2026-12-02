@@ -781,6 +781,11 @@ class Agent(ABC):
             self.logger.info(f"eod_portfolio_value_df: {eod_portfolio_value_df.head()}")
             self.repository.save_eod_portfolio_value(eod_portfolio_value_df=eod_portfolio_value_df)
 
+            # Persist performance only after EoD equity and positions are committed.
+            from marketsim.database.risk.performance_store import record_performance
+
+            record_performance(self, day=self.current_day - 1)
+
             self.logger.info(
                 f"EoD agent {self.agent_id} procedure of day: {self.current_day - 1} completed."
             )
