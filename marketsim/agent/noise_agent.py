@@ -9,14 +9,25 @@ import numpy as np
 
 from marketsim.agent.agent import Agent
 from marketsim.agent.helpers.fundamental_signal import fundamental_reference
+from marketsim.agent.helpers.option_liquidity import option_otm_distance, otm_penalty
 from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
+from marketsim.market.historical_volume import historical_volume
 from marketsim.market.instruments.security import Security
 from marketsim.market.price import Price
+from marketsim.market.private_values.private_values import PrivateValues
 
 if TYPE_CHECKING:
     from database.connectors.duckdb_storage import Repository
+
+
+# WIG20 futures turnover is principally a liquidity problem: historical-volume
+# shares that work for equities do not yield enough futures order flow.
+# This factor applies only to futures with observed historical volume.  It is
+# deliberately internal, keeping the scenario YAML unchanged.
+_FUTURES_PARTICIPATION_FACTOR = 6.0
+_FUTURES_ACTIVITY_FACTOR = 3.0
 
 
 class NoiseAgent(Agent):
@@ -53,6 +64,9 @@ class NoiseAgent(Agent):
             "volume_activity_sensitivity": 0.40,
             "volume_activity_min_multiplier": 0.35,
             "volume_activity_max_multiplier": 2.5,
+            "option_otm_threshold": 0.75,
+            "option_otm_activity_strength": 0.0,
+            "option_otm_size_strength": 0.0,
         }
         self.configuration = default_configuration | (
             configuration if configuration is not None else {}
@@ -72,7 +86,23 @@ class NoiseAgent(Agent):
         self.mean_spread = self.configuration["mean_spread"]
         self.withdraw_old = self.configuration["withdraw_old"]
         self.validity_period = self.configuration["validity_period"]
+        # Dimensionless private marginal values; historical order-price dispersion
+        # converts them into the price units of each stock. One offset per asset.
+        self.private_values = PrivateValues(q_max=max(1, int(self.q_max)), val_var=1.0)
+        # Only explicit YAML limits should override historical futures calibration.
+        self.future_explicit_limits = set(configuration or {})
         self.future_daily_volume: dict[int, int] = {}
+        self.future_historical_volume = {
+            asset_id: historical_volume(market)
+            for asset_id, market in self.markets.items()
+            if market.instrument_class == "future"
+        }
+        self.option_daily_orders: dict[int, int] = {}
+        self.option_historical_volume = {
+            asset_id: historical_volume(market)
+            for asset_id, market in self.markets.items()
+            if market.instrument_class == "option"
+        }
 
     def get_id(self) -> int:
         return self.agent_id
@@ -87,8 +117,28 @@ class NoiseAgent(Agent):
 
             orders = []
             activity = self.lam
+            otm_distance = 0.0
+            if market.instrument_class == "option":
+                active_otm_policy = (
+                    float(self.configuration["option_otm_activity_strength"]) > 0
+                    or float(self.configuration["option_otm_size_strength"]) > 0
+                )
+                if active_otm_policy:
+                    otm_distance = option_otm_distance(market)
+                activity /= otm_penalty(
+                    otm_distance,
+                    threshold=float(self.configuration["option_otm_threshold"]),
+                    strength=float(self.configuration["option_otm_activity_strength"]),
+                )
             if market.instrument_class == "future":
                 activity *= float(self.configuration["future_lam_multiplier"])
+                if (
+                    self.future_historical_volume.get(asset_id) is not None
+                    and "future_lam_multiplier" not in self.future_explicit_limits
+                ):
+                    # Increase real-market futures arrivals without changing
+                    # the public default or explicit synthetic-market settings.
+                    activity *= _FUTURES_ACTIVITY_FACTOR
             # The shared daily volume regime changes participation as well
             # as order size. Order-size scaling remains in Agent.get_order_mean_volume.
             regime = getattr(self, "volume_regime", None)
@@ -111,17 +161,105 @@ class NoiseAgent(Agent):
 
             side = random.choice([BUY, SELL])
 
-            if market.instrument_class == "future":
+            if market.instrument_class == "option":
+                # No market history (e.g. a synthetic scenario): allow a single
+                # exploratory contract, never a stock-sized fallback order.
+                daily = self.option_historical_volume.get(asset_id)
+                if daily is None:
+                    quantity = min(1, self.q_max)
+                else:
+                    # A zero-volume observation is evidence of no trading.
+                    # Share the existing volume_fraction across group members.
+                    fraction = float(self.configuration.get("volume_fraction", 0.0))
+                    if not math.isfinite(fraction) or not 0 <= fraction <= 1:
+                        raise ValueError("Invalid option volume_fraction")
+                    peers = max(
+                        1, sum(agent.group == self.group for agent in market.agents.values())
+                    )
+                    budget = daily * fraction / peers
+                    if budget <= 0:
+                        continue
+                    daily_limit = math.ceil(budget)
+                    remaining = daily_limit - self.option_daily_orders.get(asset_id, 0)
+                    if remaining <= 0:
+                        continue
+                    # Apportion the historical-volume budget across expected
+                    # arrivals; position and submitted volume share this cap.
+                    expected_orders = (self.sim_time or 40) * self.lam
+                    if expected_orders <= 0:
+                        continue
+                    quantity = min(
+                        int(np.random.poisson(budget / expected_orders)),
+                        remaining,
+                        self.q_max,
+                    )
+                    position = int(self.position.get(asset_id, 0))
+                    if side == BUY:
+                        quantity = min(quantity, max(0, daily_limit - position))
+                    else:
+                        quantity = min(quantity, max(0, daily_limit + position))
+            elif market.instrument_class == "future":
                 mean_contracts = float(self.configuration["future_mean_contracts"])
                 max_order = int(self.configuration["future_max_order_contracts"])
+                daily_limit = int(self.configuration["future_max_daily_contracts"])
+                daily = self.future_historical_volume.get(asset_id)
+                fraction = self.configuration.get("volume_fraction")
+                if daily is not None and fraction is not None:
+                    # The existing fraction is a GROUP share of observed volume.
+                    # Divide the daily contracts deterministically among its agents.
+                    fraction = float(fraction)
+                    if not math.isfinite(fraction) or not 0 < fraction <= 1:
+                        raise ValueError("Invalid futures volume_fraction")
+                    members = sorted(
+                        {self.agent_id}
+                        | {
+                            agent.agent_id
+                            for agent in getattr(market, "agents", {}).values()
+                            if agent.group == self.group
+                        }
+                    )
+                    # Futures require deeper two-sided noise flow than the
+                    # equity participation share alone provides.  Preserve
+                    # group-level sharing and explicit per-agent limits.
+                    participation = fraction
+                    if "future_lam_multiplier" not in self.future_explicit_limits:
+                        # Automatic liquidity recovery only: callers opting
+                        # into explicit futures activity retain legacy budgets.
+                        participation = min(1.0, fraction * _FUTURES_PARTICIPATION_FACTOR)
+                    group_budget = int(daily * participation)
+                    slot = members.index(self.agent_id)
+                    allowance = group_budget // len(members) + int(
+                        slot < group_budget % len(members)
+                    )
+                    daily_limit = allowance
+                    if "future_max_daily_contracts" in self.future_explicit_limits:
+                        daily_limit = min(
+                            daily_limit, int(self.configuration["future_max_daily_contracts"])
+                        )
+                    # Match order sizes to the *actual* arrival rate, rather
+                    # than keeping the 1.5-contract synthetic-market fallback.
+                    arrivals = (self.sim_time or 40) * max(activity, 1e-9)
+                    calibrated_mean = allowance / arrivals
+                    mean_contracts = (
+                        min(mean_contracts, calibrated_mean)
+                        if "future_mean_contracts" in self.future_explicit_limits
+                        else calibrated_mean
+                    )
+                    if "future_max_order_contracts" not in self.future_explicit_limits:
+                        max_order = max(max_order, math.ceil(3 * mean_contracts))
                 quantity = min(int(np.random.poisson(mean_contracts)), max_order)
                 position = int(self.futures_position.get(asset_id, 0))
                 max_position = int(self.configuration["future_max_position_contracts"])
+                if (
+                    daily is not None
+                    and fraction is not None
+                    and "future_max_position_contracts" not in self.future_explicit_limits
+                ):
+                    max_position = max(max_position, 2 * max_order)
                 if side == BUY:
                     quantity = min(quantity, max(0, max_position - position))
                 else:
                     quantity = min(quantity, max(0, max_position + position))
-                daily_limit = int(self.configuration["future_max_daily_contracts"])
                 used = self.future_daily_volume.get(asset_id, 0)
                 quantity = min(quantity, max(0, daily_limit - used))
             else:
@@ -130,6 +268,14 @@ class NoiseAgent(Agent):
                     fallback=self.mean_volume,
                     max_quantity=self.q_max,
                 )
+
+            if market.instrument_class == "option" and quantity > 0:
+                size_penalty = otm_penalty(
+                    otm_distance,
+                    threshold=float(self.configuration["option_otm_threshold"]),
+                    strength=float(self.configuration["option_otm_size_strength"]),
+                )
+                quantity = max(1, int(quantity / size_penalty))
 
             if quantity <= 0:
                 continue
@@ -154,6 +300,10 @@ class NoiseAgent(Agent):
 
             if market.instrument_class == "future":
                 reference = float(market.calculate_theoretical_value())
+            elif market.instrument_class == "option":
+                # Don't anchor today's options order flow to the final trade
+                # of the historical cutoff day or a stale previous EoD.
+                reference = float(market.get_theoretical_price())
             else:
                 reference = fundamental_reference(self, market, reference)
 
@@ -165,12 +315,40 @@ class NoiseAgent(Agent):
                 fallback=float(self.mean_spread),
             )
             raw_offset = float(np.random.normal(loc=0.0, scale=max(0.0, offset_std)))
+            if market.instrument_class == "stock" and offset_std > 0:
+                # Evaluate the entire proposed order at the actual filled inventory.
+                # Inventory aversion is monotone, while the persistent private
+                # valuation offset is known only to this agent.
+                private_value = self.private_values.value_for_order(
+                    position=int(self.position.get(asset_id, 0)),
+                    order_type=side,
+                    quantity=quantity,
+                    asset_id=asset_id,
+                )
+                raw_offset += private_value * offset_std
             max_deviation = float(self.configuration.get("max_price_deviation", 0.02))
             if not math.isfinite(max_deviation) or max_deviation < 0:
                 raise ValueError("max_price_deviation must be finite and non-negative")
             max_offset = reference * max_deviation
             offset = max(-max_offset, min(max_offset, raw_offset))
             price = reference + offset
+            if (
+                market.instrument_class == "future"
+                and self.future_historical_volume.get(asset_id) is not None
+                and offset_std > 0
+                and "future_lam_multiplier" not in self.future_explicit_limits
+                and random.random() < 0.25
+            ):
+                # A minority of noise orders take available liquidity.  The
+                # opposite quote must be reasonably close to fair value; the
+                # rest remain passive and continue providing book depth.
+                opposing = best_ask if side == BUY else best_bid
+                if (
+                    opposing is not None
+                    and opposing > 0
+                    and abs(opposing - reference) <= max_offset
+                ):
+                    price = max(price, opposing) if side == BUY else min(price, opposing)
             if not math.isfinite(price) or price <= 0:
                 continue
 
@@ -190,6 +368,10 @@ class NoiseAgent(Agent):
                 self.future_daily_volume[asset_id] = (
                     self.future_daily_volume.get(asset_id, 0) + quantity
                 )
+            elif market.instrument_class == "option":
+                self.option_daily_orders[asset_id] = (
+                    self.option_daily_orders.get(asset_id, 0) + quantity
+                )
 
     def __str__(self) -> str:
         return f"Noise_{self.agent_id}"
@@ -205,6 +387,7 @@ class NoiseAgent(Agent):
     def sod(self):
         super().sod()
         self.future_daily_volume.clear()
+        self.option_daily_orders.clear()
 
     def get_order_volume_multiplier(self, asset_id: int) -> float:
         market = self.markets[asset_id]

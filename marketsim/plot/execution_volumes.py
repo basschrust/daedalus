@@ -19,10 +19,13 @@ def plot_execution_volumes_by_asset(
     output_dir: str | Path,
     labels_map: dict[int, str] | None = None,
     include_asset_ids: list[int] | None = None,
+    filename_stems: dict[int, str] | None = None,
 ) -> list[Path]:
     """Write one stacked paired-bar chart per asset, across all simulation days.
 
     One bar per BUY/SELL for each agent group. Dark = waited, light = arrived.
+    `filename_stems` should be market.candle_plot_stem() per asset ID,
+    so this report uses the same canonical instrument stem as candlesticks.
     """
     if volumes.empty and not include_asset_ids:
         return []
@@ -53,6 +56,7 @@ def plot_execution_volumes_by_asset(
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     labels_map = labels_map or {}
+    filename_stems = filename_stems or {}
     palette = {
         (1, "waited"): "#1556A6",
         (1, "arrived"): "#9AC8F5",
@@ -121,9 +125,16 @@ def plot_execution_volumes_by_asset(
         ax.set_axisbelow(True)
         ax.legend(ncol=2)
         fig.tight_layout()
-        asset_name = str(labels_map.get(int(asset_id), f"asset_{asset_id}"))
-        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", asset_name).strip("._")
-        path = output_dir / f"market_{asset_id}_{safe_name}_execution_volumes.png"
+        if asset_id in filename_stems:
+            stem = filename_stems[asset_id]
+            if not isinstance(stem, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", stem):
+                raise ValueError(f"Invalid candle plot stem for asset {asset_id}: {stem!r}")
+        else:
+            # Legacy standalone calls still work without access to market objects.
+            asset_name = str(labels_map.get(int(asset_id), f"asset_{asset_id}"))
+            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", asset_name).strip("._")
+            stem = f"market_{asset_id}_{safe_name}"
+        path = output_dir / f"{stem}_execution_volumes.png"
         fig.savefig(path, dpi=150)
         plt.close(fig)
         result.append(path)

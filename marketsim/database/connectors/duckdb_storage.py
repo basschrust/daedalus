@@ -89,6 +89,11 @@ class Repository:
             mm_daily_volume_limit BIGINT, mm_blocked_quote_calls BIGINT
         )""")
 
+        self.connection.execute("""CREATE TABLE IF NOT EXISTS eod_derivative_open_interest (
+            day INTEGER, asset_id INTEGER, instrument_class VARCHAR,
+            open_interest BIGINT, long_contracts BIGINT, short_contracts BIGINT
+        )""")
+
         ###### static tables - per simulation  ################
 
         # securities
@@ -565,6 +570,23 @@ class Repository:
 
         self.connection.unregister("futures_value_df")
 
+    def save_eod_derivative_open_interest(self, rows: list[dict]) -> None:
+        if not rows:
+            return
+        columns = (
+            "day",
+            "asset_id",
+            "instrument_class",
+            "open_interest",
+            "long_contracts",
+            "short_contracts",
+        )
+        self.connection.executemany(
+            f"INSERT INTO eod_derivative_open_interest ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)})",
+            [tuple(row[column] for column in columns) for row in rows],
+        )
+
     def save_eod_instrument_liquidity(self, rows: list[dict]) -> None:
         if not rows:
             return
@@ -1029,3 +1051,6 @@ class Repository:
 
     def save_eod_greek_results(self, day, calibration_id, options, agents) -> None:
         persist_eod_greek_results(self, day, calibration_id, options, agents)
+
+    def close(self) -> None:
+        self.connection.close()

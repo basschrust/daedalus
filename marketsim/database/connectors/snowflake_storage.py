@@ -59,6 +59,14 @@ TABLES: dict[str, dict[str, str]] = {
         delta_equivalent="FLOAT",
         multiplier="FLOAT",
     ),
+    "eod_derivative_open_interest": dict(
+        day="NUMBER(38,0)",
+        asset_id="NUMBER(38,0)",
+        instrument_class="VARCHAR(40)",
+        open_interest="NUMBER(38,0)",
+        long_contracts="NUMBER(38,0)",
+        short_contracts="NUMBER(38,0)",
+    ),
     "eod_instrument_liquidity": dict(
         day="NUMBER(38,0)",
         asset_id="NUMBER(38,0)",
@@ -543,6 +551,10 @@ class SnowflakeRepository:
 
     def save_futures_value_history(self, futures_value_df: pd.DataFrame) -> None:
         self._insert_frame("agent_futures_value_history", futures_value_df)
+
+    def save_eod_derivative_open_interest(self, rows: list[dict]) -> None:
+        if rows:
+            self._insert_frame("eod_derivative_open_interest", pd.DataFrame(rows))
 
     def save_eod_instrument_liquidity(self, rows: list[dict]) -> None:
         if rows:

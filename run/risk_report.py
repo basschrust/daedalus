@@ -30,6 +30,8 @@ from marketsim.plot.risk_report import (
     group_summary,
     select_var,
 )
+from marketsim.plot.spot_shock_report import write_spot_shock_report
+from marketsim.plot.volatility_report import write_volatility_report
 from marketsim.risk.backtesting_runner import write_post_run_backtests
 from marketsim.risk.var_backtesting import kupiec_report, one_day_apl
 
@@ -65,6 +67,52 @@ def _risk_modes(db_path: Path) -> tuple[bool, bool] | None:
     return enabled("risk_var"), enabled("risk_greeks")
 
 
+def _print_completion_summary(
+    *,
+    output_dir: Path,
+    methods: set[str],
+    levels: set[float],
+    horizons: set[int],
+    wig20_greeks: bool,
+    apl_count: int | None,
+    historical_hpl: bool,
+) -> None:
+    """Brief, truthful end-of-command summary derived from completed outputs."""
+    print(f"Risk report ready: {output_dir.resolve()}")
+    if methods:
+        names = {
+            "parametric": "parametric (delta-normal)",
+            "historical": "historical simulation",
+            "montecarlo": "Gaussian Monte Carlo",
+        }
+        ordered = [name for name in names if name in methods]
+        ordered.extend(sorted(methods - set(names)))
+        described = ", ".join(names.get(name, name) for name in ordered)
+        levels_text = ", ".join(f"{100 * level:g}%" for level in sorted(levels))
+        horizon_text = ", ".join(str(day) for day in sorted(horizons))
+        print(f"  VaR: {described}; {levels_text}; horizons {horizon_text}d.")
+    else:
+        print("  VaR: not generated.")
+    print(
+        "  Greeks: WIG20 option Delta/Gamma (Black-Scholes, agent EoD exposure)."
+        if wig20_greeks
+        else "  Greeks: no WIG20 option Delta/Gamma available."
+    )
+    if apl_count is None:
+        backtesting = "not performed (VaR unavailable)"
+    elif apl_count:
+        backtesting = f"Kupiec 1d APL ({apl_count} observations)"
+        if historical_hpl:
+            backtesting += (
+                "; Christoffersen 1d APL; synthetic historical HPL (Kupiec, Christoffersen)"
+            )
+    else:
+        backtesting = "not performed (no eligible one-day APL observations)"
+        if historical_hpl:
+            backtesting += "; synthetic historical HPL (Kupiec, Christoffersen)"
+    print(f"  Backtesting: {backtesting}.")
+
+
 def _greeks_only_report(*, db_path: Path, output_dir: Path) -> list[Path]:
     """Generate WIG20 option Greeks when VaR itself is not requested."""
     greeks = load_wig20_greeks(db_path)
@@ -84,11 +132,19 @@ def _greeks_only_report(*, db_path: Path, output_dir: Path) -> list[Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     greeks.to_csv(output_dir / "greeks_wig20.csv", index=False)
     plots = greeks_evolution_plots(greeks, out=output_dir, agent_ids=option_agents)
-    print(f"Greeks: {len(plots)} WIG20 Delta/Gamma plots saved to {output_dir}.")
+    _print_completion_summary(
+        output_dir=output_dir,
+        methods=set(),
+        levels=set(),
+        horizons=set(),
+        wig20_greeks=True,
+        apl_count=None,
+        historical_hpl=False,
+    )
     return plots
 
 
-def _historical_reporting_if_enabled(*, db_path: Path, output_dir: Path) -> None:
+def _historical_reporting_if_enabled(*, db_path: Path, output_dir: Path) -> bool:
     """Invoke the historical walk-forward model from the existing report command.
 
     Read the run's saved configuration, not the current, possibly modified YAML.
@@ -96,7 +152,7 @@ def _historical_reporting_if_enabled(*, db_path: Path, output_dir: Path) -> None
     """
     saved = db_path.parent / "market_structure.yaml"
     if not saved.is_file():
-        return
+        return False
     with saved.open(encoding="utf-8") as stream:
         config = yaml.safe_load(stream)
     if not isinstance(config, dict):
@@ -105,7 +161,7 @@ def _historical_reporting_if_enabled(*, db_path: Path, output_dir: Path) -> None
     if not isinstance(settings, dict):
         raise ValueError("Invalid risk_backtesting settings in run configuration")
     if not settings.get("enabled", False):
-        return
+        return False
     # Checkpointed runs carry their own immutable historical input for portability.
     local = db_path.parent / "inputs" / "historical_ohlcv.csv"
     config_dir = db_path.parent if local.is_file() else ROOT / "input"
@@ -117,6 +173,8 @@ def _historical_reporting_if_enabled(*, db_path: Path, output_dir: Path) -> None
         risk_config=config.get("risk_var") or {},
         settings=settings,
     )
+
+    return True
 
 
 def generate_report(
@@ -137,10 +195,21 @@ def generate_report(
     if modes is not None and not modes[0]:
         print("VaR: not enabled in this scenario; skipping VaR plots and Kupiec test.")
         if modes[1]:
-            return _greeks_only_report(db_path=db_path, output_dir=output_dir)
-        print("Greeks: not enabled in this scenario; skipping Greeks plots.")
-        print("Risk report: nothing to generate.")
-        return []
+            plots = _greeks_only_report(db_path=db_path, output_dir=output_dir)
+        else:
+            print("Greeks: not enabled in this scenario; skipping Greeks plots.")
+            plots = []
+        scenario_plots = write_spot_shock_report(db_path=db_path, output_dir=output_dir)
+        plots.extend(scenario_plots)
+        if scenario_plots:
+            print(f"  WIG20 shocked/shadow gamma: {len(scenario_plots)} charts")
+        volatility_plot = write_volatility_report(db_path=db_path, output_dir=output_dir)
+        if volatility_plot is not None:
+            plots.append(volatility_plot)
+            print(f"Volatility history: {volatility_plot}")
+        elif not plots:
+            print("Risk report: nothing to generate.")
+        return plots
 
     risk, equity = load_risk_report_data(db_path)
     exposure = load_derivative_exposure(db_path)
@@ -207,29 +276,30 @@ def generate_report(
         )
     )
     images.extend(greeks_evolution_plots(greeks, out=output_dir, agent_ids=option_agents))
-    print(f"Read-only source: {db_path}")
-    print(f"Report files: {output_dir} ({len(images)} PNGs + 5 CSVs)")
-    print(f"VaR evolution agent IDs: {agents}")
-    print("Agent ranking: median daily VaR/equity across the simulation, not the last day")
-    print(
-        "Derivatives: nonzero positions at final EoD "
-        f"day {int(exposure['last_eod_day'].iloc[0])} vs any EoD (O=option, F=future)"
-    )
     if greeks_diagnostic:
-        print(f"Greeks: {greeks_diagnostic}")
-    elif option_agents:
-        plotted = sorted(set(greeks["agent_id"]).intersection(option_agents))
-        print(f"Greeks: WIG20 option Delta/Gamma plots for agents {plotted}")
-    else:
-        print("Greeks: no agents held options at any EoD; no Greeks plots generated")
-    if kupiec.empty:
-        print("Kupiec: no eligible day-t -> day-(t+1) observations")
-    else:
+        print(f"Greeks note: {greeks_diagnostic}")
+    if not kupiec.empty:
         low = int((kupiec.assessment == "LOW_POWER").sum())
-        print(f"Kupiec one-day APL tests: {len(kupiec)}; LOW_POWER: {low}")
-    print("CAUTION: Backtest uses realized equity P&L (APL), not frozen-book HPL.")
-    print("A short run has very low power; no model validation is implied.")
-    _historical_reporting_if_enabled(db_path=db_path, output_dir=output_dir)
+        if low:
+            print(f"Backtesting note: {low}/{len(kupiec)} Kupiec APL series have low power.")
+    historical_done = _historical_reporting_if_enabled(db_path=db_path, output_dir=output_dir)
+    scenario_plots = write_spot_shock_report(db_path=db_path, output_dir=output_dir)
+    images.extend(scenario_plots)
+    if scenario_plots:
+        print(f"  WIG20 shocked/shadow gamma: {len(scenario_plots)} charts")
+    volatility_plot = write_volatility_report(db_path=db_path, output_dir=output_dir)
+    if volatility_plot is not None:
+        images.append(volatility_plot)
+        print(f"Volatility history: {volatility_plot}")
+    _print_completion_summary(
+        output_dir=output_dir,
+        methods=set(risk["method"].dropna().astype(str)),
+        levels=set(float(x) for x in risk["confidence_level"].dropna()),
+        horizons=set(int(x) for x in risk["horizon_days"].dropna()),
+        wig20_greeks=not greeks.empty and bool(option_agents),
+        apl_count=len(observations),
+        historical_hpl=historical_done,
+    )
     return images
 
 

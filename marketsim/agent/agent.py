@@ -253,60 +253,73 @@ class Agent(ABC):
         quantity: int,
         contract: Future,
     ) -> None:
-        self.logger.info(
-            f"Updating futures position agent: {self} contract: {contract} quantity: {quantity}"
+        """Apply a futures fill without losing P&L on partial/full closes.
+
+        The settlement reference is the weighted opening reference for
+        outstanding lots. Closing lots realize variation against that reference.
+        New lots carry the execution price as their reference.
+        """
+        asset_id = contract.asset_id
+        old_position = int(self.futures_position[asset_id])
+        new_position = old_position + int(quantity)
+        execution_price = Decimal(str(contract.last_traded_price))
+        multiplier = Decimal(str(contract.multiplier))
+        rate = Decimal(str(contract.margin_rate))
+        old = self.futures_value[asset_id]
+        old_reference = Decimal(str(old["settlement_price"]))
+        old_average = Decimal(str(old["avg_initial_price"]))
+
+        # When a trade offsets an existing position, settle its P&L exactly
+        # once at the execution price (before modifying its reference).
+        closing = (
+            min(abs(old_position), abs(quantity))
+            if old_position and quantity and (old_position > 0) != (quantity > 0)
+            else 0
         )
-        # update the derivatives position of the agent
-        if contract.asset_id not in self.futures_position:
-            raise ValueError(
-                f"Position:  {self.futures_position}. {contract.asset_id} not in position"
-            )
-        current_position = self.futures_position[contract.asset_id]
-        new_position = current_position + quantity
-        self.futures_position[contract.asset_id] = new_position
-        required_collateral = (
-            Decimal(abs(new_position))
-            * Decimal(str(contract.last_traded_price))
-            * Decimal(str(contract.multiplier))
-            * Decimal(str(contract.margin_rate))
-        )
-        old_collateral = self.futures_value[contract.asset_id]["collateral"]
-        collateral_change = required_collateral - old_collateral
-        if collateral_change > 0:
-            self.debit_cash(currency=contract.currency, amount=collateral_change)
+        if closing:
+            sign = 1 if old_position > 0 else -1
+            realized = Decimal(sign * closing) * (execution_price - old_reference) * multiplier
+            if realized > 0:
+                self.credit_cash(currency=contract.currency, amount=realized)
+            elif realized < 0:
+                self.debit_cash(currency=contract.currency, amount=-realized)
+
+        if new_position == 0:
+            reference = Decimal("0")
+            average = Decimal("0")
+        elif old_position == 0 or (old_position > 0) != (new_position > 0):
+            # New position or reversal after fully closing old contracts.
+            reference = execution_price
+            average = execution_price
+        elif abs(new_position) > abs(old_position):
+            # Add new lots, retaining the already accrued gains on old lots.
+            reference = (
+                Decimal(abs(old_position)) * old_reference
+                + Decimal(abs(quantity)) * execution_price
+            ) / Decimal(abs(new_position))
+            average = (
+                Decimal(abs(old_position)) * old_average + Decimal(abs(quantity)) * execution_price
+            ) / Decimal(abs(new_position))
         else:
-            self.credit_cash(currency=contract.currency, amount=-collateral_change)
-        if current_position == 0:
-            # initiating position on this contract
-            self.futures_value[contract.asset_id] = {
-                "avg_initial_price": contract.last_traded_price,  # the current price
-                "settlement_price": contract.last_traded_price,
-                "collateral": required_collateral,
-                "unsettled_pnl": Price(0),
-            }
-        elif current_position == -quantity:
-            # squaring /closing the position
-            # TODO: depending on the price, there might be some unsettled_pnl to add to cash?
-            self.futures_position[contract.asset_id] = 0
-            self.futures_value[contract.asset_id] = {
-                "avg_initial_price": contract.last_traded_price,  # the current price
-                "settlement_price": contract.last_traded_price,
-                "collateral": Price(0),
-                "unsettled_pnl": Price(0),
-            }
-        else:
-            total_pos = current_position + quantity
-            old_price = self.futures_value[contract.asset_id]["avg_initial_price"]
-            avg_initial_price = (
-                old_price * current_position + contract.last_traded_price * quantity
-            ) / total_pos
-            # TODO: calculate this
-            self.futures_value[contract.asset_id] = {
-                "avg_initial_price": avg_initial_price,  # the current price
-                "settlement_price": contract.last_traded_price,
-                "collateral": required_collateral,
-                "unsettled_pnl": Price(0),
-            }
+            # Reduction retains the reference of the remaining lots.
+            reference = old_reference
+            average = old_average
+
+        collateral = Decimal(abs(new_position)) * execution_price * multiplier * rate
+        old_collateral = Decimal(str(old["collateral"]))
+        difference = collateral - old_collateral
+        if difference > 0:
+            self.debit_cash(currency=contract.currency, amount=difference)
+        elif difference < 0:
+            self.credit_cash(currency=contract.currency, amount=-difference)
+
+        self.futures_position[asset_id] = new_position
+        self.futures_value[asset_id] = {
+            "avg_initial_price": average,
+            "settlement_price": reference,
+            "collateral": collateral,
+            "unsettled_pnl": (Decimal(new_position) * multiplier * (execution_price - reference)),
+        }
         self.futures_value_history[self.current_time] = copy.deepcopy(self.futures_value)
 
     def reset(self) -> None:
@@ -319,6 +332,20 @@ class Agent(ABC):
 
     def record_valuation(self, current_time: int) -> None:
         self.current_time = current_time
+        # Refresh unsettled variation as the futures market price changes.
+        for asset_id, position in self.futures_position.items():
+            if not position or asset_id not in self.markets:
+                continue
+            contract = self.markets[asset_id]
+            values = self.futures_value[asset_id]
+            values["unsettled_pnl"] = (
+                Decimal(position)
+                * Decimal(str(contract.multiplier))
+                * (
+                    Decimal(str(contract.last_traded_price))
+                    - Decimal(str(values["settlement_price"]))
+                )
+            )
         # saving value of agents portfolio
         self.portfolio_value = self.calculate_portfolio_value()
 
@@ -378,8 +405,8 @@ class Agent(ABC):
             }
 
     def record_futures_trade(self, matched_order: MatchedOrder) -> None:
+        self.current_time = matched_order.time
         self.logger.info(f"Recording futures trade on futures {matched_order}")
-        # TODO: fill this properly for trading futures
         quantity = matched_order.order.order_type * matched_order.order.quantity
         # cash to collateral, both sides - so no matter if bought or sold
         contract_id = matched_order.order.asset_id

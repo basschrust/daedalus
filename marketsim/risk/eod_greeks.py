@@ -9,7 +9,12 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from marketsim.database.risk.scenario_greeks_queries import (
+    ensure_scenario_greek_tables,
+    persist_scenario_greek_results,
+)
 from marketsim.market.valuation_libs.BlackScholes import BSCall, BSPut
+from marketsim.risk.spot_shock_greeks import calculate_spot_shock_greeks
 
 
 def _valid(name: str, value: object, *, positive: bool = False) -> float:
@@ -40,7 +45,7 @@ def _load_sigmas(repository: Any, calibration_id: str, symbols: set[str]) -> dic
 
 
 def write_eod_greeks(simulator: Any, day: int, config: dict) -> None:
-    """Compute one EoD Greek snapshot, using only named repository operations."""
+    """Compute one EoD Greek snapshot, using only named database operations."""
     calibration_id = str(config.get("calibration_id") or "").strip()
     if not calibration_id:
         raise ValueError("risk_greeks.calibration_id is mandatory")
@@ -73,11 +78,12 @@ def write_eod_greeks(simulator: Any, day: int, config: dict) -> None:
             "consistently; use explicit zero until model is corrected"
         )
 
-    # These operations retain their current schemas and immutable inputs.
     repository.ensure_greek_tables()
     repository.save_greek_inputs(calibration_id, rates, dividends, sigmas)
     option_rows: list[tuple] = []
     agent_rows: list[tuple] = []
+    scenario_option_rows: list[tuple] = []
+    scenario_agent_rows: list[tuple] = []
     for option in options:
         underlying = option.underlying
         symbol = _symbol(underlying)
@@ -119,6 +125,38 @@ def write_eod_greeks(simulator: Any, day: int, config: dict) -> None:
                 calibration_id,
             )
         )
+        scenarios = calculate_spot_shock_greeks(
+            model=model,
+            spot=spot,
+            strike=strike,
+            rate=rates[currency],
+            sigma=sigmas[symbol],
+            time_years=remaining / 252.0,
+            dividend_yield=dividends[symbol],
+            base_values=values,
+        )
+        for scenario in scenarios:
+            scenario_option_rows.append(
+                (
+                    day,
+                    option.asset_id,
+                    underlying.asset_id,
+                    calibration_id,
+                    scenario.shock_pct,
+                    spot,
+                    scenario.shocked_spot,
+                    sigmas[symbol],
+                    greeks["delta"],
+                    greeks["gamma"],
+                    scenario.shocked_delta,
+                    scenario.shocked_gamma,
+                    scenario.shadow_gamma,
+                    scenario.price_change,
+                    scenario.delta_hedged_pnl,
+                    multiplier,
+                    "BLACK_SCHOLES",
+                )
+            )
         for agent in simulator.agents.values():
             position = int(agent.position.get(option.asset_id, 0))
             if not position:
@@ -140,4 +178,36 @@ def write_eod_greeks(simulator: Any, day: int, config: dict) -> None:
                     ),
                 )
             )
+            for scenario in scenarios:
+                scaled = position * multiplier
+                scenario_agent_rows.append(
+                    (
+                        day,
+                        agent.agent_id,
+                        option.asset_id,
+                        underlying.asset_id,
+                        calibration_id,
+                        scenario.shock_pct,
+                        position,
+                        multiplier,
+                        scaled * scenario.shocked_gamma,
+                        scaled * scenario.shadow_gamma,
+                        scaled * scenario.price_change,
+                        scaled * scenario.delta_hedged_pnl,
+                    )
+                )
     repository.save_eod_greek_results(day, calibration_id, option_rows, agent_rows)
+    # The normal simulation repository exposes a DuckDB or Snowflake connection.
+    # Pure test doubles from older Greeks tests do not: keep those mock contracts
+    # valid without suppressing failures for real supported databases.
+    connection = getattr(repository, "connection", None)
+    module = type(connection).__module__.lower()
+    if "duckdb" in module or "snowflake" in module:
+        ensure_scenario_greek_tables(repository=repository)
+        persist_scenario_greek_results(
+            repository=repository,
+            day=day,
+            calibration_id=calibration_id,
+            option_rows=scenario_option_rows,
+            agent_rows=scenario_agent_rows,
+        )

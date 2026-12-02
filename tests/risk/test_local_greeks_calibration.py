@@ -129,7 +129,8 @@ def test_effective_local_calibration_id_is_saved_in_run_yaml(monkeypatch, tmp_pa
         configuration["risk_greeks"]["calibration_id"] = "SIM-LOCAL"
 
     monkeypatch.setattr(cli, "sync_greeks_calibration", local_calibration)
-    monkeypatch.setattr(cli, "plot_wig20_greeks_after_run", lambda **kwargs: [])
+    # The complete report is post-processing and must not affect calibration.
+    monkeypatch.setattr(cli, "report_after_completion", lambda **kwargs: [])
 
     cli.run_simulation("wig20_auto.yaml")
 

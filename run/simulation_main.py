@@ -7,6 +7,7 @@ import inspect
 import os
 import shutil
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -20,6 +21,11 @@ from input.config import (
     load_config,
 )
 from marketsim.analysis.report import MarketRealismReport
+from marketsim.database.ikaros.complete_cutoff import (
+    CappedIkarosConnection,
+    freshness_only_issues,
+    latest_complete_wig20_cutoff,
+)
 from marketsim.database.ikaros.ikaros_local import (
     CachedIkarosConnection,
     stage_local_ikaros,
@@ -27,9 +33,7 @@ from marketsim.database.ikaros.ikaros_local import (
 )
 from marketsim.database.ikaros.ikaros_queries import connect
 from marketsim.database.prepared_snapshot_restore import restore_historical_csv
-from marketsim.database.risk.risk_reporting_queries import load_wig20_greeks
 from marketsim.market.historical_prices import load_historical_prices, load_simulation_dates
-from marketsim.plot.risk_report import greeks_evolution_plots
 from marketsim.risk.calibration_sync import (
     GreeksCalibrationSetupError,
     sync_greeks_calibration,
@@ -38,6 +42,7 @@ from marketsim.risk.daily_calibration import DailyCalibratedSimulator
 from marketsim.scenarios.gpw import prepare as prepare_gpw
 from marketsim.scenarios.prepared_cache import PreparedDatasetCache
 from marketsim.scenarios.wig20 import prepare as prepare_wig20
+from marketsim.scenarios.wig20_options import derivative_coverage_destination
 from marketsim.simulator import Simulator
 from marketsim.simulator.checkpoint import (
     CheckpointError,
@@ -46,6 +51,7 @@ from marketsim.simulator.checkpoint import (
     run_days,
     validate_checkpoint_serializable,
 )
+from run.reporting import report_after_completion
 
 ROOT = Path(__file__).resolve().parents[1]
 INPUT_DIR = ROOT / "input"
@@ -109,8 +115,9 @@ def prepare_dataset(
     refresh_data: bool = False,
     source: str = "duckdb",
     ikaros_db: Path | None = None,
+    run_dir: Path | None = None,
 ) -> tuple[str, bool]:
-    """Prepare a dataset once; reuse fresh local OHLCV on subsequent runs."""
+    """Prepare a dataset once; save derivative diagnostics to this run only."""
     settings_file, generated_file, prepare = DATASETS[name]
     settings = load_config(settings_file)
 
@@ -119,34 +126,70 @@ def prepare_dataset(
     if source == "duckdb":
         if name != "wig20":
             raise ValueError("Local Ikaros preparation is currently implemented for WIG20 only")
-        snapshot = stage_local_ikaros(
+        stage_local_ikaros(
             source_path=ikaros_db or (INPUT_DIR / "market_data" / "ikaros.duckdb"),
             cache_path=cache.db_path,
         )
-        print(f"Imported read-only Ikaros source into {cache.db_path}: {snapshot.table_rows}")
+        print(f"Ikaros market-data snapshot imported: {cache.db_path}")
         cutoff, issues = validate_wig20_snapshot(
             cache_path=cache.db_path,
             settings=settings,
             previous_yaml=INPUT_DIR / generated_file,
         )
-        if issues:
+        latest_index_date = cutoff
+        if cutoff is None or (issues and not freshness_only_issues(issues)):
             details = "\n  - ".join(issues)
             raise RuntimeError(
                 f"Ikaros local snapshot through {cutoff} is not yet a complete "
                 f"WIG20 input. Prepared simulation cache is untouched.\n  - {details}"
+            )
+        # Freshness mismatches are resolved against the same staged snapshot,
+        # including the index, all 20 stocks and every selected futures contract.
+        # Do not silently downgrade for missing metadata or malformed inputs.
+        rejected: list[str] = []
+        if issues:
+            cutoff, rejected = latest_complete_wig20_cutoff(
+                cache_path=cache.db_path,
+                latest_index_date=latest_index_date,
+                settings=settings,
             )
         # Prepare into a temporary directory so any error leaves the existing
         # generated YAML/CSV pair intact. Ikaros's connection is already closed.
         with TemporaryDirectory(prefix="daedalus_local_prepare_", dir=ROOT) as temp:
             work_root = Path(temp)
             with CachedIkarosConnection(cache_path=cache.db_path) as connection:
-                _, cutoff, detail = prepare(connection, settings, work_root)
+                source_connection = (
+                    CappedIkarosConnection(connection=connection, cutoff=cutoff)
+                    if cutoff < latest_index_date
+                    else connection
+                )
+                with derivative_coverage_destination(
+                    run_dir / "wig20_derivative_coverage.csv" if run_dir is not None else None
+                ):
+                    _, prepared_cutoff, detail = prepare(source_connection, settings, work_root)
+                if prepared_cutoff != cutoff:
+                    raise RuntimeError(
+                        "Prepared cutoff differs from validated complete cutoff: "
+                        f"expected {cutoff}, got {prepared_cutoff}"
+                    )
             _promote_prepared_files(
                 work_root=work_root,
                 generated_file=generated_file,
                 cache=cache,
                 dataset=name,
                 settings=settings,
+            )
+        if cutoff < latest_index_date:
+            simulation_start = load_simulation_dates(
+                {**settings, "start_date": (cutoff + timedelta(days=1)).isoformat()}
+            )[0]
+            explanation = "; ".join(issues[:3] or rejected[:3]) or (
+                "incomplete newer stock/index trading sessions"
+            )
+            print(
+                f"WARNING: Newer Ikaros data through {latest_index_date} are not fully "
+                f"aligned ({explanation}). Using latest complete WIG20 cutoff "
+                f"{cutoff}; first simulation session {simulation_start}."
             )
         print(f"Prepared WIG20 locally: {generated_file}; cutoff={cutoff}; index={detail:.2f}")
         return generated_file, realism_enabled
@@ -162,7 +205,12 @@ def prepare_dataset(
         raise RuntimeError(f"Cannot connect to Ikaros Snowflake: {exc}") from exc
 
     try:
-        prepared_path, cutoff, detail = prepare(connection, settings, ROOT)
+        with derivative_coverage_destination(
+            run_dir / "wig20_derivative_coverage.csv"
+            if run_dir is not None and name == "wig20"
+            else None
+        ):
+            prepared_path, cutoff, detail = prepare(connection, settings, ROOT)
     finally:
         connection.close()
 
@@ -174,31 +222,6 @@ def prepare_dataset(
         print(f"Prepared GPW: {prepared_path}; cutoff={cutoff}; markets={detail}")
 
     return generated_file, realism_enabled
-
-
-def plot_wig20_greeks_after_run(*, output_dir: Path) -> list[Path]:
-    """Create WIG20 Delta/Gamma plots after the simulation DB is closed."""
-    db = output_dir / "daedalus.duckdb"
-    if not db.is_file():
-        print("WIG20 Greeks plots: no local DuckDB for this run")
-        return []
-
-    try:
-        values = load_wig20_greeks(db)
-    except (ValueError, OSError, duckdb.Error) as exc:
-        print(f"WIG20 Greeks plots skipped: {exc}")
-        return []
-    if values.empty:
-        print(f"WIG20 Greeks plots: {values.attrs.get('diagnostic', 'no EoD option Greeks')}")
-        return []
-
-    report_dir = output_dir / "risk_report"
-    report_dir.mkdir(parents=True, exist_ok=True)
-    values.to_csv(report_dir / "greeks_wig20.csv", index=False)
-    agent_ids = sorted(values.agent_id.astype(int).unique().tolist())
-    images = greeks_evolution_plots(values, out=report_dir, agent_ids=agent_ids)
-    print(f"WIG20 Greeks plots: {len(images)} charts in {report_dir}")
-    return images
 
 
 class ScenarioInputError(Exception):
@@ -368,6 +391,7 @@ def run_simulation(
     *,
     realism_enabled: bool = False,
     stop_after_day: int | None = None,
+    run_dir: Path | None = None,
 ) -> None:
     config = load_config(config_file)
     _verify_simulation_config(config_file=config_file, config=config)
@@ -395,7 +419,7 @@ def run_simulation(
     if stop_after_day is not None and not 1 <= stop_after_day <= int(config["days"]):
         raise ScenarioConfigurationError(f"--stop-after-day must be between 1 and {config['days']}")
 
-    output_dir = create_run_directory()
+    output_dir = run_dir if run_dir is not None else create_run_directory()
     # Preserve the resolved configuration for inspection and reproducibility.
     with (output_dir / "market_structure.yaml").open("w", encoding="utf-8") as stream:
         yaml.safe_dump(config, stream, sort_keys=False, default_flow_style=False)
@@ -413,8 +437,12 @@ def run_simulation(
     realism_report = MarketRealismReport() if realism_enabled else None
     sim_kwargs["market_realism_report"] = realism_report
 
-    print("Historical OHLCV:", {symbol: len(frame) for symbol, frame in historical.items()})
-    print("Simulation dates:", simulation_dates)
+    print(f"Historical series loaded: {len(historical)} instruments")
+    if simulation_dates is not None and len(simulation_dates) > 0:
+        print(
+            f"Simulation calendar: {len(simulation_dates)} sessions, "
+            f"{simulation_dates[0]} to {simulation_dates[-1]}"
+        )
     print("Output directory:", output_dir)
 
     simulator = DailyCalibratedSimulator(risk_var=config.get("risk_var"), **sim_kwargs)
@@ -450,11 +478,9 @@ def run_simulation(
         )
         return
 
-    # Never open a second connection while DuckDB is still held by the simulator.
-    if config.get("risk_greeks", {}).get("enabled", False):
-        plot_wig20_greeks_after_run(output_dir=output_dir)
-    elif any(m.instrument_class == "option" for m in simulator.markets.values()):
-        print("Greeks plots skipped: risk_greeks is disabled for this scenario")
+    # This is deliberately post-run: reporting owns its own read-only database
+    # connection and must never overlap the simulator's writable connection.
+    report_after_completion(run_dir=output_dir)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -538,11 +564,8 @@ def main(argv: list[str] | None = None) -> None:
         except (CheckpointError, ValueError, OSError) as exc:
             parser.exit(2, f"Checkpoint resume failed: {exc}\n")
         if finished:
-            saved = continue_dir.resolve() / "market_structure.yaml"
-            if saved.is_file():
-                resolved = yaml.safe_load(saved.read_text(encoding="utf-8")) or {}
-                if (resolved.get("risk_greeks") or {}).get("enabled", False):
-                    plot_wig20_greeks_after_run(output_dir=continue_dir.resolve())
+            # resume_run has returned after releasing its database resources.
+            report_after_completion(run_dir=continue_dir.resolve())
         return
     if args.recover_checkpoint:
         parser.error("--recover-checkpoint requires --continue")
@@ -577,17 +600,28 @@ def main(argv: list[str] | None = None) -> None:
     if args.ikaros_db is not None and args.source != "duckdb":
         parser.error("--ikaros-db requires --source duckdb")
 
+    prepared_run_dir: Path | None = None
     if args.dataset:
+        # Allocate the output folder before preparation so coverage is written
+        # directly to the run that will use it, never to output/market_data.
+        if not args.prepare_only:
+            prepared_run_dir = create_run_directory()
         try:
             config_file, realism_enabled = prepare_dataset(
                 args.dataset,
                 refresh_data=args.refresh_data,
                 source=args.source,
                 ikaros_db=args.ikaros_db,
+                run_dir=prepared_run_dir,
             )
         except ScenarioConfigurationError as exc:
+            if prepared_run_dir is not None and not any(prepared_run_dir.iterdir()):
+                prepared_run_dir.rmdir()
             parser.exit(2, f"Daedalus setup: {exc}\n")
         except (FileNotFoundError, RuntimeError, ValueError) as exc:
+            # Keep a run directory only when it contains useful diagnostics.
+            if prepared_run_dir is not None and not any(prepared_run_dir.iterdir()):
+                prepared_run_dir.rmdir()
             if args.source != "duckdb":
                 raise
             parser.exit(2, f"Local Ikaros preparation failed:\n{exc}\n")
@@ -599,12 +633,13 @@ def main(argv: list[str] | None = None) -> None:
 
     try:
         if args.stop_after_day is None:
-            run_simulation(config_file, realism_enabled=realism_enabled)
+            run_simulation(config_file, realism_enabled=realism_enabled, run_dir=prepared_run_dir)
         else:
             run_simulation(
                 config_file,
                 realism_enabled=realism_enabled,
                 stop_after_day=args.stop_after_day,
+                run_dir=prepared_run_dir,
             )
     except (
         ScenarioConfigurationError,

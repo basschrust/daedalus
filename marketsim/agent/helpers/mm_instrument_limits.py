@@ -16,9 +16,7 @@ class InstrumentLimitMixin:
                 continue
             kind = market.instrument_class
             history = historical_volume(market)
-            # q_max is only a backward-compatible global ceiling. The effective
-            # inventory limit is always stored per instrument in q_max_by_asset.
-            # Overrides accept market.name, market.symbol or string asset_id.
+            # q_max is a global ceiling; effective inventory limits are per asset.
             overrides = config.get("q_max_by_asset", {})
             if not isinstance(overrides, dict):
                 raise ValueError("q_max_by_asset must be a mapping")
@@ -45,14 +43,26 @@ class InstrumentLimitMixin:
             )
             if max_inventory < 1 or not 0 < inventory_fraction <= 1 or not 0 < daily_fraction <= 1:
                 raise ValueError("Invalid market-maker inventory or volume limit configuration")
-            if history is None:
+            if (
+                kind == "option"
+                and config.get("option_quote_untraded", False)
+                and (history is None or history == 0)
+            ):
+                # No historical observations/fills does not mean an option
+                # is unquotable. Allow only *small, explicit* synthetic quotes.
+                # This never enables zero-volume stock/future quoting.
+                zero_inventory = int(config.get("option_untraded_inventory_limit", 30))
+                zero_daily = int(config.get("option_untraded_daily_volume_limit", 60))
+                if zero_inventory < 1 or zero_daily < 1:
+                    raise ValueError("Invalid untraded option quote limits")
+                inventory = min(max_inventory, zero_inventory)
+                daily = zero_daily
+            elif history is None:
                 inventory = max_inventory
                 daily = int(config.get(f"{kind}_daily_volume_limit", max_inventory))
             elif history == 0:
                 inventory = daily = 0
             else:
-                # Explicit instrument overrides are hard limits, not merely caps
-                # on the historical-volume estimate.
                 inventory = (
                     max_inventory
                     if override is not None
@@ -79,7 +89,6 @@ class InstrumentLimitMixin:
             self.daily_volume_limit_by_asset[asset_id]
             - self.daily_executed_volume_by_asset[asset_id],
         )
-        # Buy and sell sides share the same remaining daily turnover allowance.
         side_budget = available // 2
         buy = min(int(desired), max(0, (limit - position) // levels), side_budget // levels)
         sell = min(int(desired), max(0, (limit + position) // levels), side_budget // levels)

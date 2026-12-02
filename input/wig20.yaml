@@ -2,8 +2,8 @@
 
 dataset: wig20
 
-days: 110
-sim_time: 55
+days: 40
+sim_time: 80
 seed: 67
 lob_plot_interval: 10000
 

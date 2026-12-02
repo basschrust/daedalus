@@ -1,71 +1,79 @@
+"""Compact, asset-specific diminishing marginal inventory valuations.
+
+Each asset uses one persistent private offset and a smooth declining curve.
+Memory is O(number of traded assets), never O(q_max * number of assets).
+"""
+
+from __future__ import annotations
+
+import math
+
 import numpy as np
 
-from marketsim.market.fourheap.constants import SELL
+from marketsim.market.fourheap.constants import BUY, SELL
 
 
 class PrivateValues:
-    """
-    A class representing private values for a trading scenario.
-
-    The PrivateValues class generates and manages a set of private values for buy and sell orders.
-    The private values are generated from a normal distribution with a specified variance.
-    The class provides methods to retrieve the value for a specific position and order type,
-    as well as calculate the cumulative value up to a given position.
-    """
-
     def __init__(self, q_max: int, val_var: float = 5e6):
+        if q_max <= 0 or not math.isfinite(float(val_var)) or val_var < 0:
+            raise ValueError("q_max must be positive and val_var nonnegative and finite")
+        self.q_max = int(q_max)
+        self.sigma = math.sqrt(float(val_var))
+        self.width = max(1.0, self.q_max / 4.0)
+        # The default key preserves the original two-argument, single-asset API.
+        self._offsets: dict[int | None, float] = {}
+
+    def _offset(self, asset_id: int | None) -> float:
+        if asset_id not in self._offsets:
+            self._offsets[asset_id] = float(np.random.normal(0.0, self.sigma / 4.0))
+        return self._offsets[asset_id]
+
+    @staticmethod
+    def _log_cosh(value: float) -> float:
+        x = abs(value)
+        return x + math.log1p(math.exp(-2.0 * x)) - math.log(2.0)
+
+    def _total(self, position: float, asset_id: int | None) -> float:
+        """Integral of marginal private value from zero to position."""
+        return self._offset(asset_id) * position - self.sigma * self.width * self._log_cosh(
+            position / self.width
+        )
+
+    def value_for_order(
+        self,
+        position: int,
+        order_type: int,
+        quantity: int,
+        *,
+        asset_id: int | None = None,
+    ) -> float:
+        """Average marginal inventory value across the full proposed order.
+
+        BUY integrates (position, position + quantity); SELL integrates
+        (position - quantity, position).  Returns a value in price units.
         """
-        Initialize the PrivateValues object.
+        if quantity <= 0:
+            raise ValueError("Order quantity must be positive")
+        if order_type == BUY:
+            return (
+                self._total(position + quantity, asset_id) - self._total(position, asset_id)
+            ) / quantity
+        if order_type == SELL:
+            return (
+                self._total(position, asset_id) - self._total(position - quantity, asset_id)
+            ) / quantity
+        raise ValueError("Unknown order type")
 
-        :param q_max: The maximum quantity.
-        :param val_var: The variance of the values (default: 1).
-        """
-        # print(f"type of val_var: {type(val_var)}")
-        self.values = np.random.randn(2 * q_max) * np.sqrt(val_var)
-        self.values = np.sort(self.values)[::-1]  # Sort descending
+    def value_for_exchange(
+        self,
+        position: int,
+        order_type: int,
+        *,
+        asset_id: int | None = None,
+    ) -> float:
+        """Backward-compatible one-unit marginal private value."""
+        return self.value_for_order(position, order_type, 1, asset_id=asset_id)
 
-        self.offset = q_max
-
-        self.extra_buy = min(self.values[-1], 0)
-        self.extra_sell = max(self.values[0], 0)
-
-    def value_for_exchange(self, position: int, order_type: int) -> float:
-        """
-        Calculates the value associated with a given trade and order type.
-
-        Args:
-            position (int): The position for which to calculate the value.
-            order_type (int): The type of order (BUY or SELL).
-
-        Returns:
-            float: The value associated with the position and order type.
-        """
-        index = position + self.offset - (1 if order_type == SELL else 0)
-        if index >= len(self.values):
-            return self.extra_buy
-        elif index < 0:
-            return self.extra_sell
-        else:
-            return float(self.values[index])
-
-    def value_at_position(self, position: int) -> float:
-        """
-        Calculates the total value at a given position.
-
-        Args:
-            position (int): The position for which to calculate the total value.
-
-        Returns:
-            float: The total value at the given position.
-        """
-        value = 0.0
-        position += self.offset
-        if position > self.offset:
-            index = min(position, len(self.values))
-            value += np.sum(self.values[self.offset : index])
-            value += max(0, position - 2 * self.offset) * self.extra_buy
-        else:
-            index = max(0, position)
-            value -= np.sum(self.values[index : self.offset])
-            value -= -1 * min(0, position) * self.extra_sell
-        return float(value)
+    def value_at_position(self, position: int, *, asset_id: int | None = None) -> float:
+        """Cumulative private inventory utility relative to flat inventory."""
+        return self._total(position, asset_id)

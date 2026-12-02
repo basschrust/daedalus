@@ -53,6 +53,23 @@ class MomentumAgent(Agent):
         self.threshold = final_configuration[
             "threshold"
         ]  # threshold above which we consider the trend to exist
+        self.daily_lookback = int(final_configuration.get("daily_lookback", 10))
+
+        # Stable, small differences within the WIG20 momentum groups prevent
+        # every member from reacting to precisely the same historical window.
+        # Other MomentumAgent users retain their configured values unchanged.
+        if group.lower().startswith("momentum_"):
+            profiles = (
+                (0.65, 1.10),
+                (0.85, 0.95),
+                (1.00, 1.00),
+                (1.30, 1.10),
+                (1.60, 0.90),
+            )
+            horizon_factor, threshold_factor = profiles[self.agent_id % len(profiles)]
+            self.period = max(1, round(self.period * horizon_factor))
+            self.daily_lookback = max(1, round(self.daily_lookback * horizon_factor))
+            self.threshold *= threshold_factor
 
     def get_id(self) -> int:
         return self.agent_id
@@ -98,7 +115,7 @@ class MomentumAgent(Agent):
             mode = self.configuration.get("momentum_mode", "intraday")
 
             if mode == "daily":
-                lookback = int(self.configuration.get("daily_lookback", 10))
+                lookback = self.daily_lookback
 
                 momentum = self.get_daily_momentum(
                     market,
