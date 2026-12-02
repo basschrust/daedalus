@@ -56,7 +56,9 @@ class Future(Security):
     def record_trade(self, matched_order: MatchedOrder) -> None:
         self.logger.info(f"Recording trade on futures {matched_order}")
         self.last_traded_price = matched_order.price
-        self.record_volume_and_price(matched_order=matched_order)
+        # Matching emits a fill for each counterparty; volume is one-sided.
+        if matched_order.order.order_type == 1:
+            self.record_volume_and_price(matched_order=matched_order)
 
         agent_id = matched_order.order.agent_id
         self.agents[agent_id].record_futures_trade(

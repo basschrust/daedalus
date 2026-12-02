@@ -66,6 +66,9 @@ class Security(ABC):
 
         self.order_book = self._create_order_book()
         self.event_queue = EventQueue()
+        # A market may receive orders before the first SoD (e.g. isolated
+        # option market maker actions). SoD resets this daily ledger.
+        self.submitted_orders = []
 
         self.market_type = (
             market_type  # "discrete" or "continuous" # TODO: what if two phased? or more phased :)
@@ -127,8 +130,57 @@ class Security(ABC):
             # the limit from the order is needed, not the executed price
         return newly_matched_orders
 
+    def derivative_open_interest_row(self, *, day: int) -> dict:
+        """Compute one contract's EOD open interest from both counterparties.
+
+        Executed volume counts matched contracts, whereas open interest counts
+        contracts still outstanding after trading and exercise/expiration.
+        """
+        if self.instrument_class not in {"future", "option"}:
+            raise ValueError("Open interest is defined only for derivatives")
+        quantities = []
+        for agent in self.agents.values():
+            if self.instrument_class == "future":
+                position = agent.futures_position.get(self.asset_id, 0)
+            else:
+                position = agent.position.get(self.asset_id, 0)
+            quantities.append(int(position))
+        long_contracts = sum(max(position, 0) for position in quantities)
+        short_contracts = sum(max(-position, 0) for position in quantities)
+        if long_contracts != short_contracts:
+            raise ValueError(
+                f"Unbalanced derivative positions for {self.asset_id}: "
+                f"long={long_contracts}, short={short_contracts}"
+            )
+        return {
+            "day": day,
+            "asset_id": self.asset_id,
+            "instrument_class": self.instrument_class,
+            "open_interest": long_contracts,
+            "long_contracts": long_contracts,
+            "short_contracts": short_contracts,
+        }
+
     def add_orders(self, orders: list[Order]) -> None:
         for order in orders:
+            # Preserve the submitted quantity before matching alters the order.
+            self.submitted_orders.append(
+                {
+                    "day": order.day,
+                    "price": order.price,
+                    "order_type": order.order_type,
+                    "quantity": order.quantity,
+                    "agent_id": order.agent_id,
+                    "time": order.time,
+                    "order_id": order.order_id,
+                    "asset_id": order.asset_id,
+                    "executed_price": None,
+                    "executed_mode": None,
+                    "parent_id": order.parent_id,
+                    "matched_with": None,
+                    "valid_until": order.valid_until,
+                }
+            )
             self.event_queue.schedule_activity(order)
             if order.order_type == 1:
                 self.orders_by_agent_type[self.agents[order.agent_id].group]["count_buy"] += 1
@@ -655,6 +707,7 @@ class Security(ABC):
 
             self.bid_ask_history = {}
             self.realized_volatility = {0: 0}
+            self.submitted_orders = []
             self.orders_by_agent_type = {}
             self.trades_by_agent_type = {}
             self.trades_by_agent_type_ext = {}
@@ -764,16 +817,10 @@ class Security(ABC):
 
                 self.completed_daily_closes.append(float(eod_prices_df["close"].iloc[0]))
 
-            # orders and trades
-            orders = []
-            for order_id, order in self.order_book.buy_unmatched.order_dict.items():
-                orders.append(order)
-
-            for order_id, order in self.order_book.sell_unmatched.order_dict.items():
-                orders.append(order)
-
+            # All submitted orders are persisted, including fully executed and
+            # expired/cancelled orders. Trades are persisted separately below.
             orders_df = pd.DataFrame(
-                orders,
+                self.submitted_orders,
                 columns=[
                     "day",
                     "price",
@@ -790,9 +837,6 @@ class Security(ABC):
                     "valid_until",
                 ],
             )
-            # TODO: if no orders made on given day we should make empty DF here
-            # also, these are only the unmatched orders!
-            # TODO: add missing columns, e.g. valid_until
             orders_df["day"] = self.current_day - 1
             self.repository.save_orders(orders_df=orders_df)
 
@@ -897,6 +941,13 @@ class Security(ABC):
                 ),
             }
             self.repository.save_eod_instrument_liquidity([row])
+
+            if self.instrument_class in {"future", "option"} and hasattr(
+                self.repository, "save_eod_derivative_open_interest"
+            ):
+                self.repository.save_eod_derivative_open_interest(
+                    [self.derivative_open_interest_row(day=self.current_day - 1)]
+                )
             self.logger.info(f"EOD liquidity diagnostics: {row}")
 
             if self.status != "active" and self.instrument_class == "stock":

@@ -10,6 +10,7 @@ EXPECTED_TABLES = {
     "eod_option_greeks",
     "eod_agent_option_greeks",
     "eod_instrument_liquidity",
+    "eod_derivative_open_interest",
     "eod_agent_var_parametric",
     "eod_agent_var_historical",
     "eod_agent_var_montecarlo",
