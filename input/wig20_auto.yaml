@@ -1,5 +1,5 @@
 days: 40
-sim_time: 20
+sim_time: 80
 seed: 67
 lob_plot_interval: 10000
 lookback_sessions: 252
@@ -191,7 +191,7 @@ agents:
     agent_class: RegimeTraderAgent
     instrument_classes:
     - stock
-    number: 4
+    number: 0
     config:
       lam: 0.65
       mean_volume: 200

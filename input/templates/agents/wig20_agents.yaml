@@ -189,7 +189,7 @@ regime_traders:
   agent_class: RegimeTraderAgent
   instrument_classes:
   - stock
-  number: 4
+  number: 0
   config:
     lam: 0.65
     mean_volume: 200
