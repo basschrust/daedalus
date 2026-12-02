@@ -16,6 +16,7 @@ from marketsim.market.fourheap.order import Order
 from marketsim.market.historical_volume import historical_volume
 from marketsim.market.instruments.security import Security
 from marketsim.market.price import Price
+from marketsim.market.private_values.private_values import PrivateValues
 
 if TYPE_CHECKING:
     from database.connectors.duckdb_storage import Repository
@@ -77,6 +78,9 @@ class NoiseAgent(Agent):
         self.mean_spread = self.configuration["mean_spread"]
         self.withdraw_old = self.configuration["withdraw_old"]
         self.validity_period = self.configuration["validity_period"]
+        # Dimensionless private marginal values; historical order-price dispersion
+        # converts them into the price units of each stock. One offset per asset.
+        self.private_values = PrivateValues(q_max=max(1, int(self.q_max)), val_var=1.0)
         # Only explicit YAML limits should override historical futures calibration.
         self.future_explicit_limits = set(configuration or {})
         self.future_daily_volume: dict[int, int] = {}
@@ -288,6 +292,17 @@ class NoiseAgent(Agent):
                 fallback=float(self.mean_spread),
             )
             raw_offset = float(np.random.normal(loc=0.0, scale=max(0.0, offset_std)))
+            if market.instrument_class == "stock" and offset_std > 0:
+                # Evaluate the entire proposed order at the actual filled inventory.
+                # Inventory aversion is monotone, while the persistent private
+                # valuation offset is known only to this agent.
+                private_value = self.private_values.value_for_order(
+                    position=int(self.position.get(asset_id, 0)),
+                    order_type=side,
+                    quantity=quantity,
+                    asset_id=asset_id,
+                )
+                raw_offset += private_value * offset_std
             max_deviation = float(self.configuration.get("max_price_deviation", 0.02))
             if not math.isfinite(max_deviation) or max_deviation < 0:
                 raise ValueError("max_price_deviation must be finite and non-negative")
