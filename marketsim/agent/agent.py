@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -792,6 +794,57 @@ class Agent(ABC):
         else:
             raise ValueError(f"Unknown eod status: {self.eod_status}")
 
+    def _infer_calendar_dates(self, n_steps: int) -> list[str] | None:
+        if n_steps <= 0:
+            return None
+
+        output_dir = Path(self.output_dir)
+        candidate_paths = [
+            output_dir / "run_snapshot.json",
+            output_dir / "saved_config.json",
+            output_dir / "run_config.json",
+            output_dir.parent / "run_snapshot.json",
+            output_dir.parent / "saved_config.json",
+            output_dir.parent / "run_config.json",
+        ]
+
+        for path in candidate_paths:
+            if not path.exists():
+                continue
+            try:
+                data = json.loads(path.read_text())
+            except Exception:
+                continue
+
+            date_list = None
+            for key in ("simulation_dates", "trading_dates", "dates"):
+                values = data.get(key)
+                if isinstance(values, list) and values:
+                    date_list = [str(value) for value in values[:n_steps]]
+                    break
+            if date_list:
+                return date_list
+
+            start_value = None
+            for key in ("simulation_start_date", "start_date", "first_simulation_date"):
+                if key in data and data[key]:
+                    start_value = data[key]
+                    break
+            if start_value is not None:
+                try:
+                    start = datetime.fromisoformat(str(start_value)).date()
+                except ValueError:
+                    continue
+                dates = []
+                current = start
+                while len(dates) < n_steps:
+                    if current.weekday() < 5:
+                        dates.append(current.isoformat())
+                    current += timedelta(days=1)
+                return dates
+
+        return None
+
     def show_summary(self) -> None:
         agent_output_file = f"{self.output_dir}/agents_multimarket/{self.agent_id}_{str(self)}.png"
 
@@ -801,7 +854,6 @@ class Agent(ABC):
         futures_positions_df = self.repository.get_eod_futures_positions(agent_id=self.agent_id)
         futures_positions_df.rename(columns={"day": "time_step"}, inplace=True)
 
-        # overwriting futures_position as in positions_df they are zeros
         positions_df = (
             pd.concat([futures_positions_df, positions_df], ignore_index=True)
             .drop_duplicates(subset=["time_step", "asset_id"], keep="first")
@@ -814,12 +866,20 @@ class Agent(ABC):
         eod_cash_df.rename(columns={"day": "time_step"}, inplace=True)
 
         eod_portfolio_values_df = self.repository.get_eod_portfolio_values(agent_id=self.agent_id)
-        # TODO: for futures contracts valuate using self.futures_value
         eod_portfolio_values_df.rename(columns={"day": "time_step"}, inplace=True)
 
         labels_map = {asset_id: security.short_name for asset_id, security in self.markets.items()}
         for m_id, market in self.abandoned_markets.items():
             labels_map[m_id] = market.short_name
+
+        market_map = dict(self.markets)
+        market_map.update(self.abandoned_markets)
+        n_steps = 0
+        if not eod_portfolio_values_df.empty:
+            n_steps = int(eod_portfolio_values_df["time_step"].nunique())
+        elif not positions_df.empty:
+            n_steps = int(positions_df["time_step"].nunique())
+        calendar_dates = self._infer_calendar_dates(n_steps=n_steps)
 
         plot_agent_history_multicurrency(
             position_history=positions_df,
@@ -829,17 +889,9 @@ class Agent(ABC):
             title=f"Agent {self.agent_id} {str(self)} summary",
             labels_map=labels_map,
             time_label="Simulation day",
+            markets_map=market_map,
+            calendar_dates=calendar_dates,
         )
-
-        # plot_agent_history_many_markets(
-        #     position_history=positions_df,
-        #     cash_history=eod_cash_df,
-        #     value_history=eod_portfolio_values_df,
-        #     output_file=agent_output_file,
-        #     title=f"Agent {self.agent_id} {str(self)} summary",
-        #     labels_map=labels_map,
-        #     time_label="Simulation day",
-        # )
 
     def __str__(self) -> str:
         return f"{self.agent_id}_{self.group}"
