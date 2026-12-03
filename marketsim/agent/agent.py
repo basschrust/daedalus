@@ -16,7 +16,7 @@ from marketsim.loggers.basic import setup_agent_logger
 from marketsim.market import FXRateProvider
 from marketsim.market.knowledge.market_knowledge import MarketKnowledge
 from marketsim.market.price import Price
-from marketsim.plot.daedalus_plot_extensions import (
+from marketsim.plot.agent_portfolio_report import (
     plot_agent_history_multicurrency,
 )
 from marketsim.utils.id_generator import id_generator
