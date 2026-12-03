@@ -89,6 +89,54 @@ market_realism:
 
 The report requires historical OHLCV and sufficient simulated observations. This version generates reports after the simulation; regenerating them from a saved run without simulation is planned separately.
 
+## Pause, checkpoint, and continue a simulation
+
+Long simulations can be **paused safely after a completed end-of-day (EOD)** and resumed later from the same run directory. Checkpointing is currently supported for **local DuckDB** runs; it does not require new YAML settings.
+
+### Stop at a planned day
+
+For example, start a 40-day WIG20 run and stop after the **10th completed simulation day**:
+
+```powershell
+python -m run.simulation_main --dataset wig20 --source duckdb --stop-after-day 10
+```
+
+`--stop-after-day` uses **1-based completed-day counts**, even though internal day indices start at zero. The simulator completes that day's EOD processing, saves its state and a consistent copy of `daedalus.duckdb`, then stops **before the following start-of-day (SOD)**. It prints the resume command and the run directory, such as `output/run_YYYYMMDD_HHMMSS/`.
+
+Inside that run directory, checkpoints are stored under `checkpoints/day_0010/`, with a `checkpoint_latest.json` pointer in `checkpoints/`. Do not modify or delete these files while the run is paused.
+
+### Continue a paused run
+
+Use the **same run directory**, not a new scenario or dataset:
+
+```powershell
+python -m run.simulation_main --continue output/run_YYYYMMDD_HHMMSS
+```
+
+Replace `run_YYYYMMDD_HHMMSS` with the directory printed when your simulation paused. A bare run directory name (for example `--continue run_20261203_150000`) is also supported and resolves beneath `output/`.
+
+You can pause the continuation again at a later EOD:
+
+```powershell
+python -m run.simulation_main --continue output/run_YYYYMMDD_HHMMSS --stop-after-day 20
+```
+
+For a 40-day run, this continues from day 11 through day 20 and writes the next checkpoint. Resume again without `--stop-after-day` to finish the remaining days. If the selected stop day is the **final** simulation day, the run finishes normally instead of creating an unnecessary final checkpoint. Final reports are generated when the simulation completes.
+
+### Recovery after an interrupted continuation
+
+If a resumed process crashes or is terminated **after** it starts running, the active DuckDB may have changed since the saved checkpoint. Normal `--continue` refuses to overwrite a changed database. When you deliberately want to **discard all work after the latest saved checkpoint**, use:
+
+```powershell
+python -m run.simulation_main --continue output/run_YYYYMMDD_HHMMSS --recover-checkpoint
+```
+
+**Warning:** `--recover-checkpoint` rolls the database back to the last consistent checkpoint and loses any later progress. It does **not** make arbitrary interruption equivalent to a planned `--stop-after-day`; work done since the last checkpoint must be simulated again.
+
+Checkpoint loading verifies the stored state, database checksums, **Python major/minor version, source-code fingerprint, and dependency versions**. Use the same environment and keep the code unchanged while the simulation is paused. Only resume checkpoints you created yourself: the saved runtime state uses Python pickle, which is not safe to load from untrusted sources.
+
+The `--continue` command cannot be combined with `--dataset`, a YAML scenario argument, `--prepare-only`, or a non-DuckDB source. It may be combined with `--stop-after-day`; `--recover-checkpoint` is only valid together with `--continue`.
+
 ## Developer commands
 
 ```powershell
