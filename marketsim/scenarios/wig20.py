@@ -24,15 +24,34 @@ from marketsim.scenarios.wig20_options import select_options
 OHLCV = ("open", "high", "low", "close", "volume")
 
 
-def futures_expiration_day(expiry_date, simulation_dates):
-    expiry = pd.Timestamp(expiry_date).date()
+def futures_expiration_day(expiry_date, simulation_dates, *, non_trading_dates=()):
+    """Absolute zero-based expiry session, including dates beyond the run horizon.
 
-    for day, session_date in enumerate(simulation_dates):
+    An expiry beyond the configured horizon is NOT the end of that horizon:
+    the resulting index must remain correct when a checkpoint is extended.
+    Count the same business sessions as load_simulation_dates, using the
+    scenario's excluded trading dates.
+    """
+    if simulation_dates is None or len(simulation_dates) == 0:
+        raise ValueError("simulation_dates required to calculate derivative expiration")
+
+    expiry = pd.Timestamp(expiry_date).date()
+    sessions = [pd.Timestamp(value).date() for value in simulation_dates]
+    if any(left >= right for left, right in zip(sessions, sessions[1:])):
+        raise ValueError("simulation_dates must be strictly increasing")
+
+    for day, session_date in enumerate(sessions):
         if session_date >= expiry:
             return day
 
-    # Contract expires after the simulation horizon.
-    return len(simulation_dates)
+    excluded = _non_trading_dates(non_trading_dates)
+    day = len(sessions)
+    current = sessions[-1] + timedelta(days=1)
+    while current < expiry:
+        if current.weekday() < 5 and current not in excluded:
+            day += 1
+        current += timedelta(days=1)
+    return day
 
 
 def constituents(conn, as_of: date):
@@ -223,6 +242,7 @@ def build_markets(
     contracts=None,
     simulation_dates=None,
     margin_rate=0.10,
+    non_trading_dates=(),
 ):
     """Create stocks first, followed by the WIG20 index."""
     index_level = to_price(index_level)
@@ -270,6 +290,7 @@ def build_markets(
             expiration_day = futures_expiration_day(
                 contract.expiry_date,
                 simulation_dates,
+                non_trading_dates=non_trading_dates,
             )
 
             key = contract.symbol.lower()
@@ -391,6 +412,7 @@ def prepare(conn, settings: dict, root: Path):
         index_level,
         contracts=contracts,
         simulation_dates=simulation_dates,
+        non_trading_dates=holidays,
     )
 
     for option in options:
@@ -414,6 +436,7 @@ def prepare(conn, settings: dict, root: Path):
                 "expiration": futures_expiration_day(
                     option["expiry_date"],
                     simulation_dates,
+                    non_trading_dates=holidays,
                 ),
                 "multiplier": option["multiplier"],
             },

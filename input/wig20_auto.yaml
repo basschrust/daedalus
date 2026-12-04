@@ -484,7 +484,7 @@ markets:
     short_name: FW20Z2620
     instrument_class: future
     underlying: wig20
-    expiration: 5
+    expiration: 10
     multiplier: 20.0
     margin_rate: 0.1
   fw20h2720:
@@ -493,7 +493,7 @@ markets:
     short_name: FW20H2720
     instrument_class: future
     underlying: wig20
-    expiration: 5
+    expiration: 70
     multiplier: 20.0
     margin_rate: 0.1
   fw20m2720:
@@ -502,7 +502,7 @@ markets:
     short_name: FW20M2720
     instrument_class: future
     underlying: wig20
-    expiration: 5
+    expiration: 132
     multiplier: 20.0
     margin_rate: 0.1
   ow20l264150:
@@ -516,7 +516,7 @@ markets:
       strike: '4150.00'
       option_side: CALL
       option_type: European
-      expiration: 5
+      expiration: 10
       multiplier: 10.0
   ow20x264150:
     symbol: OW20X264150
@@ -529,7 +529,7 @@ markets:
       strike: '4150.00'
       option_side: PUT
       option_type: European
-      expiration: 5
+      expiration: 10
       multiplier: 10.0
   ow20l264200:
     symbol: OW20L264200
@@ -542,7 +542,7 @@ markets:
       strike: '4200.00'
       option_side: CALL
       option_type: European
-      expiration: 5
+      expiration: 10
       multiplier: 10.0
   ow20f274200:
     symbol: OW20F274200
@@ -555,7 +555,7 @@ markets:
       strike: '4200.00'
       option_side: CALL
       option_type: European
-      expiration: 5
+      expiration: 132
       multiplier: 10.0
   ow20c274200:
     symbol: OW20C274200
@@ -568,7 +568,7 @@ markets:
       strike: '4200.00'
       option_side: CALL
       option_type: European
-      expiration: 5
+      expiration: 70
       multiplier: 10.0
   ow20x264200:
     symbol: OW20X264200
@@ -581,7 +581,7 @@ markets:
       strike: '4200.00'
       option_side: PUT
       option_type: European
-      expiration: 5
+      expiration: 10
       multiplier: 10.0
   ow20i274200:
     symbol: OW20I274200
@@ -594,7 +594,7 @@ markets:
       strike: '4200.00'
       option_side: CALL
       option_type: European
-      expiration: 5
+      expiration: 197
       multiplier: 10.0
   ow20l264100:
     symbol: OW20L264100
@@ -607,7 +607,7 @@ markets:
       strike: '4100.00'
       option_side: CALL
       option_type: European
-      expiration: 5
+      expiration: 10
       multiplier: 10.0
   ow20x264100:
     symbol: OW20X264100
@@ -620,7 +620,7 @@ markets:
       strike: '4100.00'
       option_side: PUT
       option_type: European
-      expiration: 5
+      expiration: 10
       multiplier: 10.0
   ow20c274100:
     symbol: OW20C274100
@@ -633,7 +633,7 @@ markets:
       strike: '4100.00'
       option_side: CALL
       option_type: European
-      expiration: 5
+      expiration: 70
       multiplier: 10.0
   ow20f274100:
     symbol: OW20F274100
@@ -646,7 +646,7 @@ markets:
       strike: '4100.00'
       option_side: CALL
       option_type: European
-      expiration: 5
+      expiration: 132
       multiplier: 10.0
   ow20u274100:
     symbol: OW20U274100
@@ -659,7 +659,7 @@ markets:
       strike: '4100.00'
       option_side: PUT
       option_type: European
-      expiration: 5
+      expiration: 197
       multiplier: 10.0
   ow20l264250:
     symbol: OW20L264250
@@ -672,7 +672,7 @@ markets:
       strike: '4250.00'
       option_side: CALL
       option_type: European
-      expiration: 5
+      expiration: 10
       multiplier: 10.0
   ow20x264050:
     symbol: OW20X264050
@@ -685,7 +685,7 @@ markets:
       strike: '4050.00'
       option_side: PUT
       option_type: European
-      expiration: 5
+      expiration: 10
       multiplier: 10.0
   ow20l264300:
     symbol: OW20L264300
@@ -698,7 +698,7 @@ markets:
       strike: '4300.00'
       option_side: CALL
       option_type: European
-      expiration: 5
+      expiration: 10
       multiplier: 10.0
   ow20f274300:
     symbol: OW20F274300
@@ -711,7 +711,7 @@ markets:
       strike: '4300.00'
       option_side: CALL
       option_type: European
-      expiration: 5
+      expiration: 132
       multiplier: 10.0
   ow20x264000:
     symbol: OW20X264000
@@ -724,7 +724,7 @@ markets:
       strike: '4000.00'
       option_side: PUT
       option_type: European
-      expiration: 5
+      expiration: 10
       multiplier: 10.0
   ow20l264000:
     symbol: OW20L264000
@@ -737,7 +737,7 @@ markets:
       strike: '4000.00'
       option_side: CALL
       option_type: European
-      expiration: 5
+      expiration: 10
       multiplier: 10.0
   ow20u274000:
     symbol: OW20U274000
@@ -750,7 +750,7 @@ markets:
       strike: '4000.00'
       option_side: PUT
       option_type: European
-      expiration: 5
+      expiration: 197
       multiplier: 10.0
   ow20c274000:
     symbol: OW20C274000
@@ -763,7 +763,7 @@ markets:
       strike: '4000.00'
       option_side: CALL
       option_type: European
-      expiration: 5
+      expiration: 70
       multiplier: 10.0
 historical_prices:
   enabled: true
