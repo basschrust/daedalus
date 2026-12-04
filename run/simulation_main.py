@@ -382,6 +382,13 @@ def check_scenarios() -> bool:
     return not invalid
 
 
+def _print_extension_hint(*, run_dir: Path, additional_days: int = 10) -> None:
+    """Show a ready-to-run extension command after completed checkpointed runs."""
+    directory = Path(run_dir).resolve()
+    print(f"\nTo continue this simulation for another {additional_days} trading sessions:")
+    print(f'python -m run.simulation_main --continue "{directory}" --extend-days {additional_days}')
+
+
 def run_simulation(
     config_file: str,
     *,
@@ -475,6 +482,8 @@ def run_simulation(
         return
 
     report_after_completion(run_dir=output_dir)
+    if local_checkpointing:
+        _print_extension_hint(run_dir=output_dir)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -578,6 +587,7 @@ def main(argv: list[str] | None = None) -> None:
                 target = extend_run(run_dir=continue_dir, additional_days=args.extend_days)
                 print(f"Extended simulation: {target}")
                 report_after_completion(run_dir=target)
+                _print_extension_hint(run_dir=target)
             elif args.report_only or args.agent_report_only:
                 target = report_from_checkpoint(
                     run_dir=continue_dir,
@@ -593,7 +603,9 @@ def main(argv: list[str] | None = None) -> None:
                     recover=args.recover_checkpoint,
                 )
                 if finished:
-                    report_after_completion(run_dir=latest_stage_dir(run_dir=continue_dir))
+                    completed_stage = latest_stage_dir(run_dir=continue_dir)
+                    report_after_completion(run_dir=completed_stage)
+                    _print_extension_hint(run_dir=completed_stage)
         except (CheckpointError, ValueError, OSError) as exc:
             parser.exit(2, f"Checkpoint operation failed: {exc}\n")
         return
