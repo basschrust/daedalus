@@ -1,0 +1,21 @@
+# Reusable WIG20 agent definition: noise_medium
+agent_class: NoiseAgent
+instrument_classes:
+- stock
+- future
+number: 15
+config:
+  lam: 0.3
+  mean_volume: 200
+  mean_spread: 1.5
+  validity_period: 10
+  volume_fraction: 0.03
+  historical_volatility_scale: 0.2
+  max_price_deviation: 0.02
+  volume_basis: notional
+  initial_cash:
+    PLN: 30000000
+  stock_coverage_fraction: 0.3
+  min_noise_agents_per_stock: 3
+  stock_volume_coverage_scale: 1.0
+  coverage_seed: 67

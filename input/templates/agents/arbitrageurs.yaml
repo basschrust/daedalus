@@ -1,0 +1,15 @@
+# Reusable WIG20 agent definition: arbitrageurs
+agent_class: IndexFuturesArbitrageAgent
+number: 5
+config:
+  entry_threshold: 0.0006
+  exit_threshold: 0.0002
+  order_quantity: 5
+  max_order_quantity: 25
+  max_position: 500
+  max_gross_exposure_pln: 100000000
+  volume_aggression: 8.0
+  max_stock_order_quantity: 10000
+  validity_period: 2
+  initial_cash:
+    PLN: 100000000

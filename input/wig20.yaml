@@ -11,7 +11,8 @@ lookback_sessions: 252
 futures_count: 3
 options_count: 20
 
-# Reuse agent definitions through the existing loader
+# Agent groups are defined individually in templates/agents/.
+# Group-specific activation is visible in that agent index.
 agents: !include templates/agents/wig20_agents.yaml
 
 non_trading_dates:

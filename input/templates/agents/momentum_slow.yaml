@@ -1,0 +1,18 @@
+# Reusable WIG20 agent definition: momentum_slow
+agent_class: MomentumAgent
+instrument_classes:
+- stock
+number: 3
+config:
+  momentum_mode: daily
+  daily_lookback: 10
+  threshold: 0.01
+  lam: 0.3
+  mean_volume: 150
+  q_max: 5000
+  aggression: 0.0005
+  volume_fraction: 0.008
+  historical_volatility_scale: 0.7
+  max_price_deviation: 0.09
+  initial_cash:
+    PLN: 10000000

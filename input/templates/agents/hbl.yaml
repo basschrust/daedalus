@@ -1,0 +1,3 @@
+# Reusable WIG20 agent definition: hbl
+agent_class: HBLAgent
+number: 2

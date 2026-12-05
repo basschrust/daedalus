@@ -1,0 +1,26 @@
+# Reusable WIG20 agent definition: noise_wide
+agent_class: NoiseAgent
+number: 8
+config:
+  lam: 0.2
+  # Speculative option flow drops smoothly with OTM distance.
+  option_otm_threshold: 0.75
+  option_otm_activity_strength: 1.2
+  option_otm_size_strength: 0.8
+  mean_volume: 250
+  mean_spread: 4.0
+  validity_period: 20
+  volume_fraction: 0.003
+  historical_volatility_scale: 0.15
+  max_price_deviation: 0.02
+  volume_basis: notional
+  initial_cash:
+    PLN: 30000000
+  min_noise_agents_per_stock: 3
+  stock_coverage_fraction: 0.3
+  stock_volume_coverage_scale: 1.0
+  coverage_seed: 67
+instrument_classes:
+- stock
+- future
+- option
