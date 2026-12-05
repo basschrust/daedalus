@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from marketsim.agent.stock_volume_calibration import calibrated_mean_order_size
+from marketsim.database.agent_execution_activity import load_agent_daily_trade_value
 from marketsim.loggers.basic import setup_agent_logger
 from marketsim.market import FXRateProvider
 from marketsim.market.knowledge.market_knowledge import MarketKnowledge
@@ -874,6 +875,9 @@ class Agent(ABC):
 
         market_map = dict(self.markets)
         market_map.update(self.abandoned_markets)
+        trade_activity = load_agent_daily_trade_value(
+            repository=self.repository, agent_id=self.agent_id
+        )
         n_steps = 0
         if not eod_portfolio_values_df.empty:
             n_steps = int(eod_portfolio_values_df["time_step"].nunique())
@@ -891,6 +895,9 @@ class Agent(ABC):
             time_label="Simulation day",
             markets_map=market_map,
             calendar_dates=calendar_dates,
+            trade_activity=trade_activity,
+            reporting_currency=self.base_currency,
+            fx_rate_provider=self.fx_rate_provider,
         )
 
     def __str__(self) -> str:

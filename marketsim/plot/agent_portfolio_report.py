@@ -68,6 +68,62 @@ def _activity_matrix(position_matrix: pd.DataFrame) -> pd.DataFrame:
     return position_matrix.diff().fillna(position_matrix.iloc[0]).abs()
 
 
+def _executed_turnover(
+    *,
+    trade_activity: pd.DataFrame | None,
+    markets_map: dict[int, Any] | None,
+    reporting_currency: str,
+    fx_rate_provider: Any | None,
+) -> pd.DataFrame:
+    """Compute daily BUY/SELL trade value in reporting currency.
+
+    The database returns the sum of fill quantity times executed price.
+    Futures are valued at *notional*; options use the *premium* paid/received.
+    Applying the instrument multiplier is essential for both.
+    """
+    columns = ["day", "class", "side", "turnover"]
+    if trade_activity is None or trade_activity.empty:
+        return pd.DataFrame(columns=columns)
+    required = {"day", "asset_id", "order_side", "native_turnover"}
+    if not required.issubset(trade_activity.columns):
+        raise ValueError("Incomplete daily agent execution data")
+    result = []
+    for row in trade_activity.itertuples(index=False):
+        asset_id = int(row.asset_id)
+        market = (markets_map or {}).get(asset_id)
+        if market is None:
+            raise ValueError(f"Missing market for executed asset {asset_id}")
+        instrument_class = getattr(market, "instrument_class", None)
+        if instrument_class not in {"stock", "future", "option"}:
+            continue
+        side = int(row.order_side)
+        if side not in {-1, 1}:
+            raise ValueError(f"Invalid executed trade side: {side}")
+        day = int(row.day)
+        native_currency = str(getattr(market, "currency", reporting_currency)).upper()
+        report_currency = reporting_currency.upper()
+        fx_rate = 1.0
+        if native_currency != report_currency:
+            if fx_rate_provider is None:
+                raise ValueError(
+                    f"No FX provider for {native_currency}/{report_currency} on day {day}"
+                )
+            fx_rate = float(
+                fx_rate_provider.get_rate(day=day, base=native_currency, quote=report_currency)
+            )
+        value = float(row.native_turnover) * _market_multiplier(market) * fx_rate
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"Invalid turnover for asset {asset_id} on day {day}")
+        result.append((day, instrument_class, side, value))
+    if not result:
+        return pd.DataFrame(columns=columns)
+    return (
+        pd.DataFrame(result, columns=columns)
+        .groupby(["day", "class", "side"], as_index=False)["turnover"]
+        .sum()
+    )
+
+
 def _instrument_class(asset_id: int, labels_map: dict, markets_map: dict[int, Any] | None) -> str:
     market = (markets_map or {}).get(asset_id)
     instrument_class = getattr(market, "instrument_class", None)
@@ -287,6 +343,9 @@ def plot_agent_history_multicurrency(
     markets_map: dict[int, Any] | None = None,
     calendar_dates: list[str] | None = None,
     agent_type: str | None = None,
+    trade_activity: pd.DataFrame | None = None,
+    reporting_currency: str = "PLN",
+    fx_rate_provider: Any | None = None,
 ) -> None:
     labels_map = labels_map or {}
     output_path = Path(output_file)
@@ -394,6 +453,10 @@ def plot_agent_history_multicurrency(
         labels_map=labels_map,
         time_label=time_label,
         calendar_dates=calendar_dates,
+        trade_activity=trade_activity,
+        markets_map=markets_map,
+        reporting_currency=reporting_currency,
+        fx_rate_provider=fx_rate_provider,
     )
 
     position_matrix = _prepare_position_matrix(active_positions)
@@ -588,15 +651,27 @@ def _plot_overview(
     labels_map: dict,
     time_label: str,
     calendar_dates: list[str] | None,
+    trade_activity: pd.DataFrame | None = None,
+    markets_map: dict[int, Any] | None = None,
+    reporting_currency: str = "PLN",
+    fx_rate_provider: Any | None = None,
 ) -> None:
     position_matrix = _prepare_position_matrix(position_history)
-    activity_matrix = _activity_matrix(position_matrix)
     class_map = {
-        asset_id: _infer_asset_class(_label_for(int(asset_id), labels_map))
+        asset_id: _instrument_class(int(asset_id), labels_map, markets_map)
         for asset_id in position_matrix.columns
     }
-    categories = ["stock", "future", "option", "other"]
-    fig, axes = plt.subplots(4, 1, figsize=(12, 14), sharex=True, squeeze=False)
+    # The former third panel was a quantity-based approximation from EOD
+    # inventory differences. Its three replacements show actual executed value
+    # and have independent scales (all in the same reporting currency).
+    fig, axes = plt.subplots(
+        6,
+        1,
+        figsize=(12, 17),
+        sharex=True,
+        squeeze=False,
+        gridspec_kw={"height_ratios": [2.0, 1.5, 1.4, 1.4, 1.4, 1.5]},
+    )
     axes = axes[:, 0]
 
     if not value_history.empty:
@@ -613,28 +688,46 @@ def _plot_overview(
         axes[1].legend(title="Currency", loc="best")
     axes[1].grid(alpha=0.3)
 
-    for category in categories:
-        asset_ids = [asset_id for asset_id, kind in class_map.items() if kind == category]
-        if not asset_ids:
-            continue
-        series = activity_matrix[asset_ids].sum(axis=1)
-        axes[2].plot(series.index, series.values, linewidth=1.6, label=category.title())
-    axes[2].set_ylabel("Trade activity")
-    axes[2].set_title("Approximate trades = sum of absolute EOD value changes in position count")
-    if axes[2].lines:
-        axes[2].legend(loc="best")
-    axes[2].grid(alpha=0.3)
+    executed = _executed_turnover(
+        trade_activity=trade_activity,
+        markets_map=markets_map,
+        reporting_currency=reporting_currency,
+        fx_rate_provider=fx_rate_provider,
+    )
+    if not value_history.empty:
+        days = sorted(set(value_history["time_step"].astype(int)))
+    elif not position_matrix.empty:
+        days = sorted(set(int(t) for t in position_matrix.index))
+    else:
+        days = sorted(set(executed["day"].astype(int))) if not executed.empty else []
 
-    for category in categories:
+    for axis, kind, label in zip(
+        axes[2:5], ("stock", "future", "option"), ("Stocks", "Futures", "Options")
+    ):
+        subset = executed.loc[executed["class"] == kind] if not executed.empty else executed
+        buys = subset.loc[subset["side"] == 1].set_index("day")["turnover"]
+        sells = subset.loc[subset["side"] == -1].set_index("day")["turnover"]
+        if days:
+            axis.bar(days, buys.reindex(days, fill_value=0.0), label="Buys", color="tab:green")
+            axis.bar(days, -sells.reindex(days, fill_value=0.0), label="Sells", color="tab:red")
+        axis.axhline(0, linewidth=0.8, color="black", alpha=0.6)
+        axis.set_ylabel(f"{label} ({reporting_currency.upper()})")
+        axis.grid(axis="y", alpha=0.25)
+        if kind == "stock":
+            axis.set_title("Executed turnover — buys (+) / sells (−); independent scales")
+        if not subset.empty:
+            axis.legend(loc="upper right", fontsize=8, ncol=2)
+
+    for category in ("stock", "future", "option", "other"):
         asset_ids = [asset_id for asset_id, kind in class_map.items() if kind == category]
         if not asset_ids:
             continue
         counts = (position_matrix[asset_ids] != 0).sum(axis=1)
-        axes[3].plot(counts.index, counts.values, linewidth=1.6, label=category.title())
-    axes[3].set_ylabel("Open positions")
-    if axes[3].lines:
-        axes[3].legend(loc="best")
-    axes[3].grid(alpha=0.3)
+        axes[5].plot(counts.index, counts.values, linewidth=1.6, label=category.title())
+    axes[5].set_ylabel("Open positions")
+    if axes[5].lines:
+        axes[5].legend(loc="best")
+    axes[5].grid(alpha=0.3)
 
     time_steps = (
         list(position_matrix.index)
@@ -642,7 +735,7 @@ def _plot_overview(
         else list(value_history.get("time_step", []))
     )
     _decorate_time_axis(
-        axes[3], time_label=time_label, calendar_dates=calendar_dates, time_steps=time_steps
+        axes[5], time_label=time_label, calendar_dates=calendar_dates, time_steps=time_steps
     )
     fig.suptitle(f"{title} — Overview")
     fig.tight_layout()
