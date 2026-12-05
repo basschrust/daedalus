@@ -394,9 +394,14 @@ class NoiseAgent(Agent):
                     price = max(price, opposing) if side == BUY else min(price, opposing)
             if not math.isfinite(price) or price <= 0:
                 continue
+            # A positive sub-tick premium may round to zero in Price.
+            # Skip it rather than submitting an invalid or artificial quote.
+            order_price = Price(price)
+            if order_price <= 0:
+                continue
 
             order = Order(
-                price=Price(price),
+                price=order_price,
                 quantity=quantity,
                 agent_id=self.agent_id,
                 day=self.current_day,
