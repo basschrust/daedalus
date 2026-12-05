@@ -15,7 +15,10 @@ from hashlib import sha256
 import numpy as np
 import pandas as pd
 
+from marketsim.market.fundamental_return_regime import FundamentalReturnRegime
 from marketsim.simulator.simulator import Simulator
+
+FUNDAMENTAL_SEED = 1729  # Separate stream from VolumeRegime(seed=67).
 
 
 def _symbol(market: object) -> str:
@@ -195,6 +198,98 @@ class DailyRiskCalibration:
         return calibration_id
 
 
+def _fundamental_state(
+    simulator: Simulator,
+    calibration: DailyRiskCalibration | None,
+) -> tuple[FundamentalReturnRegime, dict[str, float], dict[str, object], str] | None:
+    """Use one pre-simulation covariance model for all stock agents.
+
+    Never incorporate the simulation's future EOD values into this calibration.
+    Existing daily VaR calibration is reused whenever it is available.
+    """
+    stocks: dict[str, object] = {}
+    for market in simulator.markets.values():
+        if market.instrument_class != "stock":
+            continue
+        symbol = _symbol(market)
+        if not symbol or symbol in stocks:
+            raise ValueError(f"Duplicate or missing fundamental stock symbol: {symbol!r}")
+        stocks[symbol] = market
+    if not stocks or not simulator.historical_ohlcv_by_symbol or not simulator.simulation_dates:
+        return None
+    ordered = sorted(stocks)
+    if calibration is not None:
+        closes = {symbol: calibration.series[symbol] for symbol in ordered}
+        calibration_id = calibration.latest_calibration_id
+        lookback = calibration.lookback_sessions
+    else:
+        history = {
+            str(key).upper(): value for key, value in simulator.historical_ohlcv_by_symbol.items()
+        }
+        if missing := set(ordered) - set(history):
+            raise ValueError(
+                f"Missing historical stock closes for fundamental regime: {sorted(missing)}"
+            )
+        closes = {}
+        for symbol in ordered:
+            frame = history[symbol]
+            if "close" not in frame or frame.index.has_duplicates:
+                raise ValueError(f"Invalid fundamental history for {symbol}")
+            series = {}
+            for stamp, raw in frame["close"].items():
+                session = pd.Timestamp(stamp).date()
+                if session >= simulator.simulation_dates[0]:
+                    raise ValueError(f"Fundamental history overlaps simulation for {symbol}")
+                if session in series:
+                    raise ValueError(f"Duplicate fundamental session for {symbol}: {session}")
+                series[session] = _positive_price(symbol, raw)
+            if not series:
+                raise ValueError(f"Missing historical stock closes for {symbol}")
+            closes[symbol] = series
+        calibration_id = None
+        lookback = 250
+
+    common = set.intersection(*(set(closes[symbol]) for symbol in ordered))
+    sessions = sorted(common)[-lookback:]
+    if len(sessions) < 3:
+        raise ValueError("Fundamental regime needs at least three aligned historical sessions")
+    for symbol in ordered:
+        aligned = sorted(day for day in closes[symbol] if sessions[0] <= day <= sessions[-1])
+        if aligned != sessions or max(closes[symbol]) != sessions[-1]:
+            raise ValueError(f"Fundamental history is not aligned for {symbol}")
+    prices = np.array(
+        [[closes[symbol][day] for symbol in ordered] for day in sessions],
+        dtype=float,
+    )
+    returns = np.diff(np.log(prices), axis=0)
+    mean = returns.mean(axis=0)
+    covariance = np.atleast_2d(np.cov(returns, rowvar=False, ddof=1))
+    covariance = (covariance + covariance.T) / 2
+    if calibration_id is None:
+        digest = sha256()
+        for session, values in zip(sessions, prices):
+            digest.update(session.isoformat().encode("ascii"))
+            for symbol, value in zip(ordered, values):
+                digest.update(f"|{symbol}:{value:.17g}".encode("ascii"))
+            digest.update(b"\n")
+        calibration_id = f"FUND-{sessions[-1]:%Y%m%d}-{digest.hexdigest()[:24]}"
+    instruments = [
+        (symbol, float(mean[i]), float(np.sqrt(max(0.0, covariance[i, i]))))
+        for i, symbol in enumerate(ordered)
+    ]
+    pairs = [
+        (ordered[i], ordered[j], float(covariance[i, j]))
+        for i in range(len(ordered))
+        for j in range(i + 1, len(ordered))
+    ]
+    initial = {symbol: closes[symbol][sessions[-1]] for symbol in ordered}
+
+    regime = FundamentalReturnRegime.from_statistics_rows(
+        calibration_id, instruments, pairs, symbols=ordered, seed=FUNDAMENTAL_SEED
+    )
+    return regime, initial, stocks, calibration_id
+
+
 class DailyCalibratedSimulator(Simulator):
     """Run risk calibration and all three EoD VaRs with immutable daily IDs."""
 
@@ -208,14 +303,69 @@ class DailyCalibratedSimulator(Simulator):
             self.daily_risk_calibration = DailyRiskCalibration(self, lookback_sessions=lookback)
             self.current_risk_calibration_id = self.daily_risk_calibration.latest_calibration_id
 
-    def eod(self, day: int) -> None:
-        # Market and agent EoD must finish first: the new calibration contains
-        # today's closing prices, and risk uses the already-settled positions.
-        super().eod(day)
-        if self.daily_risk_calibration is None:
-            return
-        from marketsim.risk.eod_var import write_eod_var
+        # A single shared, cutoff-only process: agents see the same underlying
+        # fundamentals but retain their own inventory-dependent private values.
+        fundamental = _fundamental_state(self, self.daily_risk_calibration)
+        self.fundamental_return_regime = fundamental[0] if fundamental else None
+        self.fundamental_initial_prices = fundamental[1] if fundamental else {}
+        self.fundamental_stock_markets = fundamental[2] if fundamental else {}
+        self.fundamental_calibration_id = fundamental[3] if fundamental else None
+        if fundamental is not None:
+            for agent in self.agents.values():
+                agent.fundamental_return_regime = self.fundamental_return_regime
+                agent.fundamental_initial_prices = self.fundamental_initial_prices
+            self.logger.info(
+                f"Fundamental regime: {len(self.fundamental_stock_markets)} stocks, "
+                f"historical calibration {self.fundamental_calibration_id}"
+            )
 
-        self.current_risk_calibration_id = self.daily_risk_calibration.append_eod(self, day)
-        write_eod_var(self, day, self.daily_risk_calibration, self.risk_var)
-        self.logger.info(f"Risk model and all VaRs EoD {day}: {self.current_risk_calibration_id}")
+    def eod(self, day: int) -> None:
+        # Market and agent EoD finish before we record traded-versus-hidden
+        # prices; fundamental shocks are independent of today's trades.
+        super().eod(day)
+        if self.fundamental_return_regime is not None:
+            from marketsim.database.risk.fundamental_values import (
+                save_eod_fundamental_values,
+            )
+
+            rows = []
+            for symbol, market in sorted(self.fundamental_stock_markets.items()):
+                fundamental = self.fundamental_return_regime.value(
+                    day, symbol, self.fundamental_initial_prices[symbol]
+                )
+                market_close = _positive_price(symbol, market.last_traded_price)
+                rows.append(
+                    {
+                        "day": day,
+                        "asset_id": market.asset_id,
+                        "symbol": symbol,
+                        "fundamental_price": fundamental,
+                        "market_close": market_close,
+                        "gap_pct": 100.0 * (market_close / fundamental - 1.0),
+                        "calibration_id": self.fundamental_calibration_id,
+                        "seed": FUNDAMENTAL_SEED,
+                    }
+                )
+            save_eod_fundamental_values(repository=self.repository, rows=rows)
+
+        if self.daily_risk_calibration is not None:
+            from marketsim.risk.eod_var import write_eod_var
+
+            self.current_risk_calibration_id = self.daily_risk_calibration.append_eod(self, day)
+            write_eod_var(self, day, self.daily_risk_calibration, self.risk_var)
+            self.logger.info(
+                f"Risk model and all VaRs EoD {day}: {self.current_risk_calibration_id}"
+            )
+
+    def end_sim(self) -> None:
+        super().end_sim()
+        if self.fundamental_return_regime is not None:
+            from pathlib import Path
+
+            from marketsim.plot.fundamental_values import plot_fundamental_values
+
+            figures = plot_fundamental_values(
+                repository=self.repository,
+                output_dir=Path(self.output_dir) / "fundamental_values",
+            )
+            self.logger.info(f"Fundamental value plots: {len(figures)}")

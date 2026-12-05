@@ -59,7 +59,8 @@ def _mock_simulation(monkeypatch, tmp_path: Path, *, completed: bool) -> tuple[M
     monkeypatch.setattr(cli, "DailyCalibratedSimulator", lambda **_: simulator)
     monkeypatch.setattr(cli, "validate_checkpoint_serializable", lambda **_: None)
     monkeypatch.setattr(cli, "prepare_run_inputs", lambda **_: None)
-    monkeypatch.setattr(cli, "run_days", lambda **_: completed)
+    runner = Mock(return_value=completed)
+    monkeypatch.setattr(cli, "run_days", runner)
     seen = []
 
     def after(*, run_dir):
@@ -71,10 +72,13 @@ def _mock_simulation(monkeypatch, tmp_path: Path, *, completed: bool) -> tuple[M
     return simulator, seen
 
 
-def test_full_simulation_reports_only_after_database_close(tmp_path, monkeypatch):
+def test_full_simulation_checkpoints_and_reports_only_after_database_close(tmp_path, monkeypatch):
     simulator, calls = _mock_simulation(monkeypatch, tmp_path, completed=True)
     cli.run_simulation("wig20_auto.yaml")
-    simulator.run.assert_called_once()
+    # Normal local DuckDB execution must now use run_days, never the older
+    # uncheckpointed Simulator.run() path.
+    simulator.run.assert_not_called()
+    simulator.repository.close.assert_called_once()
     assert calls == [tmp_path]
 
 
@@ -89,12 +93,35 @@ def test_resume_only_reports_on_completed_run(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "load_dotenv", lambda *args: None)
     events = []
     monkeypatch.setattr(cli, "report_after_completion", lambda *, run_dir: events.append(run_dir))
+    monkeypatch.setattr(cli, "latest_stage_dir", lambda *, run_dir: run_dir.resolve())
     monkeypatch.setattr(cli, "resume_run", lambda **kwargs: False)
     cli.main(["--continue", str(tmp_path)])
     assert events == []
     monkeypatch.setattr(cli, "resume_run", lambda **kwargs: True)
     cli.main(["--continue", str(tmp_path)])
     assert events == [tmp_path.resolve()]
+
+
+def test_extension_cli_reports_from_new_stage(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "load_dotenv", lambda *args: None)
+    events = []
+    stage = tmp_path / "extensions" / "through_day_0050"
+    monkeypatch.setattr(cli, "extend_run", lambda **kwargs: stage)
+    monkeypatch.setattr(cli, "report_after_completion", lambda *, run_dir: events.append(run_dir))
+    cli.main(["--continue", str(tmp_path), "--extend-days", "10"])
+    assert events == [stage]
+
+
+def test_report_only_does_not_resume_or_trade(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "load_dotenv", lambda *args: None)
+    reporter = Mock(return_value=tmp_path / "reports" / "rebuild_0001")
+    resumer = Mock()
+    monkeypatch.setattr(cli, "report_from_checkpoint", reporter)
+    monkeypatch.setattr(cli, "resume_run", resumer)
+    monkeypatch.setattr(cli, "report_after_completion", lambda **kwargs: [])
+    cli.main(["--continue", str(tmp_path), "--agent-report-only"])
+    reporter.assert_called_once_with(run_dir=tmp_path, agent_only=True)
+    resumer.assert_not_called()
 
 
 def test_old_partial_greeks_plotter_removed():

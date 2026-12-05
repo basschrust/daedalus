@@ -89,6 +89,111 @@ market_realism:
 
 The report requires historical OHLCV and sufficient simulated observations. This version generates reports after the simulation; regenerating them from a saved run without simulation is planned separately.
 
+## Pause, checkpoint, and continue a simulation
+
+Long simulations can be **paused safely after a completed end-of-day (EOD)** and resumed later from the same run directory. Checkpointing is currently supported for **local DuckDB** runs; it does not require new YAML settings.
+
+### Stop at a planned day
+
+For example, start a 40-day WIG20 run and stop after the **10th completed simulation day**:
+
+```powershell
+python -m run.simulation_main --dataset wig20 --source duckdb --stop-after-day 10
+```
+
+`--stop-after-day` uses **1-based completed-day counts**, even though internal day indices start at zero. The simulator completes that day's EOD processing, saves its state and a consistent copy of `daedalus.duckdb`, then stops **before the following start-of-day (SOD)**. It prints the resume command and the run directory, such as `output/run_YYYYMMDD_HHMMSS/`.
+
+Inside that run directory, checkpoints are stored under `checkpoints/day_0010/`, with a `checkpoint_latest.json` pointer in `checkpoints/`. Do not modify or delete these files while the run is paused.
+
+### Continue a paused run
+
+Use the **same run directory**, not a new scenario or dataset:
+
+```powershell
+python -m run.simulation_main --continue output/run_YYYYMMDD_HHMMSS
+```
+
+Replace `run_YYYYMMDD_HHMMSS` with the directory printed when your simulation paused. A bare run directory name (for example `--continue run_20261203_150000`) is also supported and resolves beneath `output/`.
+
+You can pause the continuation again at a later EOD:
+
+```powershell
+python -m run.simulation_main --continue output/run_YYYYMMDD_HHMMSS --stop-after-day 20
+```
+
+For a 40-day run, this continues from day 11 through day 20 and writes the next checkpoint. Resume again without `--stop-after-day` to finish the remaining days. If the selected stop day is the **final** simulation day, the run finishes normally, saves a terminal EOD checkpoint, and generates its reports.
+
+### Recovery after an interrupted continuation
+
+If a resumed process crashes or is terminated **after** it starts running, the active DuckDB may have changed since the saved checkpoint. Normal `--continue` refuses to overwrite a changed database. When you deliberately want to **discard all work after the latest saved checkpoint**, use:
+
+```powershell
+python -m run.simulation_main --continue output/run_YYYYMMDD_HHMMSS --recover-checkpoint
+```
+
+**Warning:** `--recover-checkpoint` rolls the database back to the last consistent checkpoint and loses any later progress. It does **not** make arbitrary interruption equivalent to a planned `--stop-after-day`; work done since the last checkpoint must be simulated again.
+
+Checkpoint loading verifies the stored state, database checksums, **Python major/minor version, source-code fingerprint, and dependency versions**. Use the same environment and keep the code unchanged while the simulation is paused. Only resume checkpoints you created yourself: the saved runtime state uses Python pickle, which is not safe to load from untrusted sources.
+
+The `--continue` command cannot be combined with `--dataset`, a YAML scenario argument, `--prepare-only`, or a non-DuckDB source. It may be combined with `--stop-after-day`; `--recover-checkpoint` is only valid together with `--continue`.
+
+## Final EOD checkpoints, report snapshots, and extensions
+
+**Only `python -m run.simulation_main` is an entry point.** The checkpoint and reporting modules are internal. For local DuckDB runs, Daedalus automatically saves a **terminal EOD checkpoint before generating any reports**, including for simulations that were not configured with `--stop-after-day`. This preserves the fully settled agent and market state and allows the run to be extended later.
+
+### Extend a completed simulation
+
+Suppose `output/run_YYYYMMDD_HHMMSS` has finished 40 trading sessions. Add **10 more sessions** without replaying the first 40:
+
+```powershell
+python -m run.simulation_main --continue output/run_YYYYMMDD_HHMMSS --extend-days 10
+```
+
+The extension preserves agent inventories, cash, risk calibration, stochastic state, existing trading observations, and original calendar dates. The new simulation continues on days **41–50** and generates reports covering all 50 days. You can run the same command again against the **original** run directory to extend the latest completed stage by another 10 sessions (to day 60).
+
+The original database, configuration, reports, and EOD-40 checkpoint are **not overwritten**. Each extension is stored independently, for example:
+
+```text
+output/run_YYYYMMDD_HHMMSS/
+  daedalus.duckdb                         # original 40-day database
+  checkpoints/day_0040/                  # original terminal EOD state
+  agents_multimarket/                    # original 40-day reports
+  extensions/
+    through_day_0050/
+      daedalus.duckdb                     # continued 50-day database
+      checkpoints/day_0040/              # extension starting boundary
+      checkpoints/day_0050/              # terminal EOD state
+      agents_multimarket/                # new full-history reports
+      risk_report/
+      market_realism/
+```
+
+If an extension is interrupted, its separate directory remains recoverable through the **same entry point**. You may specify the extension directory explicitly or pass the original run path to continue the latest paused extension:
+
+```powershell
+python -m run.simulation_main --continue output/run_YYYYMMDD_HHMMSS --recover-checkpoint
+```
+
+Recovery intentionally discards only trading work performed **after the last checkpoint of the selected stage**. It does not roll back or overwrite previous completed stages. You should only use it after checking that no other process is writing to the stage's DuckDB.
+
+### Generate reports without trading
+
+You can render a fresh, **versioned report snapshot** from a paused or completed EOD checkpoint:
+
+```powershell
+python -m run.simulation_main --continue output/run_YYYYMMDD_HHMMSS --report-only
+```
+
+For **agent portfolio plots only**, use:
+
+```powershell
+python -m run.simulation_main --continue output/run_YYYYMMDD_HHMMSS --agent-report-only
+```
+
+Each invocation creates a distinct directory such as `reports/rebuild_0001/`, `reports/rebuild_0002/` within the selected latest stage. Reporting uses a separate copy of the EOD database and does not execute SOD/EOD trading or change the original checkpoint. The original reports and trading history remain untouched.
+
+**Limitations:** Extensions require a checkpoint created by this version at the **final EOD** of a local DuckDB simulation. Older completed runs with only an intermediate checkpoint cannot safely be extended. The same Python version, dependency versions, and Daedalus source fingerprint are required. Dates follow the original trading calendar; existing derivative contracts are preserved, but additional listings are not created automatically. For instruments denominated in a foreign currency, corresponding FX rates must also cover the added sessions. Extension stages store independent DuckDB copies, so plan for extra disk space.
+
 ## Developer commands
 
 ```powershell
