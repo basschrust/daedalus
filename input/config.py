@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from copy import deepcopy
 from datetime import datetime
 from difflib import get_close_matches
 from pathlib import Path
@@ -56,8 +57,47 @@ def _load_yaml(path: Path) -> object:
         ) from exc
 
 
+def _merge_included_mapping(base: dict, overrides: dict) -> dict:
+    """Recursively override mapping keys; other values (including lists) replace."""
+    merged = deepcopy(base)
+    for key, value in overrides.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_included_mapping(merged[key], value)
+        else:
+            merged[key] = deepcopy(value)
+    return merged
+
+
 def include_constructor(loader: IncludeLoader, node: yaml.Node) -> object:
-    relative_path = loader.construct_scalar(node)
+    """Include a YAML file, optionally overriding selected nested mapping keys.
+
+    Old form: !include relative/path.yaml
+    Direct form: !include {path: relative/path.yaml, number: 5}
+    Legacy form: !include {path: relative/path.yaml, overrides: {number: 5}}
+    Direct keys and legacy overrides cannot be mixed in one include.
+    """
+    if isinstance(node, yaml.ScalarNode):
+        relative_path = loader.construct_scalar(node)
+        overrides = {}
+    elif isinstance(node, yaml.MappingNode):
+        specification = loader.construct_mapping(node, deep=True)
+        relative_path = specification.get("path")
+        direct_keys = {key: value for key, value in specification.items() if key != "path"}
+        if "overrides" in direct_keys:
+            if len(direct_keys) != 1:
+                raise ScenarioConfigurationError(
+                    "!include cannot mix 'overrides' with direct setting keys."
+                )
+            overrides = direct_keys["overrides"]
+            if not isinstance(overrides, dict):
+                raise ScenarioConfigurationError("!include overrides must be a mapping.")
+        else:
+            overrides = direct_keys
+    else:
+        raise ScenarioConfigurationError("!include expects a filename or a mapping.")
+
+    if not isinstance(relative_path, str) or not relative_path.strip():
+        raise ScenarioConfigurationError("!include path must be a nonempty filename.")
     parent = Path(loader.name).parent
     template = (parent / relative_path).resolve()
     if not template.is_relative_to(INPUT_DIR.resolve()):
@@ -69,7 +109,14 @@ def include_constructor(loader: IncludeLoader, node: yaml.Node) -> object:
         raise ScenarioConfigurationError(
             f"Missing template '{relative_path}' included by '{_short_path(Path(loader.name))}'."
         )
-    return _load_yaml(template)
+    included = _load_yaml(template)
+    if not overrides:
+        return included
+    if not isinstance(included, dict):
+        raise ScenarioConfigurationError(
+            f"Template '{relative_path}' must contain a mapping to accept overrides."
+        )
+    return _merge_included_mapping(included, overrides)
 
 
 IncludeLoader.add_constructor("!include", include_constructor)

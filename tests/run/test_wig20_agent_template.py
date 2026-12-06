@@ -1,33 +1,24 @@
 """WIG20 scenario groups must be direct, even when old YAML was generated."""
 
-from pathlib import Path
+import shutil
 
 import pytest
-import yaml
 
 from input import config as scenario_config
 
 
 def test_wig20_template_contains_agent_groups_not_agents_wrapper():
-    root = Path(__file__).resolve().parents[2]
-    template = yaml.safe_load(
-        (root / "input" / "templates" / "agents" / "wig20_agents.yaml").read_text(encoding="utf-8")
-    )
-    assert "agents" not in template
-    assert len(template) >= 10
-    assert all(isinstance(group, dict) and group.get("agent_class") for group in template.values())
+    groups = scenario_config.load_config("wig20.yaml")["agents"]
+    assert "agents" not in groups
+    assert len(groups) >= 10
+    assert all(isinstance(group, dict) and group.get("agent_class") for group in groups.values())
 
 
 def test_wig20_include_resolves_direct_groups(tmp_path, monkeypatch):
     inputs = tmp_path / "input"
     template_dir = inputs / "templates" / "agents"
-    template_dir.mkdir(parents=True)
-    source = (
-        Path(__file__).resolve().parents[2] / "input" / "templates" / "agents" / "wig20_agents.yaml"
-    )
-    (template_dir / "wig20_agents.yaml").write_text(
-        source.read_text(encoding="utf-8"), encoding="utf-8"
-    )
+    source = scenario_config.INPUT_DIR / "templates" / "agents"
+    shutil.copytree(source, template_dir)
     (inputs / "wig20.yaml").write_text(
         "agents: !include templates/agents/wig20_agents.yaml\n",
         encoding="utf-8",

@@ -129,15 +129,23 @@ def test_effective_local_calibration_id_is_saved_in_run_yaml(monkeypatch, tmp_pa
         configuration["risk_greeks"]["calibration_id"] = "SIM-LOCAL"
 
     monkeypatch.setattr(cli, "sync_greeks_calibration", local_calibration)
-    # The complete report is post-processing and must not affect calibration.
     monkeypatch.setattr(cli, "report_after_completion", lambda **kwargs: [])
+    monkeypatch.setattr(
+        cli,
+        "prepare_run_inputs",
+        lambda *, config, input_dir, run_dir: (run_dir / "market_structure.yaml").write_text(
+            yaml.safe_dump(config), encoding="utf-8"
+        ),
+    )
+    monkeypatch.setattr(cli, "validate_checkpoint_serializable", lambda **kwargs: None)
+    monkeypatch.setattr(cli, "run_days", lambda **kwargs: True)
 
     cli.run_simulation("wig20_auto.yaml")
 
     saved = yaml.safe_load((tmp_path / "market_structure.yaml").read_text())
     assert saved["risk_greeks"]["calibration_id"] == "SIM-LOCAL"
     assert saved.get("output_dir") is None
-    simulator.run.assert_called_once()
+    simulator.run.assert_not_called()
 
 
 def test_locked_shared_cache_falls_back_to_local_daily_calibration(monkeypatch):

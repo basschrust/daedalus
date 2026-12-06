@@ -20,6 +20,7 @@ from marketsim.database.risk.risk_reporting_queries import (
     load_wig20_greeks,
 )
 from marketsim.market.historical_prices import load_historical_prices
+from marketsim.plot.performance_report import write_performance_report
 from marketsim.plot.risk_report import (
     add_var_percent,
     agent_ranking_plot,
@@ -177,6 +178,19 @@ def _historical_reporting_if_enabled(*, db_path: Path, output_dir: Path) -> bool
     return True
 
 
+def _performance_report_if_available(*, db_path: Path, output_dir: Path) -> list[Path]:
+    """Export optional performance only when a real run database exists.
+
+    Older mock-only risk reports have no database on disk, and tests for mode
+    routing may deliberately use an empty placeholder file. Neither should
+    trigger an unrelated DuckDB connection. A nonempty, invalid/locked run DB
+    still raises normally: genuine database failures must not be hidden.
+    """
+    if not db_path.is_file() or db_path.stat().st_size == 0:
+        return []
+    return write_performance_report(db_path=db_path, output_dir=output_dir)
+
+
 def generate_report(
     *,
     db_path: Path,
@@ -207,7 +221,8 @@ def generate_report(
         if volatility_plot is not None:
             plots.append(volatility_plot)
             print(f"Volatility history: {volatility_plot}")
-        elif not plots:
+        plots.extend(_performance_report_if_available(db_path=db_path, output_dir=output_dir))
+        if not plots:
             print("Risk report: nothing to generate.")
         return plots
 
@@ -291,6 +306,7 @@ def generate_report(
     if volatility_plot is not None:
         images.append(volatility_plot)
         print(f"Volatility history: {volatility_plot}")
+    images.extend(_performance_report_if_available(db_path=db_path, output_dir=output_dir))
     _print_completion_summary(
         output_dir=output_dir,
         methods=set(risk["method"].dropna().astype(str)),

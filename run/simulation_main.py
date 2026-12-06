@@ -46,7 +46,10 @@ from marketsim.scenarios.wig20_options import derivative_coverage_destination
 from marketsim.simulator import Simulator
 from marketsim.simulator.checkpoint import (
     CheckpointError,
+    extend_run,
+    latest_stage_dir,
     prepare_run_inputs,
+    report_from_checkpoint,
     resume_run,
     run_days,
     validate_checkpoint_serializable,
@@ -143,9 +146,6 @@ def prepare_dataset(
                 f"Ikaros local snapshot through {cutoff} is not yet a complete "
                 f"WIG20 input. Prepared simulation cache is untouched.\n  - {details}"
             )
-        # Freshness mismatches are resolved against the same staged snapshot,
-        # including the index, all 20 stocks and every selected futures contract.
-        # Do not silently downgrade for missing metadata or malformed inputs.
         rejected: list[str] = []
         if issues:
             cutoff, rejected = latest_complete_wig20_cutoff(
@@ -153,8 +153,6 @@ def prepare_dataset(
                 latest_index_date=latest_index_date,
                 settings=settings,
             )
-        # Prepare into a temporary directory so any error leaves the existing
-        # generated YAML/CSV pair intact. Ikaros's connection is already closed.
         with TemporaryDirectory(prefix="daedalus_local_prepare_", dir=ROOT) as temp:
             work_root = Path(temp)
             with CachedIkarosConnection(cache_path=cache.db_path) as connection:
@@ -198,7 +196,6 @@ def prepare_dataset(
     ):
         return generated_file, realism_enabled
 
-    # Only the cache miss/stale path needs to log into Snowflake.
     try:
         connection = connect()
     except Exception as exc:
@@ -291,7 +288,6 @@ def ensure_historical_input(*, config_file: str, scenario: dict) -> bool:
             print("Restored matching WIG20 history from the local DuckDB cache.")
             return False
     except (OSError, ValueError, duckdb.Error):
-        # If DuckDB is locked, local Ikaros or Snowflake may still be available.
         print("The local market cache is unavailable; checking other data sources.")
 
     failures: list[str] = []
@@ -373,7 +369,7 @@ def check_scenarios() -> bool:
     if needs_history:
         print(
             f"Historical input needed: {len(needs_history)} scenarios "
-            "(their YAML is valid, but their CSV is not installed)."
+            "(their YAML is valid, but its CSV is not installed)."
         )
         print("  " + ", ".join(needs_history))
     if invalid:
@@ -386,6 +382,13 @@ def check_scenarios() -> bool:
     return not invalid
 
 
+def _print_extension_hint(*, run_dir: Path, additional_days: int = 10) -> None:
+    """Show a ready-to-run extension command after completed checkpointed runs."""
+    directory = Path(run_dir).resolve()
+    print(f"\nTo continue this simulation for another {additional_days} trading sessions:")
+    print(f'python -m run.simulation_main --continue "{directory}" --extend-days {additional_days}')
+
+
 def run_simulation(
     config_file: str,
     *,
@@ -396,11 +399,9 @@ def run_simulation(
     config = load_config(config_file)
     _verify_simulation_config(config_file=config_file, config=config)
     if ensure_historical_input(config_file=config_file, scenario=config):
-        # Preparation may refresh the generated instruments and dates.
         config = load_config(config_file)
         _verify_simulation_config(config_file=config_file, config=config)
 
-    # Validate ordinary inputs before starting a run or creating an output directory.
     try:
         historical = load_historical_prices(config=config, config_dir=INPUT_DIR)
     except (OSError, ValueError) as exc:
@@ -420,19 +421,22 @@ def run_simulation(
         raise ScenarioConfigurationError(f"--stop-after-day must be between 1 and {config['days']}")
 
     output_dir = run_dir if run_dir is not None else create_run_directory()
-    # Preserve the resolved configuration for inspection and reproducibility.
     with (output_dir / "market_structure.yaml").open("w", encoding="utf-8") as stream:
         yaml.safe_dump(config, stream, sort_keys=False, default_flow_style=False)
 
     config["output_dir"] = output_dir
-    if stop_after_day is not None:
-        prepare_run_inputs(config=config, input_dir=INPUT_DIR, run_dir=output_dir)
+    local_checkpointing = (config.get("database") or {}).get("driver", "duckdb") == "duckdb"
+    if local_checkpointing:
+        # Freeze the historical inputs for every checkpointed run, not only planned pauses.
+        persisted = {key: value for key, value in config.items() if key != "output_dir"}
+        prepare_run_inputs(config=persisted, input_dir=INPUT_DIR, run_dir=output_dir)
+    elif stop_after_day is not None:
+        raise CheckpointError("--stop-after-day currently requires a local DuckDB repository")
 
     sim_kwargs = kwargs_for(Simulator, config)
     sim_kwargs["historical_ohlcv_by_symbol"] = historical
     sim_kwargs["simulation_dates"] = simulation_dates
 
-    # Ordinary YAML configurations can opt in via market_realism.enabled.
     realism_enabled = realism_enabled or config.get("market_realism", {}).get("enabled", False)
     realism_report = MarketRealismReport() if realism_enabled else None
     sim_kwargs["market_realism_report"] = realism_report
@@ -447,26 +451,25 @@ def run_simulation(
 
     simulator = DailyCalibratedSimulator(risk_var=config.get("risk_var"), **sim_kwargs)
     original_greeks_id = (config.get("risk_greeks") or {}).get("calibration_id")
+    completed = False
     try:
         sync_greeks_calibration(simulator, config)
         if (config.get("risk_greeks") or {}).get("calibration_id") != original_greeks_id:
-            # The effective local calibration has its own immutable ID. Keep
-            # the copied run configuration reproducible; leave input/ untouched.
             persisted = {key: value for key, value in config.items() if key != "output_dir"}
-            if stop_after_day is not None:
+            if local_checkpointing:
                 prepare_run_inputs(config=persisted, input_dir=INPUT_DIR, run_dir=output_dir)
             else:
                 with (output_dir / "market_structure.yaml").open("w", encoding="utf-8") as stream:
                     yaml.safe_dump(persisted, stream, sort_keys=False, default_flow_style=False)
-        if stop_after_day is None:
-            simulator.run()
-            completed = True
-        else:
+        if local_checkpointing:
             validate_checkpoint_serializable(simulator=simulator)
             completed = run_days(simulator=simulator, stop_after_day=stop_after_day)
-        if completed and realism_report is not None:
-            report = realism_report.generate(simulator, output_dir)
-            print(f"Market realism report: {report['symbol'].nunique()} instruments analyzed")
+        else:
+            simulator.run()
+            completed = True
+            if realism_report is not None:
+                report = realism_report.generate(simulator, output_dir)
+                print(f"Market realism report: {report['symbol'].nunique()} instruments analyzed")
     finally:
         close = getattr(simulator.repository, "close", None)
         if callable(close):
@@ -478,9 +481,9 @@ def run_simulation(
         )
         return
 
-    # This is deliberately post-run: reporting owns its own read-only database
-    # connection and must never overlap the simulator's writable connection.
     report_after_completion(run_dir=output_dir)
+    if local_checkpointing:
+        _print_extension_hint(run_dir=output_dir)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -500,7 +503,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--check-scenarios",
         action="store_true",
-        help="Check all scenario YAMLs and their included templates without simulating",
+        help="Check all scenario YAMLs and included templates without simulating",
     )
     parser.add_argument(
         "--prepare-only",
@@ -527,7 +530,7 @@ def main(argv: list[str] | None = None) -> None:
         "--continue",
         dest="continue_run",
         type=Path,
-        help="Resume a paused EoD checkpoint inside an existing run directory",
+        help="Resume, extend or report from an existing checkpointed run directory",
     )
     parser.add_argument(
         "--stop-after-day",
@@ -538,6 +541,21 @@ def main(argv: list[str] | None = None) -> None:
         "--recover-checkpoint",
         action="store_true",
         help="On resume, DISCARD later DB changes and roll back to the checkpoint copy",
+    )
+    parser.add_argument(
+        "--extend-days",
+        type=int,
+        help="Extend a completed simulation by N more trading sessions, preserving old reports",
+    )
+    parser.add_argument(
+        "--report-only",
+        action="store_true",
+        help="Generate complete reports from the latest EoD checkpoint without trading",
+    )
+    parser.add_argument(
+        "--agent-report-only",
+        action="store_true",
+        help="Regenerate agent plots from the latest EoD checkpoint without trading",
     )
     args = parser.parse_args(argv)
 
@@ -555,20 +573,49 @@ def main(argv: list[str] | None = None) -> None:
             or args.source != "duckdb"
         ):
             parser.error("--continue cannot be combined with a scenario or dataset selection")
+        actions = sum((args.extend_days is not None, args.report_only, args.agent_report_only))
+        if actions > 1:
+            parser.error("Choose only one of --extend-days, --report-only, --agent-report-only")
+        if actions and args.recover_checkpoint:
+            parser.error("--recover-checkpoint is only for resuming a paused run")
+        if args.extend_days is not None and args.extend_days <= 0:
+            parser.error("--extend-days must be a positive number of sessions")
+        if actions and args.stop_after_day is not None:
+            parser.error("--stop-after-day is only for resuming an existing paused simulation")
         try:
-            finished = resume_run(
-                run_dir=continue_dir,
-                stop_after_day=args.stop_after_day,
-                recover=args.recover_checkpoint,
-            )
+            if args.extend_days is not None:
+                target = extend_run(run_dir=continue_dir, additional_days=args.extend_days)
+                print(f"Extended simulation: {target}")
+                report_after_completion(run_dir=target)
+                _print_extension_hint(run_dir=target)
+            elif args.report_only or args.agent_report_only:
+                target = report_from_checkpoint(
+                    run_dir=continue_dir,
+                    agent_only=args.agent_report_only,
+                )
+                print(f"Reports generated in {target}")
+                if args.report_only:
+                    report_after_completion(run_dir=target)
+            else:
+                finished = resume_run(
+                    run_dir=continue_dir,
+                    stop_after_day=args.stop_after_day,
+                    recover=args.recover_checkpoint,
+                )
+                if finished:
+                    completed_stage = latest_stage_dir(run_dir=continue_dir)
+                    report_after_completion(run_dir=completed_stage)
+                    _print_extension_hint(run_dir=completed_stage)
         except (CheckpointError, ValueError, OSError) as exc:
-            parser.exit(2, f"Checkpoint resume failed: {exc}\n")
-        if finished:
-            # resume_run has returned after releasing its database resources.
-            report_after_completion(run_dir=continue_dir.resolve())
+            parser.exit(2, f"Checkpoint operation failed: {exc}\n")
         return
-    if args.recover_checkpoint:
-        parser.error("--recover-checkpoint requires --continue")
+    if (
+        args.recover_checkpoint
+        or args.extend_days is not None
+        or args.report_only
+        or args.agent_report_only
+    ):
+        parser.error("--extend-days, --report-only and --recover-checkpoint require --continue")
 
     if args.check_scenarios:
         if (
@@ -602,8 +649,6 @@ def main(argv: list[str] | None = None) -> None:
 
     prepared_run_dir: Path | None = None
     if args.dataset:
-        # Allocate the output folder before preparation so coverage is written
-        # directly to the run that will use it, never to output/market_data.
         if not args.prepare_only:
             prepared_run_dir = create_run_directory()
         try:
@@ -619,7 +664,6 @@ def main(argv: list[str] | None = None) -> None:
                 prepared_run_dir.rmdir()
             parser.exit(2, f"Daedalus setup: {exc}\n")
         except (FileNotFoundError, RuntimeError, ValueError) as exc:
-            # Keep a run directory only when it contains useful diagnostics.
             if prepared_run_dir is not None and not any(prepared_run_dir.iterdir()):
                 prepared_run_dir.rmdir()
             if args.source != "duckdb":

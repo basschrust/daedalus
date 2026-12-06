@@ -1,0 +1,24 @@
+# Reusable WIG20 agent definition: option_market_makers
+agent_class: OptionMMZOHAgent
+number: 3
+instrument_classes:
+- option
+- stock
+markets: ALL
+config:
+  K: 3
+  xi: 0.01
+  omega: 0.02
+  rebalance_period: 5
+  volume: 2
+  volume_fraction: 0.05
+  q_max: 300
+  option_inventory_fraction: 1.0
+  # Maintain exploratory quotes for listed but historically untraded options.
+  option_quote_untraded: true
+  option_untraded_inventory_limit: 30
+  option_untraded_daily_volume_limit: 60
+  # Deep-OTM options get wider spreads and smaller displayed sizes.
+  option_otm_threshold: 0.75
+  option_otm_spread_strength: 1.5
+  option_otm_size_strength: 0.8

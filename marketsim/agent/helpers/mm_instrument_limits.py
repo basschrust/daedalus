@@ -48,9 +48,8 @@ class InstrumentLimitMixin:
                 and config.get("option_quote_untraded", False)
                 and (history is None or history == 0)
             ):
-                # No historical observations/fills does not mean an option
-                # is unquotable. Allow only *small, explicit* synthetic quotes.
-                # This never enables zero-volume stock/future quoting.
+                # Explicit permission for previously untraded options remains
+                # required. Quoted liquidity is not equivalent to executed volume.
                 zero_inventory = int(config.get("option_untraded_inventory_limit", 30))
                 zero_daily = int(config.get("option_untraded_daily_volume_limit", 60))
                 if zero_inventory < 1 or zero_daily < 1:
@@ -69,6 +68,14 @@ class InstrumentLimitMixin:
                     else min(max_inventory, max(1, int(history * inventory_fraction)))
                 )
                 daily = max(2 * int(config.get("K", 3)), int(history * daily_fraction))
+                if kind == "option" and history <= 2:
+                    # Historical option prints of ~0-2 contracts/day cannot
+                    # determine quote depth to integer precision. Maintain a
+                    # modest *inventory/quote capacity*, not artificial trades.
+                    # The normal limit and explicit per-asset overrides still cap it.
+                    if override is None:
+                        inventory = min(max_inventory, max(8, inventory))
+                    daily = max(daily, 12)
             self.q_max_by_asset[asset_id] = inventory
             self.daily_volume_limit_by_asset[asset_id] = daily
             self.daily_executed_volume_by_asset[asset_id] = 0

@@ -1,0 +1,18 @@
+# Reusable WIG20 agent definition: momentum_fast
+agent_class: MomentumAgent
+instrument_classes:
+- stock
+number: 4
+config:
+  momentum_mode: intraday
+  period: 5
+  threshold: 0.001
+  lam: 0.45
+  mean_volume: 150
+  q_max: 10000
+  aggression: 0.0005
+  volume_fraction: 0.01
+  historical_volatility_scale: 0.7
+  max_price_deviation: 0.07
+  initial_cash:
+    PLN: 10000000

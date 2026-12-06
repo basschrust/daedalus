@@ -118,6 +118,14 @@ class NoiseAgent(Agent):
             orders = []
             activity = self.lam
             otm_distance = 0.0
+            option_daily = self.option_historical_volume.get(asset_id)
+            sparse_index_option = (
+                market.instrument_class == "option"
+                and getattr(getattr(market, "underlying", None), "instrument_class", None)
+                == "index"
+                and (option_daily is None or option_daily <= 2.0)
+                and getattr(market, "status", "active") == "active"
+            )
             if market.instrument_class == "option":
                 active_otm_policy = (
                     float(self.configuration["option_otm_activity_strength"]) > 0
@@ -125,11 +133,28 @@ class NoiseAgent(Agent):
                 )
                 if active_otm_policy:
                     otm_distance = option_otm_distance(market)
-                activity /= otm_penalty(
+                activity_penalty = otm_penalty(
                     otm_distance,
                     threshold=float(self.configuration["option_otm_threshold"]),
                     strength=float(self.configuration["option_otm_activity_strength"]),
                 )
+                activity /= activity_penalty
+                if sparse_index_option:
+                    # Thin WIG20 options: model sporadic *one-contract arrivals*,
+                    # not a Poisson quantity with a mean rounded to zero.
+                    # Each series gets ~0.08-0.68 orders per session across
+                    # all noise agents, before the existing deep-OTM penalty.
+                    peers = max(
+                        1,
+                        sum(
+                            agent.group == self.group
+                            for agent in getattr(market, "agents", {}).values()
+                        ),
+                    )
+                    observed = max(0.0, float(option_daily or 0.0))
+                    daily_orders = 0.08 + 0.30 * min(2.0, observed)
+                    activity = daily_orders / ((self.sim_time or 40) * peers)
+                    activity /= activity_penalty
             if market.instrument_class == "future":
                 activity *= float(self.configuration["future_lam_multiplier"])
                 if (
@@ -161,7 +186,15 @@ class NoiseAgent(Agent):
 
             side = random.choice([BUY, SELL])
 
-            if market.instrument_class == "option":
+            if market.instrument_class == "option" and sparse_index_option:
+                # At most one submitted contract per agent/series/session.
+                # A small inventory cap prevents long-run accumulation.
+                position = int(self.position.get(asset_id, 0))
+                allowance = 3 - position if side == BUY else 3 + position
+                quantity = min(1, self.q_max, max(0, allowance))
+                if self.option_daily_orders.get(asset_id, 0):
+                    quantity = 0
+            elif market.instrument_class == "option":
                 # No market history (e.g. a synthetic scenario): allow a single
                 # exploratory contract, never a stock-sized fallback order.
                 daily = self.option_historical_volume.get(asset_id)
@@ -332,6 +365,16 @@ class NoiseAgent(Agent):
             max_offset = reference * max_deviation
             offset = max(-max_offset, min(max_offset, raw_offset))
             price = reference + offset
+            if sparse_index_option and random.random() < 0.65:
+                # A minority of sparse orders execute against the maker's
+                # resting quote. Reject implausibly distant or missing quotes.
+                opposing = best_ask if side == BUY else best_bid
+                if (
+                    opposing is not None
+                    and opposing > 0
+                    and abs(opposing - reference) <= max(0.03, 0.35 * reference)
+                ):
+                    price = max(price, opposing) if side == BUY else min(price, opposing)
             if (
                 market.instrument_class == "future"
                 and self.future_historical_volume.get(asset_id) is not None
@@ -351,9 +394,14 @@ class NoiseAgent(Agent):
                     price = max(price, opposing) if side == BUY else min(price, opposing)
             if not math.isfinite(price) or price <= 0:
                 continue
+            # A positive sub-tick premium may round to zero in Price.
+            # Skip it rather than submitting an invalid or artificial quote.
+            order_price = Price(price)
+            if order_price <= 0:
+                continue
 
             order = Order(
-                price=Price(price),
+                price=order_price,
                 quantity=quantity,
                 agent_id=self.agent_id,
                 day=self.current_day,
