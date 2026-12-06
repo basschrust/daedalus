@@ -29,6 +29,8 @@ SOURCE_TABLES = (
     "DERIVATIVE_CONTRACTS",
     "DERIVATIVE_PRICES",
 )
+# Optional Ikaros registry; not required for legacy WIG20 snapshot completeness.
+OPTIONAL_SOURCE_TABLES = ("SECURITIES",)
 
 
 @dataclass(frozen=True)
@@ -69,7 +71,7 @@ def stage_local_ikaros(*, source_path: Path, cache_path: Path) -> LocalSnapshot:
                 available = {
                     str(item[0]).upper() for item in source.execute("SHOW TABLES").fetchall()
                 }
-                for name in SOURCE_TABLES:
+                for name in (*SOURCE_TABLES, *OPTIONAL_SOURCE_TABLES):
                     if name not in available:
                         continue
                     target = directory / f"{name.lower()}.parquet"
@@ -93,13 +95,11 @@ def stage_local_ikaros(*, source_path: Path, cache_path: Path) -> LocalSnapshot:
             raise ValueError(f"Ikaros lacks required price tables: {missing}")
 
         counts: dict[str, int] = {}
-        # A single transaction keeps the previously prepared simulation intact
-        # even if one source table is corrupt or a cache write fails.
         try:
             with duckdb.connect(str(cache_path)) as dest:
                 dest.execute("BEGIN TRANSACTION")
                 try:
-                    for name in SOURCE_TABLES:
+                    for name in (*SOURCE_TABLES, *OPTIONAL_SOURCE_TABLES):
                         target = f"IKAROS_{name}"
                         if name not in exported:
                             dest.execute(f'DROP TABLE IF EXISTS "{target}"')
@@ -111,12 +111,10 @@ def stage_local_ikaros(*, source_path: Path, cache_path: Path) -> LocalSnapshot:
                         counts[name] = int(
                             dest.execute(f'SELECT COUNT(*) FROM "{target}"').fetchone()[0]
                         )
-                    dest.execute(
-                        """CREATE TABLE IF NOT EXISTS ikaros_import_manifest (
-                            source_path VARCHAR, imported_at TIMESTAMP,
-                            table_name VARCHAR, row_count BIGINT
-                        )"""
-                    )
+                    dest.execute("""CREATE TABLE IF NOT EXISTS ikaros_import_manifest (
+                        source_path VARCHAR, imported_at TIMESTAMP,
+                        table_name VARCHAR, row_count BIGINT
+                    )""")
                     dest.execute("DELETE FROM ikaros_import_manifest")
                     for table_name, row_count in counts.items():
                         dest.execute(
@@ -146,7 +144,7 @@ def stage_local_ikaros(*, source_path: Path, cache_path: Path) -> LocalSnapshot:
 # tables after narrowly scoped SQL-dialect translation.
 _TABLE_PATTERN = re.compile(
     r"\b(FROM|JOIN)\s+(PRICES|INDEX_PRICES|INDEX_CONSTITUENTS|"
-    r"DERIVATIVE_CONTRACTS|DERIVATIVE_PRICES)\b",
+    r"DERIVATIVE_CONTRACTS|DERIVATIVE_PRICES|SECURITIES)\b",
     re.IGNORECASE,
 )
 _DATE_PATTERN = re.compile(r'\bTO_DATE\s*\(\s*("DATE")\s*\)', re.IGNORECASE)
@@ -354,8 +352,6 @@ def validate_wig20_snapshot(
             if int(settings.get("options_count", 4)) > 0 and (
                 "IKAROS_DERIVATIVE_CONTRACTS" in tables
             ):
-                # Warn when no options have the four real price observations
-                # required by the existing select_options() implementation.
                 enough = conn.execute(
                     "SELECT COUNT(*) FROM ("
                     'SELECT p.CONTRACT_ID FROM "IKAROS_DERIVATIVE_PRICES" p '

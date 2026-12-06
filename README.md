@@ -12,14 +12,25 @@ cd daedalus
 py -3.12 -m venv Daedalus
 .\Daedalus\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-pip install -r requirements.txt
-pip install -e .
+python -m pip install -e ".[dev]"
 python -m run.simulation_main
 ```
+
+The editable installation (`-e`) installs Daedalus and its dependencies from `pyproject.toml`; `[dev]` also installs the testing and linting tools. You do **not** need a separate `pip install -r requirements.txt` command.
 
 The last command runs `input/market_structure.yaml`. Each run creates its own directory under `output/run_YYYYMMDD_HHMMSS/` with its configuration and simulation outputs. The available plots and database artifacts depend on the scenario.
 
 If PowerShell blocks activation, use `.\Daedalus\Scripts\python.exe` instead of `python` in the commands above.
+
+### Optional: install Snowflake support
+
+If you plan to use Snowflake as a historical market-data source or simulation backend, install its optional Python connector alongside the development tools:
+
+```powershell
+python -m pip install -e ".[dev,snowflake]"
+```
+
+This can be run instead of `python -m pip install -e ".[dev]"` on a fresh environment, or later in the same activated environment. No separate Snowflake CLI installation is required by Daedalus. Snowflake is **not** needed to run synthetic scenarios or a WIG20 simulation using a complete local Ikaros DuckDB snapshot.
 
 ## Try another scenario
 
@@ -33,22 +44,62 @@ To run your own scenario, create a YAML configuration in `input/` and pass its f
 
 ## Run real-market scenarios with Ikaros
 
-The optional `--dataset` argument prepares a historical dataset from Ikaros in Snowflake, generates the simulation configuration, and runs it through the **same simulator** as the synthetic scenarios.
+The optional `--dataset` argument prepares historical market data from Ikaros, generates the simulation configuration, and runs it through the **same simulator** as synthetic scenarios. The WIG20 dataset uses **local Ikaros DuckDB by default**; select `--source snowflake` explicitly to prepare from Ikaros's Snowflake tables.
 
 ```powershell
-# WIG20 constituents, index, and configured futures
+# WIG20 from a complete local Ikaros DuckDB snapshot (default source)
 python -m run.simulation_main --dataset wig20
 
-# Full GPW scenario
-python -m run.simulation_main --dataset gpw
+# WIG20 from Ikaros's Snowflake market-data tables
+python -m run.simulation_main --dataset wig20 --source snowflake
 
-# Prepare the WIG20 input without running the simulation
+# Prepare WIG20 locally without running the simulation
 python -m run.simulation_main --dataset wig20 --prepare-only
 ```
 
-These commands require access to the Ikaros Snowflake market-data tables and a configured `.env` file. The connection uses `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_USER`, and, for password authentication, `SNOWFLAKE_PASSWORD`. Optional settings include `SNOWFLAKE_WAREHOUSE` (default `DAEDALUS_WH`), `SNOWFLAKE_DATABASE` (default `DAEDALUS`), `SNOWFLAKE_SCHEMA` (default `MARKET_DATA`), `SNOWFLAKE_AUTHENTICATOR`, and `SNOWFLAKE_ROLE`. Never commit `.env` or credentials.
+`--dataset gpw` is available for GPW preparation from Snowflake; local Ikaros DuckDB preparation is currently implemented for WIG20 only:
 
-Dataset settings live in `input/wig20.yaml` and `input/gpw.yaml`. Preparation creates `wig20_auto.yaml` or `gpw_auto.yaml`, respectively, in `input/`.
+```powershell
+python -m run.simulation_main --dataset gpw --source snowflake
+```
+
+Dataset settings live in `input/wig20.yaml` and `input/gpw.yaml`. Preparation creates `wig20_auto.yaml` or `gpw_auto.yaml`, respectively, in `input/`. The generated scenario is a resolved snapshot of the market and agent settings.
+
+### Before the first WIG20 run using Snowflake
+
+**No Daedalus-specific SQL setup is necessary when Snowflake already contains the Ikaros source data.** You do need the following:
+
+1. A Snowflake account and user with permission to sign in, use the configured warehouse, and read the Ikaros market-data schema.
+2. An existing warehouse, database, and market-data schema. The source connection defaults are `DAEDALUS_WH`, `DAEDALUS`, and `MARKET_DATA`, respectively; change the environment variables if your account uses different names.
+3. Ikaros's required **populated** tables: WIG20 constituents, stock prices, official WIG20 index history, and metadata/history for the selected futures and option contracts. The selected lookback, contract count, and risk calibration requirements must be satisfiable from the data. Daedalus does **not** ingest this historical data or create the Ikaros source tables.
+4. Python Snowflake support installed with `python -m pip install -e ".[dev,snowflake]"`.
+5. A `.env` file in the project root (not committed to Git) with the connection settings, for example:
+
+```dotenv
+SNOWFLAKE_ACCOUNT=your_account_identifier
+SNOWFLAKE_USER=your_user
+SNOWFLAKE_PASSWORD=your_password
+SNOWFLAKE_WAREHOUSE=DAEDALUS_WH
+SNOWFLAKE_DATABASE=DAEDALUS
+SNOWFLAKE_SCHEMA=MARKET_DATA
+# Optional, if needed by your organization:
+# SNOWFLAKE_ROLE=your_role
+# SNOWFLAKE_AUTHENTICATOR=snowflake
+```
+
+The defaults above are used by Daedalus's **Ikaros source** connection. If your organization requires a different supported authenticator, configure `SNOWFLAKE_AUTHENTICATOR` accordingly; password requirements depend on the chosen authenticator. Never commit `.env` or credentials.
+
+A Snowflake administrator may need to provision the warehouse, database, schema, user/role and access privileges beforehand. The source user needs permission to use the warehouse/database/schema and `SELECT` the necessary source tables. **You do not need to install Python packages inside Snowflake** for this workflow; the connector runs on your computer.
+
+To verify that the source is suitable without running trading sessions:
+
+```powershell
+python -m run.simulation_main --dataset wig20 --source snowflake --prepare-only
+```
+
+Preparation can fail if the required market data, derivative metadata, trading sessions, or calibrated risk inputs are missing, even if the Snowflake connection itself works. Prepare or backfill those records in Ikaros first.
+
+**Snowflake as a simulation database is a separate choice.** The default simulation repository is local DuckDB, even when Ikaros history was prepared from Snowflake. If a custom scenario configures `database.driver: snowflake`, Daedalus's Snowflake repository creates a separate run-specific schema (derived from `SIMULATION` and the run directory name) and its simulation tables. That account/role therefore also needs schema-creation and table-creation privileges in the target database. A read-only Ikaros source role is insufficient for this optional simulation backend. Local-DuckDB checkpoint/extension commands documented below do not apply to a Snowflake-backed run.
 
 ### Run WIG20 with one command
 
@@ -56,7 +107,7 @@ Dataset settings live in `input/wig20.yaml` and `input/gpw.yaml`. Preparation cr
 python -m run.simulation_main wig20_auto.yaml
 ```
 
-`wig20_auto.yaml` is a generated **description of a real-market snapshot**, not the price data itself. The OHLCV CSV is intentionally not committed to Git. When that CSV is missing, Daedalus now tries these steps automatically:
+`wig20_auto.yaml` is a generated **description of a real-market snapshot**, not the price data itself. The OHLCV CSV is intentionally not committed to Git. When that CSV is missing, Daedalus tries these steps automatically:
 
 1. Restore the **matching**, dated historical snapshot from `input/market_data/market_cache.duckdb` without downloading anything.
 2. If available, prepare from `input/market_data/ikaros.duckdb` or the sibling `Ikaros` project's snapshot.

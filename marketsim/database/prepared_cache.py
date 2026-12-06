@@ -1,4 +1,4 @@
-"""Local, reusable Ikaros market snapshots for prepared GPW/WIG20 simulations.
+"""Local, reusable Ikaros market snapshots for prepared market simulations.
 
 The DuckDB stores *actual* observed OHLCV rows and an immutable copy of the
 market structure; the generated YAML can be regenerated using today's agent
@@ -21,6 +21,7 @@ from marketsim.scenarios.scenario_settings import build_scenario_settings
 SOURCE_FIELDS = {
     "wig20": ("days", "lookback_sessions", "futures_count", "options_count"),
     "gpw": ("days", "lookback_sessions", "minimum_history_sessions", "margin_rate"),
+    "newconnect": ("days", "lookback_sessions", "minimum_history_sessions"),
 }
 
 
@@ -109,7 +110,7 @@ def _market_data_path(input_dir: Path, snapshot: dict) -> Path:
 
 
 class PreparedDatasetCache:
-    """A DuckDB-backed cache shared by --dataset wig20 and --dataset gpw."""
+    """A DuckDB-backed cache shared by the registered market datasets."""
 
     def __init__(self, *, root: Path) -> None:
         self.input_dir = root / "input"
@@ -163,7 +164,6 @@ class PreparedDatasetCache:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         with duckdb.connect(str(self.db_path)) as conn:
             self._init_tables(conn)
-            # Parse the CSV before changing the previous, working snapshot.
             row = conn.execute(
                 """
                 SELECT COUNT(*), MAX(CAST(date AS DATE))
@@ -225,6 +225,9 @@ class PreparedDatasetCache:
             if futures != int(settings.get("futures_count", 1)):
                 return False
             if options > int(settings.get("options_count", 4)):
+                return False
+        elif dataset == "newconnect":
+            if any(m.get("instrument_class") != "stock" for m in snapshot["markets"].values()):
                 return False
         if int(snapshot.get("days", -1)) != int(settings.get("days", 50)):
             return False
@@ -311,7 +314,6 @@ class PreparedDatasetCache:
                 print("Cache history incomplete; refreshing from Snowflake")
                 return False
             if not csv_path.is_file() or _file_sha(csv_path) != expected_csv_sha:
-                # DuckDB, not the easily deleted CSV, is the durable cache copy.
                 rows = conn.execute(
                     """
                     SELECT symbol, CAST(session_date AS VARCHAR) AS date, open, high, low,
@@ -327,7 +329,6 @@ class PreparedDatasetCache:
                     "UPDATE prepared_snapshots SET csv_sha = ? WHERE dataset = ?",
                     [_file_sha(csv_path), dataset],
                 )
-            # Agent configuration is current, without needing to re-fetch prices.
             rebuilt = _scenario_from_cached(dataset, snapshot, profile, settings)
             yaml_path.write_text(yaml.safe_dump(rebuilt, sort_keys=False), encoding="utf-8")
             print(f"Using {dataset} DuckDB cache, cutoff={cutoff}, {count} OHLCV rows")
@@ -356,10 +357,8 @@ class PreparedDatasetCache:
         with duckdb.connect(str(self.db_path)) as conn:
             self._init_tables(conn)
             rows = conn.execute(
-                """
-                SELECT symbol, mean_daily_return, daily_sigma
-                FROM greek_l2_cache WHERE calibration_id = ? ORDER BY symbol
-            """,
+                "SELECT symbol, mean_daily_return, daily_sigma "
+                "FROM greek_l2_cache WHERE calibration_id = ? ORDER BY symbol",
                 [calibration_id],
             ).fetchall()
         return rows or None

@@ -249,18 +249,38 @@ def _fundamental_state(
         calibration_id = None
         lookback = 250
 
-    common = set.intersection(*(set(closes[symbol]) for symbol in ordered))
-    sessions = sorted(common)[-lookback:]
+    # Thinly traded securities may not have a transaction on every market
+    # session. Calibrate on observed market dates, carrying the last available
+    # close forward as a valuation mark on non-trading days. This does not
+    # change the underlying OHLCV history or invent executed trades.
+    # Start only after *every* stock has at least one observed close.
+    first_common_mark = max(min(closes[symbol]) for symbol in ordered)
+    observed_dates = set.union(*(set(closes[symbol]) for symbol in ordered))
+    sessions = sorted(day for day in observed_dates if day >= first_common_mark)[-lookback:]
     if len(sessions) < 3:
-        raise ValueError("Fundamental regime needs at least three aligned historical sessions")
+        raise ValueError(
+            "Fundamental regime needs at least three historical valuation sessions "
+            "after all stock histories begin"
+        )
+
+    # Preserve the previous result exactly when all stocks have aligned dates.
+    # On a missing-trade date the latest *past* observation is used, never a
+    # later price and never a synthesized price in Ikaros's source data.
+    price_columns = []
     for symbol in ordered:
-        aligned = sorted(day for day in closes[symbol] if sessions[0] <= day <= sessions[-1])
-        if aligned != sessions or max(closes[symbol]) != sessions[-1]:
-            raise ValueError(f"Fundamental history is not aligned for {symbol}")
-    prices = np.array(
-        [[closes[symbol][day] for symbol in ordered] for day in sessions],
-        dtype=float,
-    )
+        observations = sorted(closes[symbol].items())
+        marks = []
+        offset = 0
+        last_close = None
+        for session in sessions:
+            while offset < len(observations) and observations[offset][0] <= session:
+                last_close = observations[offset][1]
+                offset += 1
+            if last_close is None:
+                raise ValueError(f"{symbol}: no fundamental close before {session}")
+            marks.append(last_close)
+        price_columns.append(marks)
+    prices = np.asarray(price_columns, dtype=float).T
     returns = np.diff(np.log(prices), axis=0)
     mean = returns.mean(axis=0)
     covariance = np.atleast_2d(np.cov(returns, rowvar=False, ddof=1))
@@ -282,7 +302,7 @@ def _fundamental_state(
         for i in range(len(ordered))
         for j in range(i + 1, len(ordered))
     ]
-    initial = {symbol: closes[symbol][sessions[-1]] for symbol in ordered}
+    initial = {symbol: float(prices[-1, i]) for i, symbol in enumerate(ordered)}
 
     regime = FundamentalReturnRegime.from_statistics_rows(
         calibration_id, instruments, pairs, symbols=ordered, seed=FUNDAMENTAL_SEED
