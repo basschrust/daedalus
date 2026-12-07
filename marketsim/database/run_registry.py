@@ -43,11 +43,18 @@ def initialize_registry(conn: duckdb.DuckDBPyConnection) -> None:
             assets_count INTEGER,
             agents_count INTEGER,
             elapsed_seconds DOUBLE,
+            seed BIGINT,
             source_commit VARCHAR,
             python_version VARCHAR,
             duckdb_version VARCHAR
         )
     """)
+    # Upgrade existing registries without recreating runs or changing integer IDs.
+    columns = {
+        row[1].lower() for row in conn.execute("PRAGMA table_info('simulation_runs')").fetchall()
+    }
+    if "seed" not in columns:
+        conn.execute("ALTER TABLE simulation_runs ADD COLUMN seed BIGINT")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS simulation_stages (
             stage_id INTEGER PRIMARY KEY DEFAULT nextval('simulation_stage_id_seq'),
@@ -159,6 +166,10 @@ def observe_stage(
                 pass
         if days_completed is None and status == "completed" and planned is not None:
             days_completed = int(planned)
+    raw_seed = config.get("seed", 67)  # Same default as input.config.load_config.
+    if type(raw_seed) is not int or not 0 <= raw_seed < 2**32:
+        raise ValueError("Simulation seed must be an integer from 0 to 4294967295")
+    seed = raw_seed
     cutoff = (config.get("historical_prices") or {}).get("cutoff_date")
     now = datetime.now(timezone.utc)
     started_at = started_at or now
@@ -168,7 +179,7 @@ def observe_stage(
         conn.execute("BEGIN TRANSACTION")
         try:
             row = conn.execute(
-                "SELECT run_id, status FROM simulation_runs WHERE run_directory=?",
+                "SELECT run_id, status, seed FROM simulation_runs WHERE run_directory=?",
                 [str(original)],
             ).fetchone()
             if row is None:
@@ -178,8 +189,8 @@ def observe_stage(
                     INSERT INTO simulation_runs
                     (run_directory, dataset_id, scenario_name, config_sha256, historical_cutoff,
                      started_at, status, days_planned, steps_per_day, assets_count, agents_count,
-                     source_commit, python_version, duckdb_version)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     seed, source_commit, python_version, duckdb_version)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     RETURNING run_id
                 """,
                         [
@@ -194,6 +205,7 @@ def observe_stage(
                             steps,
                             assets_count,
                             agents_count,
+                            seed,
                             source_commit,
                             __import__("sys").version.split()[0],
                             duckdb.__version__,
@@ -202,6 +214,12 @@ def observe_stage(
                 )
             else:
                 run_id = int(row[0])
+                if row[2] is not None and int(row[2]) != seed:
+                    raise ValueError(
+                        f"Run {run_id} already has seed {row[2]}, cannot change it to {seed}"
+                    )
+                if row[2] is None:
+                    conn.execute("UPDATE simulation_runs SET seed=? WHERE run_id=?", [seed, run_id])
             existing_stage = conn.execute(
                 "SELECT stage_id, status, started_at FROM simulation_stages WHERE stage_directory=?",
                 [str(stage)],

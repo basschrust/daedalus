@@ -726,6 +726,19 @@ markets:
       option_type: European
       expiration: 9
       multiplier: 10.0
+  ow20l264050:
+    symbol: OW20L264050
+    name: OW20L264050
+    short_name: OW20L264050
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4050.00'
+      option_side: CALL
+      option_type: European
+      expiration: 9
+      multiplier: 10.0
   ow20l264350:
     symbol: OW20L264350
     name: OW20L264350
@@ -749,19 +762,6 @@ markets:
       underlying: wig20
       strike: '4000.00'
       option_side: PUT
-      option_type: European
-      expiration: 9
-      multiplier: 10.0
-  ow20l264000:
-    symbol: OW20L264000
-    name: OW20L264000
-    short_name: OW20L264000
-    instrument_class: option
-    market_type: continuous
-    derivatives_config:
-      underlying: wig20
-      strike: '4000.00'
-      option_side: CALL
       option_type: European
       expiration: 9
       multiplier: 10.0
@@ -792,7 +792,7 @@ historical_prices:
   - OW20L264300
   - OW20F274300
   - OW20X264050
+  - OW20L264050
   - OW20L264350
   - OW20X264000
-  - OW20L264000
 start_date: '2026-12-05'
