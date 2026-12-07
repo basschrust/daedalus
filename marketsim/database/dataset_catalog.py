@@ -73,20 +73,29 @@ def initialize_catalog(connection: duckdb.DuckDBPyConnection) -> None:
         )
     """)
     for item in DATASETS:
-        connection.execute("""
+        connection.execute(
+            """
             INSERT INTO datasets (dataset_id, description, dataset_kind, venue)
             VALUES (?, ?, ?, ?) ON CONFLICT (dataset_id) DO NOTHING
-        """, item)
+        """,
+            item,
+        )
     for item in RELATIONS:
-        connection.execute("""
+        connection.execute(
+            """
             INSERT INTO dataset_relations (parent_dataset_id, child_dataset_id)
             VALUES (?, ?) ON CONFLICT DO NOTHING
-        """, item)
+        """,
+            item,
+        )
     for item in SCENARIOS:
-        connection.execute("""
+        connection.execute(
+            """
             INSERT INTO scenarios (scenario_id, dataset_id, settings_yaml, generated_yaml)
             VALUES (?, ?, ?, ?) ON CONFLICT (scenario_id) DO NOTHING
-        """, item)
+        """,
+            item,
+        )
 
 
 def add_relation(connection: duckdb.DuckDBPyConnection, parent: str, child: str) -> None:
@@ -94,21 +103,30 @@ def add_relation(connection: duckdb.DuckDBPyConnection, parent: str, child: str)
     if parent == child:
         raise ValueError("A dataset cannot be its own parent")
     for key in (parent, child):
-        if connection.execute("SELECT 1 FROM datasets WHERE dataset_id = ?", [key]).fetchone() is None:
+        if (
+            connection.execute("SELECT 1 FROM datasets WHERE dataset_id = ?", [key]).fetchone()
+            is None
+        ):
             raise ValueError(f"Unknown dataset: {key}")
-    has_cycle = connection.execute("""
+    has_cycle = connection.execute(
+        """
         WITH RECURSIVE descendants(id) AS (
             SELECT child_dataset_id FROM dataset_relations WHERE parent_dataset_id = ?
             UNION
             SELECT r.child_dataset_id FROM dataset_relations r
             JOIN descendants d ON r.parent_dataset_id = d.id
         ) SELECT 1 FROM descendants WHERE id = ? LIMIT 1
-    """, [child, parent]).fetchone()
+    """,
+        [child, parent],
+    ).fetchone()
     if has_cycle:
         raise ValueError(f"Dataset relation {parent} -> {child} creates a cycle")
-    connection.execute("""
+    connection.execute(
+        """
         INSERT INTO dataset_relations VALUES (?, ?) ON CONFLICT DO NOTHING
-    """, [parent, child])
+    """,
+        [parent, child],
+    )
 
 
 def register_memberships(
@@ -122,7 +140,10 @@ def register_memberships(
     Reimporting identical rows is safe. Overlapping periods for the same symbol
     and dataset are refused to avoid ambiguous historical universes.
     """
-    if connection.execute("SELECT 1 FROM datasets WHERE dataset_id = ?", [dataset]).fetchone() is None:
+    if (
+        connection.execute("SELECT 1 FROM datasets WHERE dataset_id = ?", [dataset]).fetchone()
+        is None
+    ):
         raise ValueError(f"Unknown dataset: {dataset}")
     rows = []
     for entry in memberships:
@@ -141,10 +162,13 @@ def register_memberships(
     connection.execute("BEGIN TRANSACTION")
     try:
         for row in rows:
-            existing = connection.execute("""
+            existing = connection.execute(
+                """
                 SELECT instrument_class, valid_from, valid_to, source
                 FROM dataset_members WHERE dataset_id = ? AND symbol = ?
-            """, row[:2]).fetchall()
+            """,
+                row[:2],
+            ).fetchall()
             for cls, start, end, source in existing:
                 if (cls, start, end, source) == (row[2], row[3], row[4], row[5]):
                     break
@@ -161,12 +185,18 @@ def register_memberships(
 
 def members_on(connection: duckdb.DuckDBPyConnection, dataset: str, as_of: date) -> list[str]:
     """Get directly registered members; no invented membership through parents."""
-    return [row[0] for row in connection.execute("""
+    return [
+        row[0]
+        for row in connection.execute(
+            """
         SELECT symbol FROM dataset_members
         WHERE dataset_id = ? AND valid_from <= ?
           AND (valid_to IS NULL OR valid_to >= ?)
         ORDER BY symbol
-    """, [dataset, as_of, as_of]).fetchall()]
+    """,
+            [dataset, as_of, as_of],
+        ).fetchall()
+    ]
 
 
 def catalog_path(root: Path) -> Path:
@@ -194,6 +224,7 @@ def register_snapshot_memberships(
     This is database-layer persistence: the scenario layer never opens a DB or
     issues SQL. A snapshot provides evidence for its cutoff date only.
     """
+
     def member(symbol: str, instrument_class: str) -> dict:
         return {
             "symbol": symbol,

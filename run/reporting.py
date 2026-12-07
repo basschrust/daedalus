@@ -1,32 +1,38 @@
-"""Post-simulation report orchestration; no risk report code belongs in the simulator.
-
-The simulator is responsible for EoD observations, not for rendering reports.
-The standalone ``python -m run.risk_report`` and this hook call the same
-``run.risk_report.generate_report`` implementation.
-"""
+"""Post-simulation report orchestration; DB access stays in marketsim/database."""
 
 from __future__ import annotations
 
 from pathlib import Path
+from time import perf_counter
+
+_PROCESS_STARTED = perf_counter()
 
 
 def report_after_completion(*, run_dir: Path) -> list[Path]:
-    """Produce the complete offline report after a completed, closed simulation.
-
-    This is a best-effort *post-processing* hook. A failed report must never
-    change the success status of a completed simulation or prevent rerunning
-    the exact report later with its standalone command.
-    """
+    """Produce reports and register a completed stage (best-effort metadata)."""
     run_dir = Path(run_dir)
     db_path = run_dir / "daedalus.duckdb"
     if not db_path.is_file():
-        # Snowflake-backed runs, and test doubles without a local DB, cannot
-        # be processed by the current DuckDB-only offline reporting engine.
         print(f"Risk report skipped: no local simulation DuckDB in {run_dir}.")
         return []
 
-    # Import lazily: importing/running the simulator does not initialize its
-    # reporting libraries, and there is no parallel/second report path.
+    # Report rebuilds are not new simulations and must not create stages.
+    if "reports" not in run_dir.parts:
+        try:
+            from marketsim.database.run_registry import observe_stage
+
+            root = Path(__file__).resolve().parents[1]
+            run_id, stage_id = observe_stage(
+                root=root,
+                stage_dir=run_dir,
+                status="completed",
+                elapsed_seconds=max(0.0, perf_counter() - _PROCESS_STARTED),
+            )
+            print(f"Simulation registry: run_id={run_id}, stage_id={stage_id}")
+        except Exception as exc:
+            # A registry failure must never mark a successful simulation failed.
+            print(f"WARNING: Could not update master simulation registry: {exc}")
+
     try:
         from run.risk_report import generate_report
 
