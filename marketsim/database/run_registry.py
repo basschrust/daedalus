@@ -90,6 +90,81 @@ def _read_config(stage_dir: Path, original_dir: Path) -> tuple[dict, str | None]
     return {}, None
 
 
+def _identify_original_scenario(config: dict, root: Path) -> str | None:
+    """Recover a source YAML only when one input file matches the frozen run.
+
+    Compare complete resolved configurations, permitting only the subsequently
+    resolved Greek calibration ID to differ. Never assume a frozen file named
+    market_structure.yaml is evidence of the original source filename.
+    """
+    from input.config import _load_yaml
+
+    def comparable(value: dict) -> dict:
+        result = dict(value)
+        result.pop("output_dir", None)
+        result.pop("scenario_name", None)
+        greeks = result.get("risk_greeks")
+        if isinstance(greeks, dict):
+            greeks = dict(greeks)
+            greeks.pop("calibration_id", None)
+            result["risk_greeks"] = greeks
+        return result
+
+    desired = comparable(config)
+    matches = []
+    for path in sorted((root / "input").glob("*.yaml")):
+        try:
+            candidate = _load_yaml(path)
+        except Exception:
+            # Missing inputs and malformed/unsupported configurations cannot
+            # provide trustworthy provenance.
+            continue
+        if isinstance(candidate, dict) and comparable(candidate) == desired:
+            matches.append(path.name)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _scenario_source(config: dict, root: Path, explicit: str | None) -> str:
+    if explicit:
+        name = Path(explicit).name
+        if name != explicit or not name.endswith(".yaml"):
+            raise ValueError("scenario_name must be a YAML filename in input/")
+        return name
+    recorded = config.get("scenario_name")
+    if isinstance(recorded, str) and recorded.strip():
+        return Path(recorded).name
+    return _identify_original_scenario(config, root) or "unknown"
+
+
+def repair_scenario_names(root: Path) -> int:
+    """Correct legacy registry names only when the original YAML is provable.
+
+    Never overwrite a non-default name or guess when multiple source files
+    could explain the frozen run. Existing integer identifiers are retained.
+    """
+    path = master_path(root)
+    if not path.is_file():
+        return 0
+    repaired = 0
+    with _get_connection(root) as conn:
+        rows = conn.execute(
+            "SELECT run_id, run_directory FROM simulation_runs "
+            "WHERE scenario_name='market_structure.yaml' OR scenario_name='unknown'"
+        ).fetchall()
+        for run_id, directory in rows:
+            config, _ = _read_config(Path(directory), Path(directory))
+            if not config:
+                continue
+            name = _identify_original_scenario(config, Path(root))
+            if name and name != "market_structure.yaml":
+                conn.execute(
+                    "UPDATE simulation_runs SET scenario_name=? WHERE run_id=?",
+                    [name, run_id],
+                )
+                repaired += 1
+    return repaired
+
+
 def _parent_run_dir(stage: Path, root: Path) -> Path:
     """Treat nested extension folders as stages of the original run."""
     output = (root / "output").resolve()
@@ -115,6 +190,7 @@ def observe_stage(
     started_at: datetime | None = None,
     finished_at: datetime | None = None,
     source_commit: str | None = None,
+    scenario_name: str | None = None,
 ) -> tuple[int, int]:
     """Upsert a stage, returning integer (run_id, stage_id).
 
@@ -136,10 +212,7 @@ def observe_stage(
             if Path(csv_name).name == f"{candidate}_auto.ohlcv.csv":
                 scenario = candidate
                 break
-    scenario_name = str(
-        config.get("scenario_name")
-        or ("market_structure.yaml" if not scenario else f"{scenario}_auto.yaml")
-    )
+    scenario_name = _scenario_source(config, Path(root), scenario_name)
     dataset = scenario or None
     if dataset is None:
         # Generated scenarios deliberately remove the 'dataset' field; infer
@@ -179,7 +252,7 @@ def observe_stage(
         conn.execute("BEGIN TRANSACTION")
         try:
             row = conn.execute(
-                "SELECT run_id, status, seed FROM simulation_runs WHERE run_directory=?",
+                "SELECT run_id, status, seed, scenario_name FROM simulation_runs WHERE run_directory=?",
                 [str(original)],
             ).fetchone()
             if row is None:
@@ -220,6 +293,16 @@ def observe_stage(
                     )
                 if row[2] is None:
                     conn.execute("UPDATE simulation_runs SET seed=? WHERE run_id=?", [seed, run_id])
+                # Preserve the source filename recorded by the original run.
+                # A continuation has no authority to replace known provenance.
+                if row[3] in ("unknown", "market_structure.yaml") and scenario_name not in (
+                    "unknown",
+                    "market_structure.yaml",
+                ):
+                    conn.execute(
+                        "UPDATE simulation_runs SET scenario_name=? WHERE run_id=?",
+                        [scenario_name, run_id],
+                    )
             existing_stage = conn.execute(
                 "SELECT stage_id, status, started_at FROM simulation_stages WHERE stage_directory=?",
                 [str(stage)],

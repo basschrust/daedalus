@@ -2,10 +2,32 @@
 
 from __future__ import annotations
 
+import argparse
+import sys
 from pathlib import Path
 from time import perf_counter
 
 _PROCESS_STARTED = perf_counter()
+
+
+def _source_scenario_from_command_line() -> str | None:
+    """Use the selected source YAML rather than the frozen run-file name."""
+    if Path(sys.argv[0]).name != "simulation_main.py":
+        return None
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("config", nargs="?")
+    parser.add_argument("--dataset")
+    parser.add_argument("--continue", dest="continue_run")
+    parser.add_argument("--source")
+    parser.add_argument("--ikaros-db")
+    parser.add_argument("--stop-after-day")
+    parser.add_argument("--extend-days")
+    args, _ = parser.parse_known_args(sys.argv[1:])
+    if args.continue_run:
+        return None
+    if args.dataset:
+        return f"{args.dataset}_auto.yaml"
+    return Path(args.config).name if args.config else "market_structure.yaml"
 
 
 def report_after_completion(*, run_dir: Path) -> list[Path]:
@@ -16,10 +38,9 @@ def report_after_completion(*, run_dir: Path) -> list[Path]:
         print(f"Risk report skipped: no local simulation DuckDB in {run_dir}.")
         return []
 
-    # Report rebuilds are not new simulations and must not create stages.
     if "reports" not in run_dir.parts:
         try:
-            from marketsim.database.run_registry import observe_stage
+            from marketsim.database.run_registry import observe_stage, repair_scenario_names
 
             root = Path(__file__).resolve().parents[1]
             run_id, stage_id = observe_stage(
@@ -27,10 +48,11 @@ def report_after_completion(*, run_dir: Path) -> list[Path]:
                 stage_dir=run_dir,
                 status="completed",
                 elapsed_seconds=max(0.0, perf_counter() - _PROCESS_STARTED),
+                scenario_name=_source_scenario_from_command_line(),
             )
+            repair_scenario_names(root)
             print(f"Simulation registry: run_id={run_id}, stage_id={stage_id}")
         except Exception as exc:
-            # A registry failure must never mark a successful simulation failed.
             print(f"WARNING: Could not update master simulation registry: {exc}")
 
     try:

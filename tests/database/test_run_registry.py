@@ -151,3 +151,82 @@ def test_existing_run_cannot_change_seed(tmp_path):
         observe_stage(root=tmp_path, stage_dir=run, status="completed")
     with duckdb.connect(str(master_path(tmp_path)), read_only=True) as conn:
         assert conn.execute("SELECT seed FROM simulation_runs").fetchone() == (123456789,)
+
+
+def test_original_scenario_name_is_not_frozen_filename(tmp_path):
+    root = tmp_path / "output" / "run_0001"
+    _scenario(root)
+    observe_stage(root=tmp_path, stage_dir=root, status="completed", scenario_name="custom_5.yaml")
+    with duckdb.connect(str(master_path(tmp_path)), read_only=True) as conn:
+        assert conn.execute("SELECT scenario_name FROM simulation_runs").fetchone() == (
+            "custom_5.yaml",
+        )
+
+
+def test_existing_default_name_is_corrected_by_explicit_provenance(tmp_path):
+    root = tmp_path / "output" / "run_0001"
+    _scenario(root)
+    observe_stage(root=tmp_path, stage_dir=root, status="completed")
+    observe_stage(
+        root=tmp_path, stage_dir=root, status="completed", scenario_name="real_source.yaml"
+    )
+    with duckdb.connect(str(master_path(tmp_path)), read_only=True) as conn:
+        assert conn.execute("SELECT run_id, scenario_name FROM simulation_runs").fetchone() == (
+            1,
+            "real_source.yaml",
+        )
+
+
+def test_extension_cannot_replace_known_scenario_name(tmp_path):
+    root = tmp_path / "output" / "run_0001"
+    _scenario(root)
+    observe_stage(root=tmp_path, stage_dir=root, status="completed", scenario_name="source.yaml")
+    ext = root / "extensions" / "through_day_0010"
+    ext.mkdir(parents=True)
+    observe_stage(root=tmp_path, stage_dir=ext, status="completed")
+    with duckdb.connect(str(master_path(tmp_path)), read_only=True) as conn:
+        assert conn.execute("SELECT scenario_name FROM simulation_runs").fetchone() == (
+            "source.yaml",
+        )
+
+
+def test_ambiguous_source_is_never_assumed_to_be_market_structure(tmp_path):
+    root = tmp_path / "output" / "run_0001"
+    _scenario(root)
+    observe_stage(root=tmp_path, stage_dir=root, status="completed")
+    with duckdb.connect(str(master_path(tmp_path)), read_only=True) as conn:
+        assert conn.execute("SELECT scenario_name FROM simulation_runs").fetchone() == ("unknown",)
+
+
+def test_legacy_rows_recovered_from_unique_matching_source(tmp_path):
+    from marketsim.database.run_registry import repair_scenario_names
+
+    run = tmp_path / "output" / "run_0001"
+    _scenario(run)
+    source = tmp_path / "input" / "my_experiment.yaml"
+    source.parent.mkdir(parents=True)
+    source.write_bytes((run / "market_structure.yaml").read_bytes())
+    observe_stage(root=tmp_path, stage_dir=run, status="completed")
+    with duckdb.connect(str(master_path(tmp_path))) as conn:
+        conn.execute("UPDATE simulation_runs SET scenario_name='market_structure.yaml'")
+    assert repair_scenario_names(tmp_path) == 1
+    with duckdb.connect(str(master_path(tmp_path)), read_only=True) as conn:
+        assert conn.execute("SELECT run_id, scenario_name FROM simulation_runs").fetchone() == (
+            1,
+            "my_experiment.yaml",
+        )
+
+
+def test_ambiguous_legacy_source_is_not_guessed(tmp_path):
+    from marketsim.database.run_registry import repair_scenario_names
+
+    run = tmp_path / "output" / "run_0001"
+    _scenario(run)
+    for name in ("one.yaml", "two.yaml"):
+        source = tmp_path / "input" / name
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes((run / "market_structure.yaml").read_bytes())
+    observe_stage(root=tmp_path, stage_dir=run, status="completed")
+    assert repair_scenario_names(tmp_path) == 0
+    with duckdb.connect(str(master_path(tmp_path)), read_only=True) as conn:
+        assert conn.execute("SELECT scenario_name FROM simulation_runs").fetchone() == ("unknown",)
