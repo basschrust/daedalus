@@ -24,6 +24,8 @@ class Stock(Security):
         market_type: str = "continuous",
         output_dir: Path | str = "tmp",
         currency: str = "PLN",
+        price_rule_set: str | None = None,
+        price_rule_band: str | int | None = None,
     ) -> None:
         self.symbol = symbol
         self.exchange = exchange
@@ -41,4 +43,6 @@ class Stock(Security):
             currency=currency,
             historical_ohlcv=historical_ohlcv,
             simulation_dates=simulation_dates,
+            price_rule_set=price_rule_set,
+            price_rule_band=price_rule_band,
         )

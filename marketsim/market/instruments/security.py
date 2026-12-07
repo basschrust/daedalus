@@ -47,10 +47,22 @@ class Security(ABC):
         currency: str = "PLN",
         historical_ohlcv: pd.DataFrame | None = None,
         simulation_dates: list[date] | None = None,
+        price_rule_set: str | None = None,
+        price_rule_band: str | int | None = None,
     ) -> None:
         self.asset_id = id_generator.next()
         self.instrument_class = instrument_class
         self.is_tradable = True
+        # Price-rule metadata belongs to every Security, not just equities.
+        # Loaded from the repository lazily; this stage does not change orders.
+        self.price_rule_set: str | None = None
+        self.price_rule_band: str | None = None
+        self._price_rule_as_of: date | None = None
+        self.configure_price_rules(
+            rule_set=price_rule_set,
+            band=price_rule_band,
+            as_of=simulation_dates[0] if simulation_dates else None,
+        )
         if short_name is None:
             self.short_name = f"{self.instrument_class} {self.asset_id}"
         else:
@@ -97,6 +109,62 @@ class Security(ABC):
         self.save()
 
         #### end of __init__
+
+    def configure_price_rules(
+        self,
+        *,
+        rule_set: str | None,
+        band: str | int | None = None,
+        as_of: date | None = None,
+    ) -> None:
+        """Attach generic rule identity to any instrument; no DB query yet.
+
+        Rule sets may describe equities, futures, options, FX, or synthetic
+        instruments. No implicit GPW rule is applied in this base class.
+        """
+        if rule_set is None:
+            if band is not None:
+                raise ValueError("A price-rule band requires a rule_set")
+            self.price_rule_set = None
+            self.price_rule_band = None
+        else:
+            if not isinstance(rule_set, str) or not rule_set.strip():
+                raise ValueError("Price rule_set must be a nonempty string")
+            if band is None or not str(band).strip():
+                raise ValueError("Price-rule band must be specified")
+            self.price_rule_set = rule_set.strip()
+            self.price_rule_band = str(band).strip()
+        self._price_rule_as_of = as_of
+
+    def load_price_rule_schedule(
+        self, *, as_of: date | None = None
+    ) -> tuple[tuple[Decimal, Decimal | None, Decimal], ...]:
+        """Read an effective-dated immutable schedule from this instrument's DB."""
+        if self.price_rule_set is None or self.price_rule_band is None:
+            raise ValueError(f"No price-rule schedule assigned to {self.short_name}")
+        from datetime import date as _date
+
+        from marketsim.database.price_tick_reference import (
+            load_price_rule_schedule_from_db,
+        )
+
+        return load_price_rule_schedule_from_db(
+            repository=self.repository,
+            rule_set=self.price_rule_set,
+            band=self.price_rule_band,
+            as_of=as_of or self._price_rule_as_of or _date.today(),
+        )
+
+    def tick_size_for(
+        self, price: Decimal | str | float | int, *, as_of: date | None = None
+    ) -> Decimal:
+        """Return the configured minimum tick without normalizing price."""
+        from marketsim.market.price import tick_for_price
+
+        return tick_for_price(
+            price=price,
+            schedule=self.load_price_rule_schedule(as_of=as_of),
+        )
 
     def save(self):
         self.repository.save_security(self)

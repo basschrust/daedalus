@@ -10,18 +10,24 @@ def create_repository(
     output_dir: Path | str = "tmp",
     **config: Any,
 ) -> RepositoryInterface:
-
     if driver == "duckdb":
         from marketsim.database.connectors.duckdb_storage import Repository
 
-        return Repository(output_dir=output_dir)
-
-    if driver == "snowflake":
+        repository = Repository(output_dir=output_dir)
+    elif driver == "snowflake":
         from marketsim.database.connectors.snowflake_storage import SnowflakeRepository
 
-        return SnowflakeRepository(
-            output_dir=output_dir,
-            **config,
-        )
+        repository = SnowflakeRepository(output_dir=output_dir, **config)
+    else:
+        raise ValueError(f"Unsupported database driver: {driver}")
 
-    raise ValueError(f"Unsupported database driver: {driver}")
+    # Shared reference bootstrap, independent of the persistence backend.
+    # Existing dated rows are never overwritten by bundled CSVs.
+    try:
+        from marketsim.database.price_tick_reference import ensure_price_rule_tables
+
+        ensure_price_rule_tables(repository)
+    except Exception:
+        repository.close()
+        raise
+    return repository
