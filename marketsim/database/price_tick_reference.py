@@ -191,26 +191,44 @@ def ensure_price_rule_tables(repository: Any, *, reference_dir: Path | None = No
     )[0]
     if tuple(int(x) for x in counts) == (0, 0):
         ranges, ticks = _seed_rows(reference_dir or REFERENCE_DIR)
-        _run(connection, "BEGIN")
+
+        insert_ranges = (
+            "INSERT INTO price_rule_ranges "
+            "(schedule_id,rule_set,valid_from,valid_to,range_id,price_from,price_to) "
+            f"VALUES ({','.join([marker] * 7)})"
+        )
+        insert_ticks = (
+            "INSERT INTO price_rule_ticks "
+            "(schedule_id,range_id,band,tick_size) "
+            f"VALUES ({','.join([marker] * 4)})"
+        )
+
+        cursor = connection.cursor()
+        transaction_started = False
+
         try:
-            insert_ranges = (
-                "INSERT INTO price_rule_ranges "
-                "(schedule_id,rule_set,valid_from,valid_to,range_id,price_from,price_to) "
-                f"VALUES ({','.join([marker] * 7)})"
-            )
-            insert_ticks = (
-                "INSERT INTO price_rule_ticks "
-                "(schedule_id,range_id,band,tick_size) "
-                f"VALUES ({','.join([marker] * 4)})"
-            )
+            cursor.execute("BEGIN")
+            transaction_started = True
+
             for row in ranges:
-                _run(connection, insert_ranges, row)
+                cursor.execute(insert_ranges, row)
+
             for row in ticks:
-                _run(connection, insert_ticks, row)
-            _run(connection, "COMMIT")
+                cursor.execute(insert_ticks, row)
+
+            cursor.execute("COMMIT")
+            transaction_started = False
+
         except Exception:
-            _run(connection, "ROLLBACK")
+            if transaction_started:
+                try:
+                    cursor.execute("ROLLBACK")
+                except Exception:
+                    pass
             raise
+
+        finally:
+            cursor.close()
     elif 0 in counts:
         raise ValueError("Incomplete price-rule catalog: refusing to overwrite database rows")
     repository._price_rule_tables_ready = True
