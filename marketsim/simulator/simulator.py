@@ -5,6 +5,7 @@ import random
 from datetime import date
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from loguru import logger
 
@@ -32,6 +33,7 @@ from marketsim.market.volume_regime import VolumeRegime
 from marketsim.plot.execution_volumes import plot_execution_volumes_by_asset
 from marketsim.plot.group_flows import plot_group_flows
 from marketsim.risk.eod_greeks import write_eod_greeks
+from marketsim.utils.seed import derive_seed
 
 
 class Simulator:
@@ -39,6 +41,7 @@ class Simulator:
         self,
         *,
         sim_time: int,
+        seed: int = 67,
         days: int = 1,
         lam: float = 0.1,
         mean: float = 100.0,
@@ -77,6 +80,7 @@ class Simulator:
         self.historical_ohlcv_by_symbol = historical_ohlcv_by_symbol or {}
         self.simulation_dates = simulation_dates
 
+        self.seed = seed
         self.sim_time = sim_time  # steps per day
         self.days = days
         self.lam = lam  # lambda (activity factor)
@@ -580,6 +584,15 @@ class Simulator:
             agent.fx_rate_provider = self.fx_rate_provider
             agent.sim_time = self.sim_time
             agent.volume_regime = self.volume_regime
+            # Agent-local generator: no dependence on execution order of peers.
+            agent.rng = np.random.default_rng(derive_seed(self.seed, "agent", agent.agent_id))
+            # Marginal private values share the agent's one generator.
+            for private_values in (
+                getattr(agent, "pv", None),
+                getattr(agent, "private_values", None),
+            ):
+                if private_values is not None and hasattr(private_values, "rng"):
+                    private_values.rng = agent.rng
 
             for asset_id in agent.markets:
                 historical = self.market_knowledge_by_asset.get(asset_id)

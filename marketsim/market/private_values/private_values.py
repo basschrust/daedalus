@@ -14,9 +14,10 @@ from marketsim.market.fourheap.constants import BUY, SELL
 
 
 class PrivateValues:
-    def __init__(self, q_max: int, val_var: float = 5e6):
+    def __init__(self, q_max: int, val_var: float = 5e6, *, rng: np.random.Generator | None = None):
         if q_max <= 0 or not math.isfinite(float(val_var)) or val_var < 0:
             raise ValueError("q_max must be positive and val_var nonnegative and finite")
+        self.rng = rng
         self.q_max = int(q_max)
         self.sigma = math.sqrt(float(val_var))
         self.width = max(1.0, self.q_max / 4.0)
@@ -25,7 +26,11 @@ class PrivateValues:
 
     def _offset(self, asset_id: int | None) -> float:
         if asset_id not in self._offsets:
-            self._offsets[asset_id] = float(np.random.normal(0.0, self.sigma / 4.0))
+            self._offsets[asset_id] = float(
+                (self.rng.normal if self.rng is not None else np.random.normal)(
+                    0.0, self.sigma / 4.0
+                )
+            )
         return self._offsets[asset_id]
 
     @staticmethod

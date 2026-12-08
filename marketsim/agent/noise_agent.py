@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import math
-import random
+import random  # noqa: F401 - legacy test patch target
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import numpy as np
+import numpy as np  # noqa: F401 - legacy test patch target
 
 from marketsim.agent.agent import Agent
 from marketsim.agent.helpers.fundamental_signal import fundamental_reference
 from marketsim.agent.helpers.option_liquidity import option_otm_distance, otm_penalty
+from marketsim.agent.rng import choice, normal, poisson, random_value
 from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
@@ -178,13 +179,13 @@ class NoiseAgent(Agent):
                     raise ValueError("Invalid volume activity multiplier bounds")
                 activity *= min(upper, max(lower, factor**sensitivity))
             activity = min(1.0, max(0.0, activity))
-            if random.random() >= activity:
+            if random_value(self) >= activity:
                 continue
 
             if self.withdraw_old:
                 market.withdraw_all(agent_id=self.agent_id)
 
-            side = random.choice([BUY, SELL])
+            side = choice(self, [BUY, SELL])
 
             if market.instrument_class == "option" and sparse_index_option:
                 # At most one submitted contract per agent/series/session.
@@ -222,7 +223,7 @@ class NoiseAgent(Agent):
                     if expected_orders <= 0:
                         continue
                     quantity = min(
-                        int(np.random.poisson(budget / expected_orders)),
+                        int(poisson(self, budget / expected_orders)),
                         remaining,
                         self.q_max,
                     )
@@ -280,7 +281,7 @@ class NoiseAgent(Agent):
                     )
                     if "future_max_order_contracts" not in self.future_explicit_limits:
                         max_order = max(max_order, math.ceil(3 * mean_contracts))
-                quantity = min(int(np.random.poisson(mean_contracts)), max_order)
+                quantity = min(int(poisson(self, mean_contracts)), max_order)
                 position = int(self.futures_position.get(asset_id, 0))
                 max_position = int(self.configuration["future_max_position_contracts"])
                 if (
@@ -347,7 +348,7 @@ class NoiseAgent(Agent):
                 asset_id,
                 fallback=float(self.mean_spread),
             )
-            raw_offset = float(np.random.normal(loc=0.0, scale=max(0.0, offset_std)))
+            raw_offset = float(normal(self, loc=0.0, scale=max(0.0, offset_std)))
             if market.instrument_class == "stock" and offset_std > 0:
                 # Evaluate the entire proposed order at the actual filled inventory.
                 # Inventory aversion is monotone, while the persistent private
@@ -365,7 +366,7 @@ class NoiseAgent(Agent):
             max_offset = reference * max_deviation
             offset = max(-max_offset, min(max_offset, raw_offset))
             price = reference + offset
-            if sparse_index_option and random.random() < 0.65:
+            if sparse_index_option and random_value(self) < 0.65:
                 # A minority of sparse orders execute against the maker's
                 # resting quote. Reject implausibly distant or missing quotes.
                 opposing = best_ask if side == BUY else best_bid
@@ -380,7 +381,7 @@ class NoiseAgent(Agent):
                 and self.future_historical_volume.get(asset_id) is not None
                 and offset_std > 0
                 and "future_lam_multiplier" not in self.future_explicit_limits
-                and random.random() < 0.25
+                and random_value(self) < 0.25
             ):
                 # A minority of noise orders take available liquidity.  The
                 # opposite quote must be reasonably close to fair value; the

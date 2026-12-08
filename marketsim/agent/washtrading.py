@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import math
-import random
+import random  # noqa: F401 - legacy test patch target
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import numpy as np
+import numpy as np  # noqa: F401 - legacy test patch target
 
 from marketsim.agent.agent import Agent
+from marketsim.agent.rng import choice, poisson, random_value
 from marketsim.market import FXRateProvider, Price
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
@@ -91,7 +92,7 @@ class WashTradingAgent(Agent):
                 # so act as designed
 
                 # if q_max almost reached we could try to push more with spread?
-                if self.lam > random.random():  # let's see what happens when we push always
+                if self.lam > random_value(self):  # let's see what happens when we push always
                     # but then this method is easy to find out
                     # TODO: if the position is heavily unbalanced set more aggressive price, too
                     if current_time % 3 == 1:
@@ -205,13 +206,13 @@ class WashTradingAgent(Agent):
 
             else:
                 # TODO: be a normal ZI agent :)  (sometimes smoothly align position using PVs)
-                if random.random() < self.lam:
+                if random_value(self) < self.lam:
                     # but if we are after washtrading then let's try to rebalance as much as we can
                     # so let only one side of the orders
                     if current_time < self.manipulation_period_start:
-                        side = random.choice([BUY, SELL])
+                        side = choice(self, [BUY, SELL])
                         quantity = (
-                            np.random.poisson(lam=self.mean_volume)
+                            poisson(self, lam=self.mean_volume)
                             if abs(self.position[asset_id]) < self.q_max
                             else 1
                         )
@@ -228,21 +229,21 @@ class WashTradingAgent(Agent):
                             if side == SELL:
                                 quantity = int(
                                     (self.q_max - abs(self.position[asset_id]))
-                                    * (0.5 + 0.5 * random.random())
+                                    * (0.5 + 0.5 * random_value(self))
                                     / length
                                 )
                         if pool_position < 10:
                             if side == BUY:
                                 quantity = int(
                                     (self.q_max - abs(self.position[asset_id]))
-                                    * (0.5 + 0.5 * random.random())
+                                    * (0.5 + 0.5 * random_value(self))
                                     / length
                                 )
 
                     spread = self.spread  # maybe some other spread should be put here
                     # TODO: some rebalance spread parameter?
                     price = market.last_traded_price + Price(
-                        0.05 * spread * (random.random() - 0.5)
+                        0.05 * spread * (random_value(self) - 0.5)
                     )
 
                     if price > 0 and quantity > 0:

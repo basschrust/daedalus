@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import random
+import random  # noqa: F401 - legacy test patch target
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from marketsim.agent.agent import Agent
+from marketsim.agent.rng import choice, poisson, random_value
 from marketsim.market import FXRateProvider, Price
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
@@ -72,9 +73,9 @@ class ZIAgentNotInformed(Agent):
     def take_action(self, current_time: int):
         for asset_id, market in self.markets.items():
             orders = []
-            if random.random() < self.lam:
-                side = random.choice([BUY, SELL])
-                quantity = np.random.poisson(lam=self.mean_volume)  # AK why not volume?
+            if random_value(self) < self.lam:
+                side = choice(self, [BUY, SELL])
+                quantity = poisson(self, lam=self.mean_volume)  # AK why not volume?
                 # quantity = 3 if side == BUY else 5 # just for tests - use prime numbers to check splittings properly
 
                 # if estimate is None:
@@ -83,7 +84,9 @@ class ZIAgentNotInformed(Agent):
                 # print(f"Private values: {self.pv.values}")
                 estimate = market.last_traded_price
                 spread = Decimal(self.shade[1] - self.shade[0])
-                valuation_offset = Price(spread * Decimal(random.random()) + Decimal(self.shade[0]))
+                valuation_offset = Price(
+                    spread * Decimal(random_value(self)) + Decimal(self.shade[0])
+                )
 
                 # Cache private value lookup (avoid duplicate computation when eta != 1.0)
                 pv_value = Price(self.pv.value_for_exchange(self.position[asset_id], side))
