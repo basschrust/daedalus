@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 from time import perf_counter
@@ -30,15 +31,25 @@ def _source_scenario_from_command_line() -> str | None:
     return Path(args.config).name if args.config else "market_structure.yaml"
 
 
+def _should_register_simulation() -> bool:
+    """Pytest simulations must never be published to the research registry.
+
+    Pytest sets PYTEST_CURRENT_TEST while running test cases. The variable is
+    inherited by subprocesses started by a test, so their runs are excluded too.
+    Registry unit tests can still call the DB repository directly with a temp root.
+    """
+    return "PYTEST_CURRENT_TEST" not in os.environ
+
+
 def report_after_completion(*, run_dir: Path) -> list[Path]:
-    """Produce reports and register a completed stage (best-effort metadata)."""
+    """Produce reports; register only non-test completed stages (best effort)."""
     run_dir = Path(run_dir)
     db_path = run_dir / "daedalus.duckdb"
     if not db_path.is_file():
         print(f"Risk report skipped: no local simulation DuckDB in {run_dir}.")
         return []
 
-    if "reports" not in run_dir.parts:
+    if "reports" not in run_dir.parts and _should_register_simulation():
         try:
             from marketsim.database.run_registry import observe_stage, repair_scenario_names
 
