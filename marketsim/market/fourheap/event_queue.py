@@ -1,3 +1,5 @@
+"""Order-arrival scheduling with reproducible per-queue randomization."""
+
 from __future__ import annotations
 
 import random
@@ -9,7 +11,14 @@ if TYPE_CHECKING:
 
 
 class EventQueue:
-    def __init__(self, rand_seed: int = None):
+    def __init__(self, rand_seed: int | None = None):
+        # input.config.load_config seeds Python's module-level RNG from YAML.
+        # Derive a separate stream for each queue from that seeded state.
+        # Random(None) would instead use system entropy and make identical
+        # simulations produce different execution ordering.
+        # The checkpoint machinery saves/restores this module-level state.
+        if rand_seed is None:
+            rand_seed = random.getrandbits(128)
         self.rand = random.Random(rand_seed)
         self.scheduled_activities = defaultdict(list)
 

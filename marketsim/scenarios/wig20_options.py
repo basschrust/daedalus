@@ -239,12 +239,13 @@ def select_options(
 
     horizon_end = simulation_dates[-1]
     if count is None:
-        candidates.sort(key=lambda c: (
-            c["expiry_date"], c["moneyness"], -c["liquidity"], c["symbol"]
-        ))
+        candidates.sort(
+            key=lambda c: (c["expiry_date"], c["moneyness"], -c["liquidity"], c["symbol"])
+        )
         selected = candidates
         selected_symbols = {c["symbol"] for c in selected}
     else:
+
         def selection_order(candidate: dict) -> tuple:
             expiry = candidate["expiry_date"]
             if expiry > horizon_end:
@@ -258,7 +259,11 @@ def select_options(
             if len(selected) >= count:
                 break
             match = next(
-                (c for c in candidates if c["side"] == side and c["symbol"] not in selected_symbols),
+                (
+                    c
+                    for c in candidates
+                    if c["side"] == side and c["symbol"] not in selected_symbols
+                ),
                 None,
             )
             if match is not None:

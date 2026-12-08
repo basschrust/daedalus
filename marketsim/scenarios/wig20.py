@@ -361,9 +361,7 @@ def prepare(conn, settings: dict, root: Path):
     usable_contract_ids = []
     for contract in contracts.itertuples(index=False):
         try:
-            frame = futures_history(
-                conn, contract.contract_id, cutoff, sessions=lookback
-            )
+            frame = futures_history(conn, contract.contract_id, cutoff, sessions=lookback)
         except (ValueError, KeyError, TypeError) as exc:
             print(f"WIG20: excluding future {contract.symbol}: {exc}")
             continue
