@@ -310,7 +310,8 @@ def validate_wig20_snapshot(
                     [cutoff],
                 ).fetchall()
                 future_ids = [str(record[0]) for record in futures]
-                requested = int(settings.get("futures_count", 1))
+                # No mandatory nearest-expiry count for the full universe.
+                requested = int(settings.get("futures_count", 0))
                 if len(future_ids) < requested:
                     problems.append(
                         f"WIG20 futures: {len(future_ids)} registered (requested {requested})"

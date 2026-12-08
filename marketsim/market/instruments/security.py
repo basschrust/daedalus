@@ -713,6 +713,18 @@ class Security(ABC):
         # Get simulated daily OHLCV from repository
         eod_prices_df = self.repository.get_eod_prices(asset_id=self.asset_id)
 
+        # An indicative/theoretical candle is not a simulated execution.
+        # Retain the index benchmark, which is not an executable security.
+        if self.instrument_class != "index":
+            total_executed = (
+                pd.to_numeric(eod_prices_df["volume"], errors="coerce").fillna(0).sum()
+                if "volume" in eod_prices_df.columns
+                else 0
+            )
+            if total_executed <= 0:
+                self.logger.info(f"Skipping inactive market plot for {self.name}")
+                return
+
         candlestick_filename = (
             Path(self.output_dir) / "candle_plots" / f"{self.candle_plot_stem()}.png"
         )

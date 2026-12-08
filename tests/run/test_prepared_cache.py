@@ -29,7 +29,7 @@ def test_agents_change_does_not_invalidate_market_data():
         "wig20", settings, profile2
     )
     changed = {**settings, "options_count": 5}
-    assert selection_signature("wig20", settings, profile1) != selection_signature(
+    assert selection_signature("wig20", settings, profile1) == selection_signature(
         "wig20", changed, profile1
     )
 

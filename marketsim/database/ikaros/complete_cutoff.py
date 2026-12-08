@@ -75,7 +75,8 @@ def latest_complete_wig20_cutoff(
     still raise and are not bypassed by selecting an older date.
     """
     lookback = int(settings.get("lookback_sessions", 250))
-    requested_futures = int(settings.get("futures_count", 1))
+    # Do not require any particular futures series to trade on the cutoff.
+    requested_futures = int(settings.get("futures_count", 0))
     holidays = settings.get("non_trading_dates", ())
     rejected: list[str] = []
     bound = latest_index_date

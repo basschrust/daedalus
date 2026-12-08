@@ -19,7 +19,7 @@ import yaml
 from marketsim.scenarios.scenario_settings import build_scenario_settings
 
 SOURCE_FIELDS = {
-    "wig20": ("days", "lookback_sessions", "futures_count", "options_count"),
+    "wig20": ("lookback_sessions",),
     "gpw": ("days", "lookback_sessions", "minimum_history_sessions", "margin_rate"),
     "newconnect": ("days", "lookback_sessions", "minimum_history_sessions"),
 }
@@ -56,6 +56,9 @@ def selection_signature(dataset: str, settings: dict, profile: dict) -> str:
     Agent tuning intentionally does not enter this fingerprint.
     """
     values = {key: settings.get(key) for key in SOURCE_FIELDS[dataset]}
+    if dataset == "wig20":
+        # New policy invalidates legacy cached snapshots capped at 3 futures / 20 options.
+        values["universe_policy"] = "all_eligible_derivatives_v1"
     values["non_trading_dates"] = profile.get("non_trading_dates", [])
     return _digest(values)
 
@@ -219,17 +222,23 @@ class PreparedDatasetCache:
             return False
         # A different universe cannot be recovered safely from a current CSV.
         if dataset == "wig20":
-            markets = list(snapshot["markets"].values())
-            futures = sum(m.get("instrument_class") == "future" for m in markets)
-            options = sum(m.get("instrument_class") == "option" for m in markets)
-            if futures != int(settings.get("futures_count", 1)):
-                return False
-            if options > int(settings.get("options_count", 4)):
-                return False
+            # Never adopt a prior capped YAML as a full-universe snapshot.
+            # Legacy tests/settings using explicit caps retain their old validation.
+            if "futures_count" not in settings and "options_count" not in settings:
+                if "futures_count" in snapshot or "options_count" in snapshot:
+                    return False
+            else:
+                markets = list(snapshot["markets"].values())
+                futures = sum(m.get("instrument_class") == "future" for m in markets)
+                options = sum(m.get("instrument_class") == "option" for m in markets)
+                if futures != int(settings.get("futures_count", 1)):
+                    return False
+                if options > int(settings.get("options_count", 4)):
+                    return False
         elif dataset == "newconnect":
             if any(m.get("instrument_class") != "stock" for m in snapshot["markets"].values()):
                 return False
-        if int(snapshot.get("days", -1)) != int(settings.get("days", 50)):
+        if dataset != "wig20" and int(snapshot.get("days", -1)) != int(settings.get("days", 50)):
             return False
         try:
             csv_path = _market_data_path(self.input_dir, snapshot)
