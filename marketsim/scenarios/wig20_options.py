@@ -115,7 +115,7 @@ def select_options(
     cutoff: date,
     simulation_dates: list[date],
     index_level: object,
-    count: int = 4,
+    count: int | None = 4,
     lookback_sessions: int = 252,
 ) -> list[dict]:
     """Select liquid near-ATM options; write complete availability inventory.
@@ -125,7 +125,7 @@ def select_options(
     of the simulation count. Futures are eligible when history is available;
     their actual scenario selection is handled by the WIG20 preparer.
     """
-    if count <= 0:
+    if count is not None and count <= 0:
         return []
     if not simulation_dates:
         raise ValueError("Option selection requires simulation dates")
@@ -140,14 +140,14 @@ def select_options(
     )
     futures = futures.drop_duplicates(subset=["contract_id"])
     # The scenario preparer selects nearest-expiry futures in this order.
-    for n, (_, row) in enumerate(futures.iterrows()):
+    for _, row in futures.iterrows():
         symbol = str(row.get("symbol", row["contract_id"]))
         contract_id = row["contract_id"]
         try:
             history = futures_history(conn, contract_id, cutoff, lookback_sessions)
             observed = len(history)
             latest = pd.Timestamp(history["date"].max()).date() if observed else ""
-            status = "selected" if n < 3 else "eligible"
+            status = "selected" if observed > 0 else "missing_prices"
             reason = ""
         except (ValueError, TypeError, KeyError) as exc:
             observed, latest, status, reason = 0, "", "missing_prices", str(exc)
@@ -161,7 +161,7 @@ def select_options(
                 last_price_date=latest,
                 status=status,
                 reason=reason,
-                selected=(n < 3 and observed > 0),
+                selected=(observed > 0),
             )
         )
 
@@ -238,32 +238,43 @@ def select_options(
         )
 
     horizon_end = simulation_dates[-1]
-
-    def selection_order(candidate: dict) -> tuple:
-        expiry = candidate["expiry_date"]
-        if expiry > horizon_end:
-            return (0, candidate["moneyness"], -candidate["liquidity"], expiry.toordinal())
-        return (1, -expiry.toordinal(), candidate["moneyness"], -candidate["liquidity"])
-
-    candidates.sort(key=selection_order)
-    selected: list[dict] = []
-    selected_symbols: set[str] = set()
-    for side in ("CALL", "PUT"):
-        if len(selected) >= count:
-            break
-        match = next(
-            (c for c in candidates if c["side"] == side and c["symbol"] not in selected_symbols),
-            None,
+    if count is None:
+        candidates.sort(
+            key=lambda c: (c["expiry_date"], c["moneyness"], -c["liquidity"], c["symbol"])
         )
-        if match is not None:
-            selected.append(match)
-            selected_symbols.add(match["symbol"])
-    for candidate in candidates:
-        if len(selected) >= count:
-            break
-        if candidate["symbol"] not in selected_symbols:
-            selected.append(candidate)
-            selected_symbols.add(candidate["symbol"])
+        selected = candidates
+        selected_symbols = {c["symbol"] for c in selected}
+    else:
+
+        def selection_order(candidate: dict) -> tuple:
+            expiry = candidate["expiry_date"]
+            if expiry > horizon_end:
+                return (0, candidate["moneyness"], -candidate["liquidity"], expiry.toordinal())
+            return (1, -expiry.toordinal(), candidate["moneyness"], -candidate["liquidity"])
+
+        candidates.sort(key=selection_order)
+        selected: list[dict] = []
+        selected_symbols: set[str] = set()
+        for side in ("CALL", "PUT"):
+            if len(selected) >= count:
+                break
+            match = next(
+                (
+                    c
+                    for c in candidates
+                    if c["side"] == side and c["symbol"] not in selected_symbols
+                ),
+                None,
+            )
+            if match is not None:
+                selected.append(match)
+                selected_symbols.add(match["symbol"])
+        for candidate in candidates:
+            if len(selected) >= count:
+                break
+            if candidate["symbol"] not in selected_symbols:
+                selected.append(candidate)
+                selected_symbols.add(candidate["symbol"])
 
     for record in coverage:
         if record["derivative_class"] in {"CALL", "PUT"} and record["symbol"] in selected_symbols:
@@ -271,7 +282,8 @@ def select_options(
     _summarize_coverage(coverage)
     full_horizon = sum(c["expiry_date"] > horizon_end for c in selected)
     print(
-        f"Selected {len(selected)} WIG20 options (requested {count}); "
+        f"Selected {len(selected)} WIG20 options "
+        f"(requested {count if count is not None else 'all eligible'}); "
         f"{full_horizon} survive all {len(simulation_dates)} simulation sessions"
     )
     return selected

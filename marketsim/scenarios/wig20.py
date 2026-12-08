@@ -355,24 +355,25 @@ def prepare(conn, settings: dict, root: Path):
 
     frames.append(index_data[["symbol", "date", *OHLCV]])
 
-    contracts = futures_contracts(
-        conn,
-        cutoff,
-        count=int(settings.get("futures_count", 1)),
-    )
+    # Full active universe, independent of the requested simulation horizon.
+    contracts = futures_contracts(conn, cutoff, count=None)
 
+    usable_contract_ids = []
     for contract in contracts.itertuples(index=False):
-        frame = futures_history(
-            conn,
-            contract.contract_id,
-            cutoff,
-            sessions=lookback,
-        )
-
+        try:
+            frame = futures_history(conn, contract.contract_id, cutoff, sessions=lookback)
+        except (ValueError, KeyError, TypeError) as exc:
+            print(f"WIG20: excluding future {contract.symbol}: {exc}")
+            continue
+        if frame.empty:
+            print(f"WIG20: excluding future {contract.symbol}: no historical observations")
+            continue
+        usable_contract_ids.append(contract.contract_id)
+        frame = frame.copy()
         frame["symbol"] = contract.symbol
         frame["date"] = frame["date"].dt.strftime("%Y-%m-%d")
-
         frames.append(frame[["symbol", "date", *OHLCV]])
+    contracts = contracts.loc[contracts["contract_id"].isin(usable_contract_ids)].copy()
 
     start_date = (cutoff + timedelta(days=1)).isoformat()
     simulation_dates = load_simulation_dates(
@@ -389,7 +390,7 @@ def prepare(conn, settings: dict, root: Path):
         cutoff,
         simulation_dates,
         index_level,
-        count=int(settings.get("options_count", 4)),
+        count=None,  # Every qualifying WIG20 option; no horizon-dependent cap.
         lookback_sessions=lookback,
     )
 
@@ -479,14 +480,16 @@ def index_history(conn, cutoff, sessions=250, *, non_trading_dates=()):
 
 def futures_contracts(conn, cutoff, count=3):
     frame = ikaros_queries.fetch_wig20_futures_contracts(conn, cutoff)
-
-    frame = frame.drop_duplicates(subset=["contract_id"]).head(count)
-
+    frame = frame.drop_duplicates(subset=["contract_id"])
+    if count is None:
+        return frame
+    if count < 0:
+        raise ValueError("futures count must not be negative")
+    frame = frame.head(count)
     if len(frame) != count:
         raise ValueError(
             f"Expected {count} WIG20 futures contracts, "
             f"found {len(frame)}. "
             "Check Ikaros contract discovery."
         )
-
     return frame

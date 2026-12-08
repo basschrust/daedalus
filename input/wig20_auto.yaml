@@ -1,10 +1,8 @@
-days: 5
+days: 10
 sim_time: 80
 seed: 67
 lob_plot_interval: 10000
 lookback_sessions: 252
-futures_count: 3
-options_count: 20
 agents:
   relative_momentum:
     agent_class: RelativeMomentumAgent
@@ -257,7 +255,7 @@ markets:
     symbol: ALE.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '70.10'
+    reference_price: '71.12'
     currency: PLN
   alr.wa:
     name: ALR.WA
@@ -265,7 +263,7 @@ markets:
     symbol: ALR.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '133.75'
+    reference_price: '133.35'
     currency: PLN
   bdx.wa:
     name: BDX.WA
@@ -273,7 +271,7 @@ markets:
     symbol: BDX.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '728.00'
+    reference_price: '720.00'
     currency: PLN
   cdr.wa:
     name: CDR.WA
@@ -281,7 +279,7 @@ markets:
     symbol: CDR.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '285.70'
+    reference_price: '289.80'
     currency: PLN
   dnp.wa:
     name: DNP.WA
@@ -289,7 +287,7 @@ markets:
     symbol: DNP.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '36.10'
+    reference_price: '36.63'
     currency: PLN
   ebp.wa:
     name: EBP.WA
@@ -297,7 +295,7 @@ markets:
     symbol: EBP.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '749.20'
+    reference_price: '754.40'
     currency: PLN
   kgh.wa:
     name: KGH.WA
@@ -305,7 +303,7 @@ markets:
     symbol: KGH.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '250.45'
+    reference_price: '248.85'
     currency: PLN
   kru.wa:
     name: KRU.WA
@@ -313,7 +311,7 @@ markets:
     symbol: KRU.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '314.30'
+    reference_price: '317.50'
     currency: PLN
   kty.wa:
     name: KTY.WA
@@ -321,7 +319,7 @@ markets:
     symbol: KTY.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '1246.00'
+    reference_price: '1239.00'
     currency: PLN
   lpp.wa:
     name: LPP.WA
@@ -329,7 +327,7 @@ markets:
     symbol: LPP.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '32920.00'
+    reference_price: '33840.00'
     currency: PLN
   mbk.wa:
     name: MBK.WA
@@ -337,7 +335,7 @@ markets:
     symbol: MBK.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '1599.50'
+    reference_price: '1603.00'
     currency: PLN
   mdv.wa:
     name: MDV.WA
@@ -345,7 +343,7 @@ markets:
     symbol: MDV.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '135.50'
+    reference_price: '138.25'
     currency: PLN
   pco.wa:
     name: PCO.WA
@@ -353,7 +351,7 @@ markets:
     symbol: PCO.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '51.60'
+    reference_price: '53.10'
     currency: PLN
   peo.wa:
     name: PEO.WA
@@ -361,7 +359,7 @@ markets:
     symbol: PEO.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '251.90'
+    reference_price: '252.20'
     currency: PLN
   pge.wa:
     name: PGE.WA
@@ -369,7 +367,7 @@ markets:
     symbol: PGE.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '17.14'
+    reference_price: '16.82'
     currency: PLN
   pkn.wa:
     name: PKN.WA
@@ -377,7 +375,7 @@ markets:
     symbol: PKN.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '125.12'
+    reference_price: '124.88'
     currency: PLN
   pko.wa:
     name: PKO.WA
@@ -385,7 +383,7 @@ markets:
     symbol: PKO.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '111.50'
+    reference_price: '111.74'
     currency: PLN
   pzu.wa:
     name: PZU.WA
@@ -393,7 +391,7 @@ markets:
     symbol: PZU.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '68.80'
+    reference_price: '69.74'
     currency: PLN
   tpe.wa:
     name: TPE.WA
@@ -401,7 +399,7 @@ markets:
     symbol: TPE.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '9.33'
+    reference_price: '9.09'
     currency: PLN
   zab.wa:
     name: ZAB.WA
@@ -419,72 +417,72 @@ markets:
     components:
     - security: ale.wa
       weight: 0.085487
-      base_price: '70.10'
+      base_price: '71.12'
     - security: alr.wa
       weight: 0.021529
-      base_price: '133.75'
+      base_price: '133.35'
     - security: bdx.wa
       weight: 0.016744
-      base_price: '728.00'
+      base_price: '720.00'
     - security: cdr.wa
       weight: 0.033922
-      base_price: '285.70'
+      base_price: '289.80'
     - security: dnp.wa
       weight: 0.031012
-      base_price: '36.10'
+      base_price: '36.63'
     - security: ebp.wa
       weight: 0.057109
-      base_price: '749.20'
+      base_price: '754.40'
     - security: kgh.wa
       weight: 0.086968
-      base_price: '250.45'
+      base_price: '248.85'
     - security: kru.wa
       weight: 0.014478
-      base_price: '314.30'
+      base_price: '317.50'
     - security: kty.wa
       weight: 0.022528
-      base_price: '1246.00'
+      base_price: '1239.00'
     - security: lpp.wa
       weight: 0.049542
-      base_price: '32920.00'
+      base_price: '33840.00'
     - security: mbk.wa
       weight: 0.034045
-      base_price: '1599.50'
+      base_price: '1603.00'
     - security: mdv.wa
       weight: 0.008666
-      base_price: '135.50'
+      base_price: '138.25'
     - security: pco.wa
       weight: 0.013791
-      base_price: '51.60'
+      base_price: '53.10'
     - security: peo.wa
       weight: 0.085007
-      base_price: '251.90'
+      base_price: '252.20'
     - security: pge.wa
       weight: 0.016309
-      base_price: '17.14'
+      base_price: '16.82'
     - security: pkn.wa
       weight: 0.15
-      base_price: '125.12'
+      base_price: '124.88'
     - security: pko.wa
       weight: 0.15
-      base_price: '111.50'
+      base_price: '111.74'
     - security: pzu.wa
       weight: 0.076221
-      base_price: '68.80'
+      base_price: '69.74'
     - security: tpe.wa
       weight: 0.01603
-      base_price: '9.33'
+      base_price: '9.09'
     - security: zab.wa
       weight: 0.030612
       base_price: '32.00'
-    base_index_level: '4184.22'
+    base_index_level: '4208.02'
   fw20z2620:
     symbol: FW20Z2620
     name: FW20Z2620
     short_name: FW20Z2620
     instrument_class: future
     underlying: wig20
-    expiration: 9
+    expiration: 8
     multiplier: 20.0
     margin_rate: 0.1
   fw20h2720:
@@ -493,7 +491,7 @@ markets:
     short_name: FW20H2720
     instrument_class: future
     underlying: wig20
-    expiration: 69
+    expiration: 68
     multiplier: 20.0
     margin_rate: 0.1
   fw20m2720:
@@ -502,7 +500,16 @@ markets:
     short_name: FW20M2720
     instrument_class: future
     underlying: wig20
-    expiration: 131
+    expiration: 130
+    multiplier: 20.0
+    margin_rate: 0.1
+  fw20u2720:
+    symbol: FW20U2720
+    name: FW20U2720
+    short_name: FW20U2720
+    instrument_class: future
+    underlying: wig20
+    expiration: 195
     multiplier: 20.0
     margin_rate: 0.1
   ow20l264200:
@@ -516,7 +523,7 @@ markets:
       strike: '4200.00'
       option_side: CALL
       option_type: European
-      expiration: 9
+      expiration: 8
       multiplier: 10.0
   ow20x264200:
     symbol: OW20X264200
@@ -529,72 +536,7 @@ markets:
       strike: '4200.00'
       option_side: PUT
       option_type: European
-      expiration: 9
-      multiplier: 10.0
-  ow20f274200:
-    symbol: OW20F274200
-    name: OW20F274200
-    short_name: OW20F274200
-    instrument_class: option
-    market_type: continuous
-    derivatives_config:
-      underlying: wig20
-      strike: '4200.00'
-      option_side: CALL
-      option_type: European
-      expiration: 131
-      multiplier: 10.0
-  ow20c274200:
-    symbol: OW20C274200
-    name: OW20C274200
-    short_name: OW20C274200
-    instrument_class: option
-    market_type: continuous
-    derivatives_config:
-      underlying: wig20
-      strike: '4200.00'
-      option_side: CALL
-      option_type: European
-      expiration: 69
-      multiplier: 10.0
-  ow20i274200:
-    symbol: OW20I274200
-    name: OW20I274200
-    short_name: OW20I274200
-    instrument_class: option
-    market_type: continuous
-    derivatives_config:
-      underlying: wig20
-      strike: '4200.00'
-      option_side: CALL
-      option_type: European
-      expiration: 196
-      multiplier: 10.0
-  ow20l264150:
-    symbol: OW20L264150
-    name: OW20L264150
-    short_name: OW20L264150
-    instrument_class: option
-    market_type: continuous
-    derivatives_config:
-      underlying: wig20
-      strike: '4150.00'
-      option_side: CALL
-      option_type: European
-      expiration: 9
-      multiplier: 10.0
-  ow20x264150:
-    symbol: OW20X264150
-    name: OW20X264150
-    short_name: OW20X264150
-    instrument_class: option
-    market_type: continuous
-    derivatives_config:
-      underlying: wig20
-      strike: '4150.00'
-      option_side: PUT
-      option_type: European
-      expiration: 9
+      expiration: 8
       multiplier: 10.0
   ow20l264250:
     symbol: OW20L264250
@@ -607,85 +549,33 @@ markets:
       strike: '4250.00'
       option_side: CALL
       option_type: European
-      expiration: 9
+      expiration: 8
       multiplier: 10.0
-  ow20l264100:
-    symbol: OW20L264100
-    name: OW20L264100
-    short_name: OW20L264100
+  ow20l264150:
+    symbol: OW20L264150
+    name: OW20L264150
+    short_name: OW20L264150
     instrument_class: option
     market_type: continuous
     derivatives_config:
       underlying: wig20
-      strike: '4100.00'
+      strike: '4150.00'
       option_side: CALL
       option_type: European
-      expiration: 9
+      expiration: 8
       multiplier: 10.0
-  ow20x264100:
-    symbol: OW20X264100
-    name: OW20X264100
-    short_name: OW20X264100
+  ow20x264150:
+    symbol: OW20X264150
+    name: OW20X264150
+    short_name: OW20X264150
     instrument_class: option
     market_type: continuous
     derivatives_config:
       underlying: wig20
-      strike: '4100.00'
+      strike: '4150.00'
       option_side: PUT
       option_type: European
-      expiration: 9
-      multiplier: 10.0
-  ow20c274100:
-    symbol: OW20C274100
-    name: OW20C274100
-    short_name: OW20C274100
-    instrument_class: option
-    market_type: continuous
-    derivatives_config:
-      underlying: wig20
-      strike: '4100.00'
-      option_side: CALL
-      option_type: European
-      expiration: 69
-      multiplier: 10.0
-  ow20f274100:
-    symbol: OW20F274100
-    name: OW20F274100
-    short_name: OW20F274100
-    instrument_class: option
-    market_type: continuous
-    derivatives_config:
-      underlying: wig20
-      strike: '4100.00'
-      option_side: CALL
-      option_type: European
-      expiration: 131
-      multiplier: 10.0
-  ow20u274100:
-    symbol: OW20U274100
-    name: OW20U274100
-    short_name: OW20U274100
-    instrument_class: option
-    market_type: continuous
-    derivatives_config:
-      underlying: wig20
-      strike: '4100.00'
-      option_side: PUT
-      option_type: European
-      expiration: 196
-      multiplier: 10.0
-  ow20x264075:
-    symbol: OW20X264075
-    name: OW20X264075
-    short_name: OW20X264075
-    instrument_class: option
-    market_type: continuous
-    derivatives_config:
-      underlying: wig20
-      strike: '4075.00'
-      option_side: PUT
-      option_type: European
-      expiration: 9
+      expiration: 8
       multiplier: 10.0
   ow20l264300:
     symbol: OW20L264300
@@ -698,33 +588,46 @@ markets:
       strike: '4300.00'
       option_side: CALL
       option_type: European
-      expiration: 9
+      expiration: 8
       multiplier: 10.0
-  ow20f274300:
-    symbol: OW20F274300
-    name: OW20F274300
-    short_name: OW20F274300
+  ow20l264100:
+    symbol: OW20L264100
+    name: OW20L264100
+    short_name: OW20L264100
     instrument_class: option
     market_type: continuous
     derivatives_config:
       underlying: wig20
-      strike: '4300.00'
+      strike: '4100.00'
       option_side: CALL
       option_type: European
-      expiration: 131
+      expiration: 8
       multiplier: 10.0
-  ow20x264050:
-    symbol: OW20X264050
-    name: OW20X264050
-    short_name: OW20X264050
+  ow20x264100:
+    symbol: OW20X264100
+    name: OW20X264100
+    short_name: OW20X264100
     instrument_class: option
     market_type: continuous
     derivatives_config:
       underlying: wig20
-      strike: '4050.00'
+      strike: '4100.00'
       option_side: PUT
       option_type: European
-      expiration: 9
+      expiration: 8
+      multiplier: 10.0
+  ow20x264075:
+    symbol: OW20X264075
+    name: OW20X264075
+    short_name: OW20X264075
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4075.00'
+      option_side: PUT
+      option_type: European
+      expiration: 8
       multiplier: 10.0
   ow20l264350:
     symbol: OW20L264350
@@ -737,7 +640,46 @@ markets:
       strike: '4350.00'
       option_side: CALL
       option_type: European
-      expiration: 9
+      expiration: 8
+      multiplier: 10.0
+  ow20x264050:
+    symbol: OW20X264050
+    name: OW20X264050
+    short_name: OW20X264050
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4050.00'
+      option_side: PUT
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20l264050:
+    symbol: OW20L264050
+    name: OW20L264050
+    short_name: OW20L264050
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4050.00'
+      option_side: CALL
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20l264400:
+    symbol: OW20L264400
+    name: OW20L264400
+    short_name: OW20L264400
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4400.00'
+      option_side: CALL
+      option_type: European
+      expiration: 8
       multiplier: 10.0
   ow20x264000:
     symbol: OW20X264000
@@ -750,7 +692,7 @@ markets:
       strike: '4000.00'
       option_side: PUT
       option_type: European
-      expiration: 9
+      expiration: 8
       multiplier: 10.0
   ow20l264000:
     symbol: OW20L264000
@@ -763,36 +705,1138 @@ markets:
       strike: '4000.00'
       option_side: CALL
       option_type: European
-      expiration: 9
+      expiration: 8
+      multiplier: 10.0
+  ow20l264450:
+    symbol: OW20L264450
+    name: OW20L264450
+    short_name: OW20L264450
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4450.00'
+      option_side: CALL
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20x263950:
+    symbol: OW20X263950
+    name: OW20X263950
+    short_name: OW20X263950
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3950.00'
+      option_side: PUT
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20l264500:
+    symbol: OW20L264500
+    name: OW20L264500
+    short_name: OW20L264500
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4500.00'
+      option_side: CALL
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20x263900:
+    symbol: OW20X263900
+    name: OW20X263900
+    short_name: OW20X263900
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3900.00'
+      option_side: PUT
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20l263900:
+    symbol: OW20L263900
+    name: OW20L263900
+    short_name: OW20L263900
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3900.00'
+      option_side: CALL
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20x263850:
+    symbol: OW20X263850
+    name: OW20X263850
+    short_name: OW20X263850
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3850.00'
+      option_side: PUT
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20l264600:
+    symbol: OW20L264600
+    name: OW20L264600
+    short_name: OW20L264600
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4600.00'
+      option_side: CALL
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20x263800:
+    symbol: OW20X263800
+    name: OW20X263800
+    short_name: OW20X263800
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3800.00'
+      option_side: PUT
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20l263800:
+    symbol: OW20L263800
+    name: OW20L263800
+    short_name: OW20L263800
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3800.00'
+      option_side: CALL
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20x263750:
+    symbol: OW20X263750
+    name: OW20X263750
+    short_name: OW20X263750
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3750.00'
+      option_side: PUT
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20x263700:
+    symbol: OW20X263700
+    name: OW20X263700
+    short_name: OW20X263700
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3700.00'
+      option_side: PUT
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20l263700:
+    symbol: OW20L263700
+    name: OW20L263700
+    short_name: OW20L263700
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3700.00'
+      option_side: CALL
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20x263650:
+    symbol: OW20X263650
+    name: OW20X263650
+    short_name: OW20X263650
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3650.00'
+      option_side: PUT
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20x263600:
+    symbol: OW20X263600
+    name: OW20X263600
+    short_name: OW20X263600
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3600.00'
+      option_side: PUT
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20l263600:
+    symbol: OW20L263600
+    name: OW20L263600
+    short_name: OW20L263600
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3600.00'
+      option_side: CALL
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20x263500:
+    symbol: OW20X263500
+    name: OW20X263500
+    short_name: OW20X263500
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3500.00'
+      option_side: PUT
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20l263500:
+    symbol: OW20L263500
+    name: OW20L263500
+    short_name: OW20L263500
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3500.00'
+      option_side: CALL
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20x263400:
+    symbol: OW20X263400
+    name: OW20X263400
+    short_name: OW20X263400
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3400.00'
+      option_side: PUT
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20l263400:
+    symbol: OW20L263400
+    name: OW20L263400
+    short_name: OW20L263400
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3400.00'
+      option_side: CALL
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20x263300:
+    symbol: OW20X263300
+    name: OW20X263300
+    short_name: OW20X263300
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3300.00'
+      option_side: PUT
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20l263300:
+    symbol: OW20L263300
+    name: OW20L263300
+    short_name: OW20L263300
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3300.00'
+      option_side: CALL
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20x263200:
+    symbol: OW20X263200
+    name: OW20X263200
+    short_name: OW20X263200
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3200.00'
+      option_side: PUT
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20l263200:
+    symbol: OW20L263200
+    name: OW20L263200
+    short_name: OW20L263200
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3200.00'
+      option_side: CALL
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20x263100:
+    symbol: OW20X263100
+    name: OW20X263100
+    short_name: OW20X263100
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3100.00'
+      option_side: PUT
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20l263100:
+    symbol: OW20L263100
+    name: OW20L263100
+    short_name: OW20L263100
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3100.00'
+      option_side: CALL
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20x263000:
+    symbol: OW20X263000
+    name: OW20X263000
+    short_name: OW20X263000
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3000.00'
+      option_side: PUT
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20x262900:
+    symbol: OW20X262900
+    name: OW20X262900
+    short_name: OW20X262900
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '2900.00'
+      option_side: PUT
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20x262800:
+    symbol: OW20X262800
+    name: OW20X262800
+    short_name: OW20X262800
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '2800.00'
+      option_side: PUT
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20l262800:
+    symbol: OW20L262800
+    name: OW20L262800
+    short_name: OW20L262800
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '2800.00'
+      option_side: CALL
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20x262700:
+    symbol: OW20X262700
+    name: OW20X262700
+    short_name: OW20X262700
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '2700.00'
+      option_side: PUT
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20l262700:
+    symbol: OW20L262700
+    name: OW20L262700
+    short_name: OW20L262700
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '2700.00'
+      option_side: CALL
+      option_type: European
+      expiration: 8
+      multiplier: 10.0
+  ow20c274200:
+    symbol: OW20C274200
+    name: OW20C274200
+    short_name: OW20C274200
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4200.00'
+      option_side: CALL
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20c274100:
+    symbol: OW20C274100
+    name: OW20C274100
+    short_name: OW20C274100
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4100.00'
+      option_side: CALL
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20c274400:
+    symbol: OW20C274400
+    name: OW20C274400
+    short_name: OW20C274400
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4400.00'
+      option_side: CALL
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20c274000:
+    symbol: OW20C274000
+    name: OW20C274000
+    short_name: OW20C274000
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4000.00'
+      option_side: CALL
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20c273900:
+    symbol: OW20C273900
+    name: OW20C273900
+    short_name: OW20C273900
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3900.00'
+      option_side: CALL
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20c273800:
+    symbol: OW20C273800
+    name: OW20C273800
+    short_name: OW20C273800
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3800.00'
+      option_side: CALL
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20c273700:
+    symbol: OW20C273700
+    name: OW20C273700
+    short_name: OW20C273700
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3700.00'
+      option_side: CALL
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20o273700:
+    symbol: OW20O273700
+    name: OW20O273700
+    short_name: OW20O273700
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3700.00'
+      option_side: PUT
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20c273600:
+    symbol: OW20C273600
+    name: OW20C273600
+    short_name: OW20C273600
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3600.00'
+      option_side: CALL
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20o273600:
+    symbol: OW20O273600
+    name: OW20O273600
+    short_name: OW20O273600
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3600.00'
+      option_side: PUT
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20o273500:
+    symbol: OW20O273500
+    name: OW20O273500
+    short_name: OW20O273500
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3500.00'
+      option_side: PUT
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20c273500:
+    symbol: OW20C273500
+    name: OW20C273500
+    short_name: OW20C273500
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3500.00'
+      option_side: CALL
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20o273400:
+    symbol: OW20O273400
+    name: OW20O273400
+    short_name: OW20O273400
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3400.00'
+      option_side: PUT
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20c273400:
+    symbol: OW20C273400
+    name: OW20C273400
+    short_name: OW20C273400
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3400.00'
+      option_side: CALL
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20o273300:
+    symbol: OW20O273300
+    name: OW20O273300
+    short_name: OW20O273300
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3300.00'
+      option_side: PUT
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20c273300:
+    symbol: OW20C273300
+    name: OW20C273300
+    short_name: OW20C273300
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3300.00'
+      option_side: CALL
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20o273200:
+    symbol: OW20O273200
+    name: OW20O273200
+    short_name: OW20O273200
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3200.00'
+      option_side: PUT
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20c273200:
+    symbol: OW20C273200
+    name: OW20C273200
+    short_name: OW20C273200
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3200.00'
+      option_side: CALL
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20o273100:
+    symbol: OW20O273100
+    name: OW20O273100
+    short_name: OW20O273100
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3100.00'
+      option_side: PUT
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20o273000:
+    symbol: OW20O273000
+    name: OW20O273000
+    short_name: OW20O273000
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3000.00'
+      option_side: PUT
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20o272900:
+    symbol: OW20O272900
+    name: OW20O272900
+    short_name: OW20O272900
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '2900.00'
+      option_side: PUT
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20o272800:
+    symbol: OW20O272800
+    name: OW20O272800
+    short_name: OW20O272800
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '2800.00'
+      option_side: PUT
+      option_type: European
+      expiration: 68
+      multiplier: 10.0
+  ow20f274200:
+    symbol: OW20F274200
+    name: OW20F274200
+    short_name: OW20F274200
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4200.00'
+      option_side: CALL
+      option_type: European
+      expiration: 130
+      multiplier: 10.0
+  ow20f274300:
+    symbol: OW20F274300
+    name: OW20F274300
+    short_name: OW20F274300
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4300.00'
+      option_side: CALL
+      option_type: European
+      expiration: 130
+      multiplier: 10.0
+  ow20f274100:
+    symbol: OW20F274100
+    name: OW20F274100
+    short_name: OW20F274100
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4100.00'
+      option_side: CALL
+      option_type: European
+      expiration: 130
+      multiplier: 10.0
+  ow20f274400:
+    symbol: OW20F274400
+    name: OW20F274400
+    short_name: OW20F274400
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4400.00'
+      option_side: CALL
+      option_type: European
+      expiration: 130
+      multiplier: 10.0
+  ow20f274000:
+    symbol: OW20F274000
+    name: OW20F274000
+    short_name: OW20F274000
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4000.00'
+      option_side: CALL
+      option_type: European
+      expiration: 130
+      multiplier: 10.0
+  ow20r274000:
+    symbol: OW20R274000
+    name: OW20R274000
+    short_name: OW20R274000
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4000.00'
+      option_side: PUT
+      option_type: European
+      expiration: 130
+      multiplier: 10.0
+  ow20f274500:
+    symbol: OW20F274500
+    name: OW20F274500
+    short_name: OW20F274500
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4500.00'
+      option_side: CALL
+      option_type: European
+      expiration: 130
+      multiplier: 10.0
+  ow20f273900:
+    symbol: OW20F273900
+    name: OW20F273900
+    short_name: OW20F273900
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3900.00'
+      option_side: CALL
+      option_type: European
+      expiration: 130
+      multiplier: 10.0
+  ow20r273900:
+    symbol: OW20R273900
+    name: OW20R273900
+    short_name: OW20R273900
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3900.00'
+      option_side: PUT
+      option_type: European
+      expiration: 130
+      multiplier: 10.0
+  ow20r273800:
+    symbol: OW20R273800
+    name: OW20R273800
+    short_name: OW20R273800
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3800.00'
+      option_side: PUT
+      option_type: European
+      expiration: 130
+      multiplier: 10.0
+  ow20f273800:
+    symbol: OW20F273800
+    name: OW20F273800
+    short_name: OW20F273800
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3800.00'
+      option_side: CALL
+      option_type: European
+      expiration: 130
+      multiplier: 10.0
+  ow20r273700:
+    symbol: OW20R273700
+    name: OW20R273700
+    short_name: OW20R273700
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3700.00'
+      option_side: PUT
+      option_type: European
+      expiration: 130
+      multiplier: 10.0
+  ow20f273700:
+    symbol: OW20F273700
+    name: OW20F273700
+    short_name: OW20F273700
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3700.00'
+      option_side: CALL
+      option_type: European
+      expiration: 130
+      multiplier: 10.0
+  ow20r273600:
+    symbol: OW20R273600
+    name: OW20R273600
+    short_name: OW20R273600
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3600.00'
+      option_side: PUT
+      option_type: European
+      expiration: 130
+      multiplier: 10.0
+  ow20f273600:
+    symbol: OW20F273600
+    name: OW20F273600
+    short_name: OW20F273600
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3600.00'
+      option_side: CALL
+      option_type: European
+      expiration: 130
+      multiplier: 10.0
+  ow20r273500:
+    symbol: OW20R273500
+    name: OW20R273500
+    short_name: OW20R273500
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3500.00'
+      option_side: PUT
+      option_type: European
+      expiration: 130
+      multiplier: 10.0
+  ow20f273500:
+    symbol: OW20F273500
+    name: OW20F273500
+    short_name: OW20F273500
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3500.00'
+      option_side: CALL
+      option_type: European
+      expiration: 130
+      multiplier: 10.0
+  ow20r273400:
+    symbol: OW20R273400
+    name: OW20R273400
+    short_name: OW20R273400
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3400.00'
+      option_side: PUT
+      option_type: European
+      expiration: 130
+      multiplier: 10.0
+  ow20r273300:
+    symbol: OW20R273300
+    name: OW20R273300
+    short_name: OW20R273300
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3300.00'
+      option_side: PUT
+      option_type: European
+      expiration: 130
+      multiplier: 10.0
+  ow20i274200:
+    symbol: OW20I274200
+    name: OW20I274200
+    short_name: OW20I274200
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4200.00'
+      option_side: CALL
+      option_type: European
+      expiration: 195
+      multiplier: 10.0
+  ow20u274100:
+    symbol: OW20U274100
+    name: OW20U274100
+    short_name: OW20U274100
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4100.00'
+      option_side: PUT
+      option_type: European
+      expiration: 195
+      multiplier: 10.0
+  ow20i274400:
+    symbol: OW20I274400
+    name: OW20I274400
+    short_name: OW20I274400
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4400.00'
+      option_side: CALL
+      option_type: European
+      expiration: 195
+      multiplier: 10.0
+  ow20u274000:
+    symbol: OW20U274000
+    name: OW20U274000
+    short_name: OW20U274000
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4000.00'
+      option_side: PUT
+      option_type: European
+      expiration: 195
+      multiplier: 10.0
+  ow20i274500:
+    symbol: OW20I274500
+    name: OW20I274500
+    short_name: OW20I274500
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4500.00'
+      option_side: CALL
+      option_type: European
+      expiration: 195
+      multiplier: 10.0
+  ow20i274600:
+    symbol: OW20I274600
+    name: OW20I274600
+    short_name: OW20I274600
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '4600.00'
+      option_side: CALL
+      option_type: European
+      expiration: 195
+      multiplier: 10.0
+  ow20u273700:
+    symbol: OW20U273700
+    name: OW20U273700
+    short_name: OW20U273700
+    instrument_class: option
+    market_type: continuous
+    derivatives_config:
+      underlying: wig20
+      strike: '3700.00'
+      option_side: PUT
+      option_type: European
+      expiration: 195
       multiplier: 10.0
 historical_prices:
   enabled: true
   path: market_data/wig20_auto.ohlcv.csv
   lookback_sessions: 252
-  cutoff_date: '2026-12-04'
+  cutoff_date: '2026-12-07'
   allow_short_history:
   - WIG20
   - FW20Z2620
   - FW20H2720
   - FW20M2720
+  - FW20U2720
   - OW20L264200
   - OW20X264200
-  - OW20F274200
-  - OW20C274200
-  - OW20I274200
+  - OW20L264250
   - OW20L264150
   - OW20X264150
-  - OW20L264250
+  - OW20L264300
   - OW20L264100
   - OW20X264100
-  - OW20C274100
-  - OW20F274100
-  - OW20U274100
   - OW20X264075
-  - OW20L264300
-  - OW20F274300
-  - OW20X264050
   - OW20L264350
+  - OW20X264050
+  - OW20L264050
+  - OW20L264400
   - OW20X264000
   - OW20L264000
-start_date: '2026-12-05'
+  - OW20L264450
+  - OW20X263950
+  - OW20L264500
+  - OW20X263900
+  - OW20L263900
+  - OW20X263850
+  - OW20L264600
+  - OW20X263800
+  - OW20L263800
+  - OW20X263750
+  - OW20X263700
+  - OW20L263700
+  - OW20X263650
+  - OW20X263600
+  - OW20L263600
+  - OW20X263500
+  - OW20L263500
+  - OW20X263400
+  - OW20L263400
+  - OW20X263300
+  - OW20L263300
+  - OW20X263200
+  - OW20L263200
+  - OW20X263100
+  - OW20L263100
+  - OW20X263000
+  - OW20X262900
+  - OW20X262800
+  - OW20L262800
+  - OW20X262700
+  - OW20L262700
+  - OW20C274200
+  - OW20C274100
+  - OW20C274400
+  - OW20C274000
+  - OW20C273900
+  - OW20C273800
+  - OW20C273700
+  - OW20O273700
+  - OW20C273600
+  - OW20O273600
+  - OW20O273500
+  - OW20C273500
+  - OW20O273400
+  - OW20C273400
+  - OW20O273300
+  - OW20C273300
+  - OW20O273200
+  - OW20C273200
+  - OW20O273100
+  - OW20O273000
+  - OW20O272900
+  - OW20O272800
+  - OW20F274200
+  - OW20F274300
+  - OW20F274100
+  - OW20F274400
+  - OW20F274000
+  - OW20R274000
+  - OW20F274500
+  - OW20F273900
+  - OW20R273900
+  - OW20R273800
+  - OW20F273800
+  - OW20R273700
+  - OW20F273700
+  - OW20R273600
+  - OW20F273600
+  - OW20R273500
+  - OW20F273500
+  - OW20R273400
+  - OW20R273300
+  - OW20I274200
+  - OW20U274100
+  - OW20I274400
+  - OW20U274000
+  - OW20I274500
+  - OW20I274600
+  - OW20U273700
+start_date: '2026-12-08'

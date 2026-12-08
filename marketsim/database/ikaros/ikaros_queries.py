@@ -45,11 +45,28 @@ def connect() -> Any:
 
 
 def _query(conn: Any, sql: str, params: tuple | list = ()) -> pd.DataFrame:
-    """Only DB-level helpers accept SQL; consumers receive DataFrames."""
     with conn.cursor() as cursor:
         cursor.execute(sql, params)
         columns = [item[0].lower() for item in cursor.description]
         return pd.DataFrame(cursor.fetchall(), columns=columns)
+
+
+def fetch_venue_stock_symbols(conn: Any, *, venue: str) -> pd.DataFrame:
+    """Select active securities using Ikaros's authoritative venue catalog.
+
+    This is intentionally separate from prices: thin NC stocks can have no
+    accepted trade on the latest session and must still be considered.
+    """
+    if venue not in {"NC", "GPW"}:
+        raise ValueError(f"Unsupported stock venue: {venue}")
+    return _query(
+        conn,
+        '''SELECT DISTINCT "SYMBOL" FROM SECURITIES
+           WHERE UPPER("VENUE") = %s
+             AND COALESCE("IS_ACTIVE", TRUE) = TRUE
+             AND "SYMBOL" IS NOT NULL ORDER BY "SYMBOL"''',
+        (venue,),
+    )
 
 
 def fetch_wig20_constituents(conn: Any, as_of: date) -> pd.DataFrame:
@@ -196,7 +213,6 @@ def fetch_gpw_index_history(conn: Any, symbol: str, cutoff: date, sessions: int)
 
 
 def fetch_option_metadata_columns(conn: Any) -> set[str]:
-    """Look up real source columns without leaking a schema-probe query."""
     return set(_query(conn, "SELECT * FROM DERIVATIVE_CONTRACTS WHERE 1 = 0").columns)
 
 

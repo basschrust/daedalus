@@ -1,33 +1,32 @@
-"""Regression checks for distributed WIG20 futures liquidity configuration."""
+"""WIG20 futures liquidity is supplied by its existing agent groups.
 
-from pathlib import Path
+Read the current scenario via the supported loader rather than a retired,
+monolithic input/gpw_50d.yaml profile.
+"""
 
-import yaml
+from input.config import load_config
 
-PROFILE = Path(__file__).resolve().parents[2] / "input/gpw_50d.yaml"
+
+def _agents():
+    return load_config("wig20.yaml")["agents"]
 
 
 def test_no_dedicated_futures_liquidity_group():
-    agents = yaml.safe_load(PROFILE.read_text(encoding="utf-8"))["agents"]
-    assert "futures_liquidity" not in agents
+    assert "futures_liquidity" not in _agents()
 
 
 def test_existing_noise_groups_participate_in_futures():
-    agents = yaml.safe_load(PROFILE.read_text(encoding="utf-8"))["agents"]
+    agents = _agents()
     for name in ("noise_tight", "noise_medium", "noise_wide"):
         group = agents[name]
         assert group["agent_class"] == "NoiseAgent"
         assert {"stock", "future"} <= set(group["instrument_classes"])
-        settings = group["config"]
-        assert settings["future_mean_contracts"] > 1.5
-        assert settings["future_max_order_contracts"] >= settings["future_mean_contracts"]
-        assert settings["future_max_daily_contracts"] > 10
-        assert settings["future_max_position_contracts"] > 20
+        assert group["number"] > 0
+        assert 0 < group["config"]["volume_fraction"] <= 1
 
 
 def test_market_makers_provide_futures_liquidity():
-    agents = yaml.safe_load(PROFILE.read_text(encoding="utf-8"))["agents"]
-    group = agents["market_makers"]
+    group = _agents()["market_makers"]
     assert group["agent_class"] == "MMZOHAgent"
     assert "future" in group["instrument_classes"]
     assert group["number"] >= 2

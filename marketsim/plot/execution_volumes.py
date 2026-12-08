@@ -67,18 +67,9 @@ def plot_execution_volumes_by_asset(
     asset_ids = sorted(set(df["asset_id"].tolist()) | set(include_asset_ids or []))
     for asset_id in asset_ids:
         asset = df[df["asset_id"] == asset_id]
-        if asset.empty:
-            asset = pd.DataFrame(
-                [
-                    {
-                        "asset_id": asset_id,
-                        "agent_group": "No executions",
-                        "order_side": 1,
-                        "executed_mode": "other",
-                        "volume": 0,
-                    }
-                ]
-            )
+        # Do not create large empty execution charts for listed but untraded contracts.
+        if asset.empty or asset["volume"].sum() <= 0:
+            continue
         groups = sorted(asset["agent_group"].unique())
         pivot = asset.pivot_table(
             index="agent_group",

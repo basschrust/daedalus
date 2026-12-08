@@ -1,0 +1,2712 @@
+days: 5
+sim_time: 80
+seed: 67
+lob_plot_interval: 10000
+lookback_sessions: 252
+minimum_history_sessions: 30
+agents:
+  noise_tight:
+    agent_class: NoiseAgent
+    instrument_classes:
+    - stock
+    number: 9
+    config:
+      lam: 0.45
+      mean_volume: 150
+      mean_spread: 0.7
+      validity_period: 3
+      volume_fraction: 0.004
+      use_historical_volatility: true
+      historical_volatility_scale: 0.15
+      volume_lookback: 20
+      volatility_lookback: 20
+      max_price_deviation: 0.02
+      volume_basis: notional
+      initial_cash:
+        PLN: 30000000
+      stock_coverage_fraction: 0.3
+      min_noise_agents_per_stock: 3
+      stock_volume_coverage_scale: 1.0
+      coverage_seed: 67
+  noise_medium:
+    agent_class: NoiseAgent
+    instrument_classes:
+    - stock
+    number: 15
+    config:
+      lam: 0.3
+      mean_volume: 200
+      mean_spread: 1.5
+      validity_period: 10
+      volume_fraction: 0.03
+      historical_volatility_scale: 0.2
+      max_price_deviation: 0.02
+      volume_basis: notional
+      initial_cash:
+        PLN: 30000000
+      stock_coverage_fraction: 0.3
+      min_noise_agents_per_stock: 3
+      stock_volume_coverage_scale: 1.0
+      coverage_seed: 67
+  noise_wide:
+    agent_class: NoiseAgent
+    number: 8
+    config:
+      lam: 0.2
+      option_otm_threshold: 0.75
+      option_otm_activity_strength: 1.2
+      option_otm_size_strength: 0.8
+      mean_volume: 250
+      mean_spread: 4.0
+      validity_period: 20
+      volume_fraction: 0.003
+      historical_volatility_scale: 0.15
+      max_price_deviation: 0.02
+      volume_basis: notional
+      initial_cash:
+        PLN: 30000000
+      min_noise_agents_per_stock: 3
+      stock_coverage_fraction: 0.3
+      stock_volume_coverage_scale: 1.0
+      coverage_seed: 67
+    instrument_classes:
+    - stock
+  market_makers:
+    agent_class: MMZOHAgent
+    instrument_classes:
+    - stock
+    number: 3
+    config:
+      rebalance_by: time
+      rebalance_period: 4
+      volume_fraction: 0.2
+      historical_volatility_scale: 0.9
+      max_price_deviation: 0.04
+      K: 4
+      xi: 0.1
+      omega: 0.1
+      q_max: 1000000
+      initial_cash:
+        PLN: 100000000
+  momentum_fast:
+    agent_class: MomentumAgent
+    instrument_classes:
+    - stock
+    number: 4
+    config:
+      momentum_mode: intraday
+      period: 5
+      threshold: 0.001
+      lam: 0.45
+      mean_volume: 150
+      q_max: 10000
+      aggression: 0.0005
+      volume_fraction: 0.01
+      historical_volatility_scale: 0.7
+      max_price_deviation: 0.07
+      initial_cash:
+        PLN: 10000000
+  momentum_slow:
+    agent_class: MomentumAgent
+    instrument_classes:
+    - stock
+    number: 3
+    config:
+      momentum_mode: daily
+      daily_lookback: 10
+      threshold: 0.01
+      lam: 0.3
+      mean_volume: 150
+      q_max: 5000
+      aggression: 0.0005
+      volume_fraction: 0.008
+      historical_volatility_scale: 0.7
+      max_price_deviation: 0.09
+      initial_cash:
+        PLN: 10000000
+  relative_momentum:
+    agent_class: RelativeMomentumAgent
+    instrument_classes:
+    - stock
+    number: 20
+    config:
+      lookback_sessions: 252
+      turnover_sessions: 30
+      min_median_turnover: 250000
+      portfolio_size: 10
+      rebalance_sessions: 5
+      rebalance_offset: 0
+      aggression: 0.003
+      order_validity_ticks: 3
+      base_currency: PLN
+      initial_cash:
+        PLN: 1000000
+  hbl:
+    agent_class: HBLAgent
+    number: 2
+non_trading_dates:
+- '2026-12-24'
+- '2026-12-25'
+- '2026-12-31'
+- '2027-01-01'
+- '2027-01-06'
+- '2027-03-26'
+- '2027-03-29'
+- '2027-05-03'
+market_realism:
+  enabled: true
+markets:
+  4mb.wa:
+    name: 4MB.WA
+    short_name: 4MB.WA
+    symbol: 4MB.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.13'
+    currency: PLN
+  7ft.wa:
+    name: 7FT.WA
+    short_name: 7FT.WA
+    symbol: 7FT.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '21.40'
+    currency: PLN
+  7lv.wa:
+    name: 7LV.WA
+    short_name: 7LV.WA
+    symbol: 7LV.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.90'
+    currency: PLN
+  abk.wa:
+    name: ABK.WA
+    short_name: ABK.WA
+    symbol: ABK.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '4.80'
+    currency: PLN
+  afc.wa:
+    name: AFC.WA
+    short_name: AFC.WA
+    symbol: AFC.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.16'
+    currency: PLN
+  agl.wa:
+    name: AGL.WA
+    short_name: AGL.WA
+    symbol: AGL.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '23.30'
+    currency: PLN
+  agp.wa:
+    name: AGP.WA
+    short_name: AGP.WA
+    symbol: AGP.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.10'
+    currency: PLN
+  ain.wa:
+    name: AIN.WA
+    short_name: AIN.WA
+    symbol: AIN.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.97'
+    currency: PLN
+  ait.wa:
+    name: AIT.WA
+    short_name: AIT.WA
+    symbol: AIT.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.18'
+    currency: PLN
+  ame.wa:
+    name: AME.WA
+    short_name: AME.WA
+    symbol: AME.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.98'
+    currency: PLN
+  aol.wa:
+    name: AOL.WA
+    short_name: AOL.WA
+    symbol: AOL.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '28.20'
+    currency: PLN
+  apa.wa:
+    name: APA.WA
+    short_name: APA.WA
+    symbol: APA.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.77'
+    currency: PLN
+  aps.wa:
+    name: APS.WA
+    short_name: APS.WA
+    symbol: APS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '4.96'
+    currency: PLN
+  aqa.wa:
+    name: AQA.WA
+    short_name: AQA.WA
+    symbol: AQA.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '4.90'
+    currency: PLN
+  aqu.wa:
+    name: AQU.WA
+    short_name: AQU.WA
+    symbol: AQU.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '12.00'
+    currency: PLN
+  arg.wa:
+    name: ARG.WA
+    short_name: ARG.WA
+    symbol: ARG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.15'
+    currency: PLN
+  ari.wa:
+    name: ARI.WA
+    short_name: ARI.WA
+    symbol: ARI.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.38'
+    currency: PLN
+  asr.wa:
+    name: ASR.WA
+    short_name: ASR.WA
+    symbol: ASR.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.06'
+    currency: PLN
+  ata.wa:
+    name: ATA.WA
+    short_name: ATA.WA
+    symbol: ATA.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '11.00'
+    currency: PLN
+  aux.wa:
+    name: AUX.WA
+    short_name: AUX.WA
+    symbol: AUX.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.11'
+    currency: PLN
+  ave.wa:
+    name: AVE.WA
+    short_name: AVE.WA
+    symbol: AVE.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.22'
+    currency: PLN
+  axn.wa:
+    name: AXN.WA
+    short_name: AXN.WA
+    symbol: AXN.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.37'
+    currency: PLN
+  azc.wa:
+    name: AZC.WA
+    short_name: AZC.WA
+    symbol: AZC.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.21'
+    currency: PLN
+  bac.wa:
+    name: BAC.WA
+    short_name: BAC.WA
+    symbol: BAC.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.82'
+    currency: PLN
+  bee.wa:
+    name: BEE.WA
+    short_name: BEE.WA
+    symbol: BEE.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '25.00'
+    currency: PLN
+  bgd.wa:
+    name: BGD.WA
+    short_name: BGD.WA
+    symbol: BGD.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '18.70'
+    currency: PLN
+  bhx.wa:
+    name: BHX.WA
+    short_name: BHX.WA
+    symbol: BHX.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.50'
+    currency: PLN
+  big.wa:
+    name: BIG.WA
+    short_name: BIG.WA
+    symbol: BIG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '6.70'
+    currency: PLN
+  bkd.wa:
+    name: BKD.WA
+    short_name: BKD.WA
+    symbol: BKD.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.94'
+    currency: PLN
+  blt.wa:
+    name: BLT.WA
+    short_name: BLT.WA
+    symbol: BLT.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '17.70'
+    currency: PLN
+  bpc.wa:
+    name: BPC.WA
+    short_name: BPC.WA
+    symbol: BPC.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.23'
+    currency: PLN
+  bpn.wa:
+    name: BPN.WA
+    short_name: BPN.WA
+    symbol: BPN.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.28'
+    currency: PLN
+  bro.wa:
+    name: BRO.WA
+    short_name: BRO.WA
+    symbol: BRO.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.06'
+    currency: PLN
+  bsa.wa:
+    name: BSA.WA
+    short_name: BSA.WA
+    symbol: BSA.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.18'
+    currency: PLN
+  bsh.wa:
+    name: BSH.WA
+    short_name: BSH.WA
+    symbol: BSH.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '18.00'
+    currency: PLN
+  bsn.wa:
+    name: BSN.WA
+    short_name: BSN.WA
+    symbol: BSN.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '5.00'
+    currency: PLN
+  btc.wa:
+    name: BTC.WA
+    short_name: BTC.WA
+    symbol: BTC.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.27'
+    currency: PLN
+  btf.wa:
+    name: BTF.WA
+    short_name: BTF.WA
+    symbol: BTF.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.60'
+    currency: PLN
+  btk.wa:
+    name: BTK.WA
+    short_name: BTK.WA
+    symbol: BTK.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.19'
+    currency: PLN
+  cbd.wa:
+    name: CBD.WA
+    short_name: CBD.WA
+    symbol: CBD.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.18'
+    currency: PLN
+  ccr.wa:
+    name: CCR.WA
+    short_name: CCR.WA
+    symbol: CCR.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '4.30'
+    currency: PLN
+  ccs.wa:
+    name: CCS.WA
+    short_name: CCS.WA
+    symbol: CCS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.50'
+    currency: PLN
+  cfg.wa:
+    name: CFG.WA
+    short_name: CFG.WA
+    symbol: CFG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.25'
+    currency: PLN
+  cfs.wa:
+    name: CFS.WA
+    short_name: CFS.WA
+    symbol: CFS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '4.98'
+    currency: PLN
+  cla.wa:
+    name: CLA.WA
+    short_name: CLA.WA
+    symbol: CLA.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '8.10'
+    currency: PLN
+  cmi.wa:
+    name: CMI.WA
+    short_name: CMI.WA
+    symbol: CMI.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.96'
+    currency: PLN
+  cos.wa:
+    name: COS.WA
+    short_name: COS.WA
+    symbol: COS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.40'
+    currency: PLN
+  crb.wa:
+    name: CRB.WA
+    short_name: CRB.WA
+    symbol: CRB.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.02'
+    currency: PLN
+  crc.wa:
+    name: CRC.WA
+    short_name: CRC.WA
+    symbol: CRC.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.35'
+    currency: PLN
+  ctf.wa:
+    name: CTF.WA
+    short_name: CTF.WA
+    symbol: CTF.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.08'
+    currency: PLN
+  cwa.wa:
+    name: CWA.WA
+    short_name: CWA.WA
+    symbol: CWA.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.54'
+    currency: PLN
+  ddi.wa:
+    name: DDI.WA
+    short_name: DDI.WA
+    symbol: DDI.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.06'
+    currency: PLN
+  dfh.wa:
+    name: DFH.WA
+    short_name: DFH.WA
+    symbol: DFH.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.50'
+    currency: PLN
+  div.wa:
+    name: DIV.WA
+    short_name: DIV.WA
+    symbol: DIV.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.28'
+    currency: PLN
+  dkr.wa:
+    name: DKR.WA
+    short_name: DKR.WA
+    symbol: DKR.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '5.20'
+    currency: PLN
+  dns.wa:
+    name: DNS.WA
+    short_name: DNS.WA
+    symbol: DNS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.89'
+    currency: PLN
+  dpg.wa:
+    name: DPG.WA
+    short_name: DPG.WA
+    symbol: DPG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '8.15'
+    currency: PLN
+  drf.wa:
+    name: DRF.WA
+    short_name: DRF.WA
+    symbol: DRF.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.10'
+    currency: PLN
+  drg.wa:
+    name: DRG.WA
+    short_name: DRG.WA
+    symbol: DRG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.80'
+    currency: PLN
+  drz.wa:
+    name: DRZ.WA
+    short_name: DRZ.WA
+    symbol: DRZ.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '20.90'
+    currency: PLN
+  dtx.wa:
+    name: DTX.WA
+    short_name: DTX.WA
+    symbol: DTX.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.17'
+    currency: PLN
+  dua.wa:
+    name: DUA.WA
+    short_name: DUA.WA
+    symbol: DUA.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.38'
+    currency: PLN
+  ebx.wa:
+    name: EBX.WA
+    short_name: EBX.WA
+    symbol: EBX.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.06'
+    currency: PLN
+  ecc.wa:
+    name: ECC.WA
+    short_name: ECC.WA
+    symbol: ECC.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.18'
+    currency: PLN
+  eck.wa:
+    name: ECK.WA
+    short_name: ECK.WA
+    symbol: ECK.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.25'
+    currency: PLN
+  ecl.wa:
+    name: ECL.WA
+    short_name: ECL.WA
+    symbol: ECL.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.50'
+    currency: PLN
+  ect.wa:
+    name: ECT.WA
+    short_name: ECT.WA
+    symbol: ECT.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.58'
+    currency: PLN
+  edl.wa:
+    name: EDL.WA
+    short_name: EDL.WA
+    symbol: EDL.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '6.25'
+    currency: PLN
+  eee.wa:
+    name: EEE.WA
+    short_name: EEE.WA
+    symbol: EEE.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.67'
+    currency: PLN
+  egh.wa:
+    name: EGH.WA
+    short_name: EGH.WA
+    symbol: EGH.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '5.35'
+    currency: PLN
+  egy.wa:
+    name: EGY.WA
+    short_name: EGY.WA
+    symbol: EGY.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.25'
+    currency: PLN
+  eks.wa:
+    name: EKS.WA
+    short_name: EKS.WA
+    symbol: EKS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.50'
+    currency: PLN
+  elq.wa:
+    name: ELQ.WA
+    short_name: ELQ.WA
+    symbol: ELQ.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.48'
+    currency: PLN
+  emp.wa:
+    name: EMP.WA
+    short_name: EMP.WA
+    symbol: EMP.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.39'
+    currency: PLN
+  ems.wa:
+    name: EMS.WA
+    short_name: EMS.WA
+    symbol: EMS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.31'
+    currency: PLN
+  etx.wa:
+    name: ETX.WA
+    short_name: ETX.WA
+    symbol: ETX.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.98'
+    currency: PLN
+  euv.wa:
+    name: EUV.WA
+    short_name: EUV.WA
+    symbol: EUV.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '20.80'
+    currency: PLN
+  exa.wa:
+    name: EXA.WA
+    short_name: EXA.WA
+    symbol: EXA.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.00'
+    currency: PLN
+  exc.wa:
+    name: EXC.WA
+    short_name: EXC.WA
+    symbol: EXC.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.34'
+    currency: PLN
+  exm.wa:
+    name: EXM.WA
+    short_name: EXM.WA
+    symbol: EXM.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '134.00'
+    currency: PLN
+  far.wa:
+    name: FAR.WA
+    short_name: FAR.WA
+    symbol: FAR.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '30.10'
+    currency: PLN
+  fhd.wa:
+    name: FHD.WA
+    short_name: FHD.WA
+    symbol: FHD.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.70'
+    currency: PLN
+  fib.wa:
+    name: FIB.WA
+    short_name: FIB.WA
+    symbol: FIB.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '9.00'
+    currency: PLN
+  for.wa:
+    name: FOR.WA
+    short_name: FOR.WA
+    symbol: FOR.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.89'
+    currency: PLN
+  fox.wa:
+    name: FOX.WA
+    short_name: FOX.WA
+    symbol: FOX.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.36'
+    currency: PLN
+  fpo.wa:
+    name: FPO.WA
+    short_name: FPO.WA
+    symbol: FPO.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.40'
+    currency: PLN
+  frb.wa:
+    name: FRB.WA
+    short_name: FRB.WA
+    symbol: FRB.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '4.40'
+    currency: PLN
+  frm.wa:
+    name: FRM.WA
+    short_name: FRM.WA
+    symbol: FRM.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '7.72'
+    currency: PLN
+  frw.wa:
+    name: FRW.WA
+    short_name: FRW.WA
+    symbol: FRW.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '25.80'
+    currency: PLN
+  fve.wa:
+    name: FVE.WA
+    short_name: FVE.WA
+    symbol: FVE.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.25'
+    currency: PLN
+  gal.wa:
+    name: GAL.WA
+    short_name: GAL.WA
+    symbol: GAL.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.92'
+    currency: PLN
+  gar.wa:
+    name: GAR.WA
+    short_name: GAR.WA
+    symbol: GAR.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.42'
+    currency: PLN
+  gds.wa:
+    name: GDS.WA
+    short_name: GDS.WA
+    symbol: GDS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.98'
+    currency: PLN
+  gen.wa:
+    name: GEN.WA
+    short_name: GEN.WA
+    symbol: GEN.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '34.20'
+    currency: PLN
+  ght.wa:
+    name: GHT.WA
+    short_name: GHT.WA
+    symbol: GHT.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.78'
+    currency: PLN
+  gks.wa:
+    name: GKS.WA
+    short_name: GKS.WA
+    symbol: GKS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.16'
+    currency: PLN
+  gme.wa:
+    name: GME.WA
+    short_name: GME.WA
+    symbol: GME.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '43.80'
+    currency: PLN
+  gmv.wa:
+    name: GMV.WA
+    short_name: GMV.WA
+    symbol: GMV.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '15.30'
+    currency: PLN
+  gmz.wa:
+    name: GMZ.WA
+    short_name: GMZ.WA
+    symbol: GMZ.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.19'
+    currency: PLN
+  grc.wa:
+    name: GRC.WA
+    short_name: GRC.WA
+    symbol: GRC.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '51.20'
+    currency: PLN
+  grl.wa:
+    name: GRL.WA
+    short_name: GRL.WA
+    symbol: GRL.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '10.00'
+    currency: PLN
+  grm.wa:
+    name: GRM.WA
+    short_name: GRM.WA
+    symbol: GRM.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.34'
+    currency: PLN
+  grz.wa:
+    name: GRZ.WA
+    short_name: GRZ.WA
+    symbol: GRZ.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '8.80'
+    currency: PLN
+  gts.wa:
+    name: GTS.WA
+    short_name: GTS.WA
+    symbol: GTS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.76'
+    currency: PLN
+  gx1.wa:
+    name: GX1.WA
+    short_name: GX1.WA
+    symbol: GX1.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '4.00'
+    currency: PLN
+  her.wa:
+    name: HER.WA
+    short_name: HER.WA
+    symbol: HER.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.86'
+    currency: PLN
+  hor.wa:
+    name: HOR.WA
+    short_name: HOR.WA
+    symbol: HOR.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '5.85'
+    currency: PLN
+  hpe.wa:
+    name: HPE.WA
+    short_name: HPE.WA
+    symbol: HPE.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.27'
+    currency: PLN
+  hpm.wa:
+    name: HPM.WA
+    short_name: HPM.WA
+    symbol: HPM.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '35.60'
+    currency: PLN
+  hps.wa:
+    name: HPS.WA
+    short_name: HPS.WA
+    symbol: HPS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.49'
+    currency: PLN
+  hrc.wa:
+    name: HRC.WA
+    short_name: HRC.WA
+    symbol: HRC.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.91'
+    currency: PLN
+  hrt.wa:
+    name: HRT.WA
+    short_name: HRT.WA
+    symbol: HRT.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.07'
+    currency: PLN
+  hub.wa:
+    name: HUB.WA
+    short_name: HUB.WA
+    symbol: HUB.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.24'
+    currency: PLN
+  ibc.wa:
+    name: IBC.WA
+    short_name: IBC.WA
+    symbol: IBC.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '7.40'
+    currency: PLN
+  icd.wa:
+    name: ICD.WA
+    short_name: ICD.WA
+    symbol: ICD.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.92'
+    currency: PLN
+  icg.wa:
+    name: ICG.WA
+    short_name: ICG.WA
+    symbol: ICG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.06'
+    currency: PLN
+  idh.wa:
+    name: IDH.WA
+    short_name: IDH.WA
+    symbol: IDH.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.18'
+    currency: PLN
+  ifa.wa:
+    name: IFA.WA
+    short_name: IFA.WA
+    symbol: IFA.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.62'
+    currency: PLN
+  ifl.wa:
+    name: IFL.WA
+    short_name: IFL.WA
+    symbol: IFL.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.39'
+    currency: PLN
+  igt.wa:
+    name: IGT.WA
+    short_name: IGT.WA
+    symbol: IGT.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.23'
+    currency: PLN
+  img.wa:
+    name: IMG.WA
+    short_name: IMG.WA
+    symbol: IMG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.60'
+    currency: PLN
+  inm.wa:
+    name: INM.WA
+    short_name: INM.WA
+    symbol: INM.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.10'
+    currency: PLN
+  ins.wa:
+    name: INS.WA
+    short_name: INS.WA
+    symbol: INS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.28'
+    currency: PLN
+  int.wa:
+    name: INT.WA
+    short_name: INT.WA
+    symbol: INT.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '10.40'
+    currency: PLN
+  ipw.wa:
+    name: IPW.WA
+    short_name: IPW.WA
+    symbol: IPW.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.02'
+    currency: PLN
+  isd.wa:
+    name: ISD.WA
+    short_name: ISD.WA
+    symbol: ISD.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.40'
+    currency: PLN
+  ive.wa:
+    name: IVE.WA
+    short_name: IVE.WA
+    symbol: IVE.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.66'
+    currency: PLN
+  ivo.wa:
+    name: IVO.WA
+    short_name: IVO.WA
+    symbol: IVO.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.52'
+    currency: PLN
+  iws.wa:
+    name: IWS.WA
+    short_name: IWS.WA
+    symbol: IWS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.35'
+    currency: PLN
+  jjb.wa:
+    name: JJB.WA
+    short_name: JJB.WA
+    symbol: JJB.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.45'
+    currency: PLN
+  jrc.wa:
+    name: JRC.WA
+    short_name: JRC.WA
+    symbol: JRC.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.00'
+    currency: PLN
+  k2p.wa:
+    name: K2P.WA
+    short_name: K2P.WA
+    symbol: K2P.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.67'
+    currency: PLN
+  kbj.wa:
+    name: KBJ.WA
+    short_name: KBJ.WA
+    symbol: KBJ.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '31.80'
+    currency: PLN
+  kle.wa:
+    name: KLE.WA
+    short_name: KLE.WA
+    symbol: KLE.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '5.94'
+    currency: PLN
+  klk.wa:
+    name: KLK.WA
+    short_name: KLK.WA
+    symbol: KLK.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '44.60'
+    currency: PLN
+  kln.wa:
+    name: KLN.WA
+    short_name: KLN.WA
+    symbol: KLN.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.27'
+    currency: PLN
+  kmb.wa:
+    name: KMB.WA
+    short_name: KMB.WA
+    symbol: KMB.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.81'
+    currency: PLN
+  kme.wa:
+    name: KME.WA
+    short_name: KME.WA
+    symbol: KME.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.17'
+    currency: PLN
+  kor.wa:
+    name: KOR.WA
+    short_name: KOR.WA
+    symbol: KOR.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '8.60'
+    currency: PLN
+  kpc.wa:
+    name: KPC.WA
+    short_name: KPC.WA
+    symbol: KPC.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.79'
+    currency: PLN
+  kpi.wa:
+    name: KPI.WA
+    short_name: KPI.WA
+    symbol: KPI.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.98'
+    currency: PLN
+  kub.wa:
+    name: KUB.WA
+    short_name: KUB.WA
+    symbol: KUB.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '12.35'
+    currency: PLN
+  lcn.wa:
+    name: LCN.WA
+    short_name: LCN.WA
+    symbol: LCN.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.22'
+    currency: PLN
+  leg.wa:
+    name: LEG.WA
+    short_name: LEG.WA
+    symbol: LEG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '28.00'
+    currency: PLN
+  let.wa:
+    name: LET.WA
+    short_name: LET.WA
+    symbol: LET.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.27'
+    currency: PLN
+  lfr.wa:
+    name: LFR.WA
+    short_name: LFR.WA
+    symbol: LFR.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '42.30'
+    currency: PLN
+  lgt.wa:
+    name: LGT.WA
+    short_name: LGT.WA
+    symbol: LGT.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.14'
+    currency: PLN
+  lhd.wa:
+    name: LHD.WA
+    short_name: LHD.WA
+    symbol: LHD.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '63.00'
+    currency: PLN
+  lmg.wa:
+    name: LMG.WA
+    short_name: LMG.WA
+    symbol: LMG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.58'
+    currency: PLN
+  ltm.wa:
+    name: LTM.WA
+    short_name: LTM.WA
+    symbol: LTM.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '10.70'
+    currency: PLN
+  lud.wa:
+    name: LUD.WA
+    short_name: LUD.WA
+    symbol: LUD.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.32'
+    currency: PLN
+  lug.wa:
+    name: LUG.WA
+    short_name: LUG.WA
+    symbol: LUG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.59'
+    currency: PLN
+  lxb.wa:
+    name: LXB.WA
+    short_name: LXB.WA
+    symbol: LXB.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.10'
+    currency: PLN
+  mad.wa:
+    name: MAD.WA
+    short_name: MAD.WA
+    symbol: MAD.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.18'
+    currency: PLN
+  maz.wa:
+    name: MAZ.WA
+    short_name: MAZ.WA
+    symbol: MAZ.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '14.80'
+    currency: PLN
+  mbf.wa:
+    name: MBF.WA
+    short_name: MBF.WA
+    symbol: MBF.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.57'
+    currency: PLN
+  mda.wa:
+    name: MDA.WA
+    short_name: MDA.WA
+    symbol: MDA.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.16'
+    currency: PLN
+  mdb.wa:
+    name: MDB.WA
+    short_name: MDB.WA
+    symbol: MDB.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.34'
+    currency: PLN
+  mdp.wa:
+    name: MDP.WA
+    short_name: MDP.WA
+    symbol: MDP.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.55'
+    currency: PLN
+  mdt.wa:
+    name: MDT.WA
+    short_name: MDT.WA
+    symbol: MDT.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.42'
+    currency: PLN
+  mer.wa:
+    name: MER.WA
+    short_name: MER.WA
+    symbol: MER.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.14'
+    currency: PLN
+  mfd.wa:
+    name: MFD.WA
+    short_name: MFD.WA
+    symbol: MFD.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.54'
+    currency: PLN
+  mgs.wa:
+    name: MGS.WA
+    short_name: MGS.WA
+    symbol: MGS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.00'
+    currency: PLN
+  mid.wa:
+    name: MID.WA
+    short_name: MID.WA
+    symbol: MID.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '4.20'
+    currency: PLN
+  mig.wa:
+    name: MIG.WA
+    short_name: MIG.WA
+    symbol: MIG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.38'
+    currency: PLN
+  mlb.wa:
+    name: MLB.WA
+    short_name: MLB.WA
+    symbol: MLB.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '6.30'
+    currency: PLN
+  mlm.wa:
+    name: MLM.WA
+    short_name: MLM.WA
+    symbol: MLM.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.28'
+    currency: PLN
+  mlp.wa:
+    name: MLP.WA
+    short_name: MLP.WA
+    symbol: MLP.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.40'
+    currency: PLN
+  mlt.wa:
+    name: MLT.WA
+    short_name: MLT.WA
+    symbol: MLT.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.33'
+    currency: PLN
+  mmc.wa:
+    name: MMC.WA
+    short_name: MMC.WA
+    symbol: MMC.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '6.10'
+    currency: PLN
+  mms.wa:
+    name: MMS.WA
+    short_name: MMS.WA
+    symbol: MMS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.25'
+    currency: PLN
+  mnd.wa:
+    name: MND.WA
+    short_name: MND.WA
+    symbol: MND.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.58'
+    currency: PLN
+  mns.wa:
+    name: MNS.WA
+    short_name: MNS.WA
+    symbol: MNS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '40.90'
+    currency: PLN
+  mo2.wa:
+    name: MO2.WA
+    short_name: MO2.WA
+    symbol: MO2.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.07'
+    currency: PLN
+  mpy.wa:
+    name: MPY.WA
+    short_name: MPY.WA
+    symbol: MPY.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.28'
+    currency: PLN
+  mrk.wa:
+    name: MRK.WA
+    short_name: MRK.WA
+    symbol: MRK.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.14'
+    currency: PLN
+  msm.wa:
+    name: MSM.WA
+    short_name: MSM.WA
+    symbol: MSM.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '4.40'
+    currency: PLN
+  mtn.wa:
+    name: MTN.WA
+    short_name: MTN.WA
+    symbol: MTN.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.36'
+    currency: PLN
+  mun.wa:
+    name: MUN.WA
+    short_name: MUN.WA
+    symbol: MUN.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.22'
+    currency: PLN
+  mxp.wa:
+    name: MXP.WA
+    short_name: MXP.WA
+    symbol: MXP.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.49'
+    currency: PLN
+  nob.wa:
+    name: NOB.WA
+    short_name: NOB.WA
+    symbol: NOB.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '13.90'
+    currency: PLN
+  nov.wa:
+    name: NOV.WA
+    short_name: NOV.WA
+    symbol: NOV.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.61'
+    currency: PLN
+  nst.wa:
+    name: NST.WA
+    short_name: NST.WA
+    symbol: NST.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.68'
+    currency: PLN
+  nts.wa:
+    name: NTS.WA
+    short_name: NTS.WA
+    symbol: NTS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '7.50'
+    currency: PLN
+  ntv.wa:
+    name: NTV.WA
+    short_name: NTV.WA
+    symbol: NTV.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.18'
+    currency: PLN
+  o2t.wa:
+    name: O2T.WA
+    short_name: O2T.WA
+    symbol: O2T.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.15'
+    currency: PLN
+  oly.wa:
+    name: OLY.WA
+    short_name: OLY.WA
+    symbol: OLY.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.18'
+    currency: PLN
+  onc.wa:
+    name: ONC.WA
+    short_name: ONC.WA
+    symbol: ONC.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '7.00'
+    currency: PLN
+  one.wa:
+    name: ONE.WA
+    short_name: ONE.WA
+    symbol: ONE.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.09'
+    currency: PLN
+  opi.wa:
+    name: OPI.WA
+    short_name: OPI.WA
+    symbol: OPI.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.32'
+    currency: PLN
+  org.wa:
+    name: ORG.WA
+    short_name: ORG.WA
+    symbol: ORG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '10.90'
+    currency: PLN
+  orl.wa:
+    name: ORL.WA
+    short_name: ORL.WA
+    symbol: ORL.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.02'
+    currency: PLN
+  out.wa:
+    name: OUT.WA
+    short_name: OUT.WA
+    symbol: OUT.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.92'
+    currency: PLN
+  ovi.wa:
+    name: OVI.WA
+    short_name: OVI.WA
+    symbol: OVI.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.28'
+    currency: PLN
+  p24.wa:
+    name: P24.WA
+    short_name: P24.WA
+    symbol: P24.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.11'
+    currency: PLN
+  p2b.wa:
+    name: P2B.WA
+    short_name: P2B.WA
+    symbol: P2B.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.04'
+    currency: PLN
+  p2c.wa:
+    name: P2C.WA
+    short_name: P2C.WA
+    symbol: P2C.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.18'
+    currency: PLN
+  pac.wa:
+    name: PAC.WA
+    short_name: PAC.WA
+    symbol: PAC.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.42'
+    currency: PLN
+  pdg.wa:
+    name: PDG.WA
+    short_name: PDG.WA
+    symbol: PDG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.56'
+    currency: PLN
+  pgg.wa:
+    name: PGG.WA
+    short_name: PGG.WA
+    symbol: PGG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '4.74'
+    currency: PLN
+  pgh.wa:
+    name: PGH.WA
+    short_name: PGH.WA
+    symbol: PGH.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.55'
+    currency: PLN
+  pit.wa:
+    name: PIT.WA
+    short_name: PIT.WA
+    symbol: PIT.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.35'
+    currency: PLN
+  pli.wa:
+    name: PLI.WA
+    short_name: PLI.WA
+    symbol: PLI.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.10'
+    currency: PLN
+  plm.wa:
+    name: PLM.WA
+    short_name: PLM.WA
+    symbol: PLM.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.48'
+    currency: PLN
+  plt.wa:
+    name: PLT.WA
+    short_name: PLT.WA
+    symbol: PLT.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.38'
+    currency: PLN
+  pnt.wa:
+    name: PNT.WA
+    short_name: PNT.WA
+    symbol: PNT.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '10.60'
+    currency: PLN
+  pra.wa:
+    name: PRA.WA
+    short_name: PRA.WA
+    symbol: PRA.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.38'
+    currency: PLN
+  pre.wa:
+    name: PRE.WA
+    short_name: PRE.WA
+    symbol: PRE.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '75.50'
+    currency: PLN
+  prh.wa:
+    name: PRH.WA
+    short_name: PRH.WA
+    symbol: PRH.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.73'
+    currency: PLN
+  prn.wa:
+    name: PRN.WA
+    short_name: PRN.WA
+    symbol: PRN.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '21.60'
+    currency: PLN
+  pro.wa:
+    name: PRO.WA
+    short_name: PRO.WA
+    symbol: PRO.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '6.75'
+    currency: PLN
+  prs.wa:
+    name: PRS.WA
+    short_name: PRS.WA
+    symbol: PRS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '6.10'
+    currency: PLN
+  ptn.wa:
+    name: PTN.WA
+    short_name: PTN.WA
+    symbol: PTN.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.62'
+    currency: PLN
+  qcr.wa:
+    name: QCR.WA
+    short_name: QCR.WA
+    symbol: QCR.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.33'
+    currency: PLN
+  qub.wa:
+    name: QUB.WA
+    short_name: QUB.WA
+    symbol: QUB.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.85'
+    currency: PLN
+  ray.wa:
+    name: RAY.WA
+    short_name: RAY.WA
+    symbol: RAY.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.20'
+    currency: PLN
+  rbs.wa:
+    name: RBS.WA
+    short_name: RBS.WA
+    symbol: RBS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.56'
+    currency: PLN
+  rca.wa:
+    name: RCA.WA
+    short_name: RCA.WA
+    symbol: RCA.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.51'
+    currency: PLN
+  rcw.wa:
+    name: RCW.WA
+    short_name: RCW.WA
+    symbol: RCW.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.36'
+    currency: PLN
+  rdg.wa:
+    name: RDG.WA
+    short_name: RDG.WA
+    symbol: RDG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '4.70'
+    currency: PLN
+  rkg.wa:
+    name: RKG.WA
+    short_name: RKG.WA
+    symbol: RKG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '6.95'
+    currency: PLN
+  rrh.wa:
+    name: RRH.WA
+    short_name: RRH.WA
+    symbol: RRH.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.04'
+    currency: PLN
+  rsg.wa:
+    name: RSG.WA
+    short_name: RSG.WA
+    symbol: RSG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '4.10'
+    currency: PLN
+  rsp.wa:
+    name: RSP.WA
+    short_name: RSP.WA
+    symbol: RSP.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '5.10'
+    currency: PLN
+  rst.wa:
+    name: RST.WA
+    short_name: RST.WA
+    symbol: RST.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '4.43'
+    currency: PLN
+  s4e.wa:
+    name: S4E.WA
+    short_name: S4E.WA
+    symbol: S4E.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '29.80'
+    currency: PLN
+  sbe.wa:
+    name: SBE.WA
+    short_name: SBE.WA
+    symbol: SBE.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.25'
+    currency: PLN
+  scs.wa:
+    name: SCS.WA
+    short_name: SCS.WA
+    symbol: SCS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.49'
+    currency: PLN
+  sds.wa:
+    name: SDS.WA
+    short_name: SDS.WA
+    symbol: SDS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.00'
+    currency: PLN
+  sed.wa:
+    name: SED.WA
+    short_name: SED.WA
+    symbol: SED.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '5.15'
+    currency: PLN
+  sev.wa:
+    name: SEV.WA
+    short_name: SEV.WA
+    symbol: SEV.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '13.45'
+    currency: PLN
+  sfd.wa:
+    name: SFD.WA
+    short_name: SFD.WA
+    symbol: SFD.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.05'
+    currency: PLN
+  sgd.wa:
+    name: SGD.WA
+    short_name: SGD.WA
+    symbol: SGD.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.22'
+    currency: PLN
+  sin.wa:
+    name: SIN.WA
+    short_name: SIN.WA
+    symbol: SIN.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.04'
+    currency: PLN
+  skn.wa:
+    name: SKN.WA
+    short_name: SKN.WA
+    symbol: SKN.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.39'
+    currency: PLN
+  sky.wa:
+    name: SKY.WA
+    short_name: SKY.WA
+    symbol: SKY.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.78'
+    currency: PLN
+  smt.wa:
+    name: SMT.WA
+    short_name: SMT.WA
+    symbol: SMT.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '5.30'
+    currency: PLN
+  sng.wa:
+    name: SNG.WA
+    short_name: SNG.WA
+    symbol: SNG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.37'
+    currency: PLN
+  snn.wa:
+    name: SNN.WA
+    short_name: SNN.WA
+    symbol: SNN.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.75'
+    currency: PLN
+  sok.wa:
+    name: SOK.WA
+    short_name: SOK.WA
+    symbol: SOK.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '10.70'
+    currency: PLN
+  sta.wa:
+    name: STA.WA
+    short_name: STA.WA
+    symbol: STA.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '6.42'
+    currency: PLN
+  std.wa:
+    name: STD.WA
+    short_name: STD.WA
+    symbol: STD.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '9.00'
+    currency: PLN
+  sun.wa:
+    name: SUN.WA
+    short_name: SUN.WA
+    symbol: SUN.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.47'
+    currency: PLN
+  swm.wa:
+    name: SWM.WA
+    short_name: SWM.WA
+    symbol: SWM.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '24.60'
+    currency: PLN
+  syg.wa:
+    name: SYG.WA
+    short_name: SYG.WA
+    symbol: SYG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.83'
+    currency: PLN
+  szr.wa:
+    name: SZR.WA
+    short_name: SZR.WA
+    symbol: SZR.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.23'
+    currency: PLN
+  tcr.wa:
+    name: TCR.WA
+    short_name: TCR.WA
+    symbol: TCR.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '13.50'
+    currency: PLN
+  tec.wa:
+    name: TEC.WA
+    short_name: TEC.WA
+    symbol: TEC.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.38'
+    currency: PLN
+  tgg.wa:
+    name: TGG.WA
+    short_name: TGG.WA
+    symbol: TGG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.70'
+    currency: PLN
+  tgs.wa:
+    name: TGS.WA
+    short_name: TGS.WA
+    symbol: TGS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.13'
+    currency: PLN
+  thd.wa:
+    name: THD.WA
+    short_name: THD.WA
+    symbol: THD.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.10'
+    currency: PLN
+  ths.wa:
+    name: THS.WA
+    short_name: THS.WA
+    symbol: THS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '12.60'
+    currency: PLN
+  tlg.wa:
+    name: TLG.WA
+    short_name: TLG.WA
+    symbol: TLG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.36'
+    currency: PLN
+  tlo.wa:
+    name: TLO.WA
+    short_name: TLO.WA
+    symbol: TLO.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '13.00'
+    currency: PLN
+  tls.wa:
+    name: TLS.WA
+    short_name: TLS.WA
+    symbol: TLS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '29.20'
+    currency: PLN
+  tme.wa:
+    name: TME.WA
+    short_name: TME.WA
+    symbol: TME.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '12.90'
+    currency: PLN
+  tmp.wa:
+    name: TMP.WA
+    short_name: TMP.WA
+    symbol: TMP.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.39'
+    currency: PLN
+  tos.wa:
+    name: TOS.WA
+    short_name: TOS.WA
+    symbol: TOS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.98'
+    currency: PLN
+  trx.wa:
+    name: TRX.WA
+    short_name: TRX.WA
+    symbol: TRX.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '6.70'
+    currency: PLN
+  txn.wa:
+    name: TXN.WA
+    short_name: TXN.WA
+    symbol: TXN.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.34'
+    currency: PLN
+  ufc.wa:
+    name: UFC.WA
+    short_name: UFC.WA
+    symbol: UFC.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.12'
+    currency: PLN
+  ufg.wa:
+    name: UFG.WA
+    short_name: UFG.WA
+    symbol: UFG.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.59'
+    currency: PLN
+  unv.wa:
+    name: UNV.WA
+    short_name: UNV.WA
+    symbol: UNV.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '4.30'
+    currency: PLN
+  vai.wa:
+    name: VAI.WA
+    short_name: VAI.WA
+    symbol: VAI.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.75'
+    currency: PLN
+  var.wa:
+    name: VAR.WA
+    short_name: VAR.WA
+    symbol: VAR.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.67'
+    currency: PLN
+  vds.wa:
+    name: VDS.WA
+    short_name: VDS.WA
+    symbol: VDS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '5.25'
+    currency: PLN
+  vee.wa:
+    name: VEE.WA
+    short_name: VEE.WA
+    symbol: VEE.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '8.98'
+    currency: PLN
+  ver.wa:
+    name: VER.WA
+    short_name: VER.WA
+    symbol: VER.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '4.46'
+    currency: PLN
+  vfa.wa:
+    name: VFA.WA
+    short_name: VFA.WA
+    symbol: VFA.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '2.44'
+    currency: PLN
+  viv.wa:
+    name: VIV.WA
+    short_name: VIV.WA
+    symbol: VIV.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.02'
+    currency: PLN
+  vlt.wa:
+    name: VLT.WA
+    short_name: VLT.WA
+    symbol: VLT.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.48'
+    currency: PLN
+  vmx.wa:
+    name: VMX.WA
+    short_name: VMX.WA
+    symbol: VMX.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '12.90'
+    currency: PLN
+  vrb.wa:
+    name: VRB.WA
+    short_name: VRB.WA
+    symbol: VRB.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '1.72'
+    currency: PLN
+  whh.wa:
+    name: WHH.WA
+    short_name: WHH.WA
+    symbol: WHH.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.14'
+    currency: PLN
+  wli.wa:
+    name: WLI.WA
+    short_name: WLI.WA
+    symbol: WLI.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.61'
+    currency: PLN
+  wod.wa:
+    name: WOD.WA
+    short_name: WOD.WA
+    symbol: WOD.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '6.80'
+    currency: PLN
+  wrl.wa:
+    name: WRL.WA
+    short_name: WRL.WA
+    symbol: WRL.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.56'
+    currency: PLN
+  xbs.wa:
+    name: XBS.WA
+    short_name: XBS.WA
+    symbol: XBS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '64.50'
+    currency: PLN
+  xdd.wa:
+    name: XDD.WA
+    short_name: XDD.WA
+    symbol: XDD.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '23.00'
+    currency: PLN
+  ybs.wa:
+    name: YBS.WA
+    short_name: YBS.WA
+    symbol: YBS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.19'
+    currency: PLN
+  yos.wa:
+    name: YOS.WA
+    short_name: YOS.WA
+    symbol: YOS.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.52'
+    currency: PLN
+  zen.wa:
+    name: ZEN.WA
+    short_name: ZEN.WA
+    symbol: ZEN.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '3.16'
+    currency: PLN
+  zrx.wa:
+    name: ZRX.WA
+    short_name: ZRX.WA
+    symbol: ZRX.WA
+    instrument_class: stock
+    market_type: continuous
+    reference_price: '0.06'
+    currency: PLN
+historical_prices:
+  enabled: true
+  path: market_data/newconnect_auto.ohlcv.csv
+  lookback_sessions: 252
+  cutoff_date: '2026-12-04'
+  allow_short_history:
+  - 4MB.WA
+  - 7FT.WA
+  - 7LV.WA
+  - ABK.WA
+  - AFC.WA
+  - AGL.WA
+  - AGP.WA
+  - AIN.WA
+  - AIT.WA
+  - AME.WA
+  - AOL.WA
+  - APA.WA
+  - APS.WA
+  - AQA.WA
+  - AQU.WA
+  - ARG.WA
+  - ARI.WA
+  - ASR.WA
+  - ATA.WA
+  - AUX.WA
+  - AVE.WA
+  - AXN.WA
+  - AZC.WA
+  - BAC.WA
+  - BEE.WA
+  - BGD.WA
+  - BHX.WA
+  - BIG.WA
+  - BKD.WA
+  - BLT.WA
+  - BPC.WA
+  - BPN.WA
+  - BRO.WA
+  - BSA.WA
+  - BSH.WA
+  - BSN.WA
+  - BTC.WA
+  - BTF.WA
+  - BTK.WA
+  - CBD.WA
+  - CCR.WA
+  - CCS.WA
+  - CFG.WA
+  - CFS.WA
+  - CLA.WA
+  - CMI.WA
+  - COS.WA
+  - CRB.WA
+  - CRC.WA
+  - CTF.WA
+  - CWA.WA
+  - DDI.WA
+  - DFH.WA
+  - DIV.WA
+  - DKR.WA
+  - DNS.WA
+  - DPG.WA
+  - DRF.WA
+  - DRG.WA
+  - DRZ.WA
+  - DTX.WA
+  - DUA.WA
+  - EBX.WA
+  - ECC.WA
+  - ECK.WA
+  - ECL.WA
+  - ECT.WA
+  - EDL.WA
+  - EEE.WA
+  - EGH.WA
+  - EGY.WA
+  - EKS.WA
+  - ELQ.WA
+  - EMP.WA
+  - EMS.WA
+  - ETX.WA
+  - EUV.WA
+  - EXA.WA
+  - EXC.WA
+  - EXM.WA
+  - FAR.WA
+  - FHD.WA
+  - FIB.WA
+  - FOR.WA
+  - FOX.WA
+  - FPO.WA
+  - FRB.WA
+  - FRM.WA
+  - FRW.WA
+  - FVE.WA
+  - GAL.WA
+  - GAR.WA
+  - GDS.WA
+  - GEN.WA
+  - GHT.WA
+  - GKS.WA
+  - GME.WA
+  - GMV.WA
+  - GMZ.WA
+  - GRC.WA
+  - GRL.WA
+  - GRM.WA
+  - GRZ.WA
+  - GTS.WA
+  - GX1.WA
+  - HER.WA
+  - HOR.WA
+  - HPE.WA
+  - HPM.WA
+  - HPS.WA
+  - HRC.WA
+  - HRT.WA
+  - HUB.WA
+  - IBC.WA
+  - ICD.WA
+  - ICG.WA
+  - IDH.WA
+  - IFA.WA
+  - IFL.WA
+  - IGT.WA
+  - IMG.WA
+  - INM.WA
+  - INS.WA
+  - INT.WA
+  - IPW.WA
+  - ISD.WA
+  - IVE.WA
+  - IVO.WA
+  - IWS.WA
+  - JJB.WA
+  - JRC.WA
+  - K2P.WA
+  - KBJ.WA
+  - KLE.WA
+  - KLK.WA
+  - KLN.WA
+  - KMB.WA
+  - KME.WA
+  - KOR.WA
+  - KPC.WA
+  - KPI.WA
+  - KUB.WA
+  - LCN.WA
+  - LEG.WA
+  - LET.WA
+  - LFR.WA
+  - LGT.WA
+  - LHD.WA
+  - LMG.WA
+  - LTM.WA
+  - LUD.WA
+  - LUG.WA
+  - LXB.WA
+  - MAD.WA
+  - MAZ.WA
+  - MBF.WA
+  - MDA.WA
+  - MDB.WA
+  - MDP.WA
+  - MDT.WA
+  - MER.WA
+  - MFD.WA
+  - MGS.WA
+  - MID.WA
+  - MIG.WA
+  - MLB.WA
+  - MLM.WA
+  - MLP.WA
+  - MLT.WA
+  - MMC.WA
+  - MMS.WA
+  - MND.WA
+  - MNS.WA
+  - MO2.WA
+  - MPY.WA
+  - MRK.WA
+  - MSM.WA
+  - MTN.WA
+  - MUN.WA
+  - MXP.WA
+  - NOB.WA
+  - NOV.WA
+  - NST.WA
+  - NTS.WA
+  - NTV.WA
+  - O2T.WA
+  - OLY.WA
+  - ONC.WA
+  - ONE.WA
+  - OPI.WA
+  - ORG.WA
+  - ORL.WA
+  - OUT.WA
+  - OVI.WA
+  - P24.WA
+  - P2B.WA
+  - P2C.WA
+  - PAC.WA
+  - PDG.WA
+  - PGG.WA
+  - PGH.WA
+  - PIT.WA
+  - PLI.WA
+  - PLM.WA
+  - PLT.WA
+  - PNT.WA
+  - PRA.WA
+  - PRE.WA
+  - PRH.WA
+  - PRN.WA
+  - PRO.WA
+  - PRS.WA
+  - PTN.WA
+  - QCR.WA
+  - QUB.WA
+  - RAY.WA
+  - RBS.WA
+  - RCA.WA
+  - RCW.WA
+  - RDG.WA
+  - RKG.WA
+  - RRH.WA
+  - RSG.WA
+  - RSP.WA
+  - RST.WA
+  - S4E.WA
+  - SBE.WA
+  - SCS.WA
+  - SDS.WA
+  - SED.WA
+  - SEV.WA
+  - SFD.WA
+  - SGD.WA
+  - SIN.WA
+  - SKN.WA
+  - SKY.WA
+  - SMT.WA
+  - SNG.WA
+  - SNN.WA
+  - SOK.WA
+  - STA.WA
+  - STD.WA
+  - SUN.WA
+  - SWM.WA
+  - SYG.WA
+  - SZR.WA
+  - TCR.WA
+  - TEC.WA
+  - TGG.WA
+  - TGS.WA
+  - THD.WA
+  - THS.WA
+  - TLG.WA
+  - TLO.WA
+  - TLS.WA
+  - TME.WA
+  - TMP.WA
+  - TOS.WA
+  - TRX.WA
+  - TXN.WA
+  - UFC.WA
+  - UFG.WA
+  - UNV.WA
+  - VAI.WA
+  - VAR.WA
+  - VDS.WA
+  - VEE.WA
+  - VER.WA
+  - VFA.WA
+  - VIV.WA
+  - VLT.WA
+  - VMX.WA
+  - VRB.WA
+  - WHH.WA
+  - WLI.WA
+  - WOD.WA
+  - WRL.WA
+  - XBS.WA
+  - XDD.WA
+  - YBS.WA
+  - YOS.WA
+  - ZEN.WA
+  - ZRX.WA
+start_date: '2026-12-05'

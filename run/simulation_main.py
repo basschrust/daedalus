@@ -61,6 +61,7 @@ INPUT_DIR = ROOT / "input"
 DATASETS = {
     "wig20": ("wig20.yaml", "wig20_auto.yaml", prepare_wig20),
     "gpw": ("gpw.yaml", "gpw_auto.yaml", prepare_gpw),
+    "newconnect": ("newconnect.yaml", "newconnect_auto.yaml", prepare_gpw),
 }
 
 
@@ -85,6 +86,10 @@ def _promote_prepared_files(
         ),
         (work_root / "input" / generated_file, INPUT_DIR / generated_file),
     ]
+    # Keep stock-selection diagnostics for the same prepared data revision.
+    excluded = work_root / "input" / "market_data" / f"{dataset}_excluded.csv"
+    if excluded.is_file():
+        sources.append((excluded, INPUT_DIR / "market_data" / excluded.name))
     backups: list[tuple[Path, Path | None]] = []
     try:
         for index, (source, target) in enumerate(sources):
@@ -127,13 +132,34 @@ def prepare_dataset(
     cache = PreparedDatasetCache(root=ROOT)
     realism_enabled = settings.get("market_realism", {}).get("enabled", True)
     if source == "duckdb":
-        if name != "wig20":
-            raise ValueError("Local Ikaros preparation is currently implemented for WIG20 only")
-        stage_local_ikaros(
+        if name not in {"wig20", "newconnect"}:
+            raise ValueError(
+                "Local Ikaros preparation is currently implemented for WIG20 and NewConnect only"
+            )
+        snapshot = stage_local_ikaros(
             source_path=ikaros_db or (INPUT_DIR / "market_data" / "ikaros.duckdb"),
             cache_path=cache.db_path,
         )
         print(f"Ikaros market-data snapshot imported: {cache.db_path}")
+        if name == "newconnect":
+            if "SECURITIES" not in snapshot.table_rows:
+                raise ValueError(
+                    "Ikaros's SECURITIES venue catalog is missing. "
+                    "NewConnect requires active securities with VENUE='NC'."
+                )
+            with TemporaryDirectory(prefix="daedalus_local_prepare_", dir=ROOT) as temp:
+                work_root = Path(temp)
+                with CachedIkarosConnection(cache_path=cache.db_path) as connection:
+                    _, cutoff, count = prepare(connection, settings, work_root, dataset=name)
+                _promote_prepared_files(
+                    work_root=work_root,
+                    generated_file=generated_file,
+                    cache=cache,
+                    dataset=name,
+                    settings=settings,
+                )
+            print(f"Prepared NewConnect locally: {generated_file}; cutoff={cutoff}; stocks={count}")
+            return generated_file, realism_enabled
         cutoff, issues = validate_wig20_snapshot(
             cache_path=cache.db_path,
             settings=settings,
@@ -207,7 +233,10 @@ def prepare_dataset(
             if run_dir is not None and name == "wig20"
             else None
         ):
-            prepared_path, cutoff, detail = prepare(connection, settings, ROOT)
+            if name == "newconnect":
+                prepared_path, cutoff, detail = prepare(connection, settings, ROOT, dataset=name)
+            else:
+                prepared_path, cutoff, detail = prepare(connection, settings, ROOT)
     finally:
         connection.close()
 
@@ -215,6 +244,8 @@ def prepare_dataset(
 
     if name == "wig20":
         print(f"Prepared WIG20: {prepared_path}; cutoff={cutoff}; index close={detail:.2f}")
+    elif name == "newconnect":
+        print(f"Prepared NewConnect: {prepared_path}; cutoff={cutoff}; stocks={detail}")
     else:
         print(f"Prepared GPW: {prepared_path}; cutoff={cutoff}; markets={detail}")
 
@@ -260,7 +291,7 @@ def _has_snowflake_settings() -> bool:
 
 
 def ensure_historical_input(*, config_file: str, scenario: dict) -> bool:
-    """Prepare a missing generated WIG20 CSV; return True if YAML was rebuilt.
+    """Prepare a missing generated dataset CSV; return True if YAML was rebuilt.
 
     No Ikaros input or Snowflake login is required when the file is present.
     A dated, matching prepared cache is accepted even when it is old: the
@@ -270,31 +301,34 @@ def ensure_historical_input(*, config_file: str, scenario: dict) -> bool:
     if path is None or (path.is_file() and path.stat().st_size > 0):
         return False
 
-    if Path(config_file).name != "wig20_auto.yaml":
+    generated_names = {f"{name}_auto.yaml": name for name in ("wig20", "newconnect")}
+    dataset = generated_names.get(Path(config_file).name)
+    if dataset is None:
         raise ScenarioInputError(
             f"Required historical prices are missing: {path.name}. "
             "Provide the file specified by historical_prices.path and try again."
         )
 
-    print("WIG20 historical prices are not installed. Checking reusable market data...")
+    label = "WIG20" if dataset == "wig20" else "NewConnect"
+    print(f"{label} historical prices are not installed. Checking reusable market data...")
     cache = PreparedDatasetCache(root=ROOT)
     try:
         if restore_historical_csv(
             cache_path=cache.db_path,
             output_path=path,
-            dataset="wig20",
+            dataset=dataset,
             scenario=scenario,
         ):
-            print("Restored matching WIG20 history from the local DuckDB cache.")
+            print(f"Restored matching {label} history from the local DuckDB cache.")
             return False
     except (OSError, ValueError, duckdb.Error):
         print("The local market cache is unavailable; checking other data sources.")
 
     failures: list[str] = []
     for source in _local_ikaros_sources():
-        print(f"Preparing WIG20 from local Ikaros data: {source}")
+        print(f"Preparing {dataset} from local Ikaros data: {source}")
         try:
-            prepare_dataset("wig20", source="duckdb", ikaros_db=source)
+            prepare_dataset(dataset, source="duckdb", ikaros_db=source)
         except (OSError, RuntimeError, ValueError, duckdb.Error) as exc:
             detail = str(exc).splitlines()[0][:140]
             failures.append(f"Local Ikaros data need an update: {detail}")
@@ -303,9 +337,9 @@ def ensure_historical_input(*, config_file: str, scenario: dict) -> bool:
                 return True
 
     if _has_snowflake_settings():
-        print("Preparing WIG20 from configured Snowflake market data...")
+        print(f"Preparing {dataset} from configured Snowflake market data...")
         try:
-            prepare_dataset("wig20", source="snowflake")
+            prepare_dataset(dataset, source="snowflake")
         except (OSError, RuntimeError, ValueError, KeyError) as exc:
             detail = str(exc).splitlines()[0][:140]
             failures.append(f"Snowflake preparation needs attention: {detail}")
@@ -317,7 +351,7 @@ def ensure_historical_input(*, config_file: str, scenario: dict) -> bool:
     if reason:
         reason += "\n"
     raise ScenarioInputError(
-        f"{reason}A real WIG20 simulation needs historical Ikaros data. "
+        f"{reason}A real {label} simulation needs historical Ikaros data. "
         "Put a complete ikaros.duckdb in input/market_data/ or configure "
         "Snowflake in .env. Then run the same command again. "
         "No empty simulation was started."
@@ -498,7 +532,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--dataset",
         choices=sorted(DATASETS),
-        help="Prepare and simulate a market dataset from Ikaros (cached when fresh)",
+        help="Prepare and simulate a market dataset from Ikaros",
     )
     parser.add_argument(
         "--check-scenarios",
@@ -663,7 +697,7 @@ def main(argv: list[str] | None = None) -> None:
             if prepared_run_dir is not None and not any(prepared_run_dir.iterdir()):
                 prepared_run_dir.rmdir()
             parser.exit(2, f"Daedalus setup: {exc}\n")
-        except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        except (FileNotFoundError, RuntimeError, ValueError, duckdb.Error) as exc:
             if prepared_run_dir is not None and not any(prepared_run_dir.iterdir()):
                 prepared_run_dir.rmdir()
             if args.source != "duckdb":

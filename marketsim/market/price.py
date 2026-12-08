@@ -1,6 +1,9 @@
-from decimal import ROUND_HALF_UP, Decimal
+"""Decimal price arithmetic and venue-neutral tick lookup.
 
-# TODO: check precision, currently is 28 (default) print(getcontext().prec)
+Price rounding remains unchanged in this reference-data-only stage.
+"""
+
+from decimal import ROUND_HALF_UP, Decimal
 
 
 def D(value):
@@ -34,3 +37,18 @@ class Price(Decimal):
             other = Decimal(str(other))
 
         return Price(other * Decimal(self))
+
+
+def tick_for_price(
+    *,
+    price: Decimal | str | float | int,
+    schedule: tuple[tuple[Decimal, Decimal | None, Decimal], ...],
+) -> Decimal:
+    """Find the tick for a proposed price; does not round an order."""
+    amount = Decimal(str(price))
+    if not amount.is_finite():
+        raise ValueError("Price must be finite")
+    for lower, upper, tick in schedule:
+        if lower <= amount and (upper is None or amount < upper):
+            return tick
+    raise ValueError(f"No price-rule interval contains {amount}")
