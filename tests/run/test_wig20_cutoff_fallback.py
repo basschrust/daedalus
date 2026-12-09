@@ -28,7 +28,12 @@ def _setup(monkeypatch, tmp_path, *, issues):
         "non_trading_dates": [],
         "market_realism": {"enabled": True},
     }
-    cache = SimpleNamespace(db_path=tmp_path / "market_cache.duckdb")
+    # These tests exercise the local-Ikaros fallback path, not cache reuse.
+    # Make the cache miss explicit after cache-first initialization was added.
+    cache = SimpleNamespace(
+        db_path=tmp_path / "market_cache.duckdb",
+        use_if_fresh=lambda **_kwargs: False,
+    )
     monkeypatch.setattr(simulation_main, "ROOT", tmp_path)
     monkeypatch.setattr(simulation_main, "INPUT_DIR", tmp_path / "input")
     monkeypatch.setattr(simulation_main, "load_config", lambda name: settings)
