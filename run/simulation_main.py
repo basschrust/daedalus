@@ -131,6 +131,12 @@ def prepare_dataset(
 
     cache = PreparedDatasetCache(root=ROOT)
     realism_enabled = settings.get("market_realism", {}).get("enabled", True)
+    # Reuse a complete snapshot before trying to open Ikaros.  This also
+    # preserves the generated market universe while agent settings evolve.
+    if not refresh_data and cache.use_if_fresh(
+        dataset=name, settings=settings, yaml_name=generated_file
+    ):
+        return generated_file, realism_enabled
     if source == "duckdb":
         if name not in {"wig20", "newconnect"}:
             raise ValueError(
@@ -216,10 +222,6 @@ def prepare_dataset(
                 f"{cutoff}; first simulation session {simulation_start}."
             )
         print(f"Prepared WIG20 locally: {generated_file}; cutoff={cutoff}; index={detail:.2f}")
-        return generated_file, realism_enabled
-    if not refresh_data and cache.use_if_fresh(
-        dataset=name, settings=settings, yaml_name=generated_file
-    ):
         return generated_file, realism_enabled
 
     try:
