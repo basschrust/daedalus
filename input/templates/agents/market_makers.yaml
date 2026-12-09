@@ -7,7 +7,8 @@ number: 3
 config:
   rebalance_by: time
   rebalance_period: 4
-  volume_fraction: 0.2
+  # Larger depth at existing quote levels; spread and ladder remain unchanged.
+  volume_fraction: 0.28
   historical_volatility_scale: 0.9
   max_price_deviation: 0.04
   K: 4

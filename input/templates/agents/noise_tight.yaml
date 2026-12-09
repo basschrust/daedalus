@@ -9,7 +9,8 @@ config:
   mean_volume: 150
   mean_spread: 0.7
   validity_period: 3
-  volume_fraction: 0.004
+  # Stage-1 55-day liquidity calibration: more resting counterparty liquidity.
+  volume_fraction: 0.008
   use_historical_volatility: true
   historical_volatility_scale: 0.15
   volume_lookback: 20

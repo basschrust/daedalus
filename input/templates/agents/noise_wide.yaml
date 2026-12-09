@@ -10,7 +10,8 @@ config:
   mean_volume: 250
   mean_spread: 4.0
   validity_period: 20
-  volume_fraction: 0.003
+  # Stage-1 55-day liquidity calibration: modest additional resting liquidity.
+  volume_fraction: 0.006
   historical_volatility_scale: 0.15
   max_price_deviation: 0.02
   volume_basis: notional
