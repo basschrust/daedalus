@@ -17,9 +17,10 @@ from marketsim.risk.daily_calibration import (
     _fundamental_state,
 )
 from marketsim.simulator.simulator import Simulator
+from marketsim.utils.seed import derive_seed
 
 
-def _simulator(monkeypatch, tmp_path):
+def _simulator(monkeypatch, tmp_path, *, seed=67):
     dates = pd.date_range("2026-10-19", periods=12, freq="B")
     markets = {
         11: SimpleNamespace(
@@ -53,6 +54,7 @@ def _simulator(monkeypatch, tmp_path):
     }
 
     def fake_init(self, **kwargs):
+        self.seed = int(kwargs.get("seed", 67))
         self.repository = repository
         self.markets = markets
         self.agents = agents
@@ -62,7 +64,7 @@ def _simulator(monkeypatch, tmp_path):
         self.logger = MagicMock()
 
     monkeypatch.setattr(Simulator, "__init__", fake_init)
-    simulator = DailyCalibratedSimulator(risk_var={"enabled": False})
+    simulator = DailyCalibratedSimulator(risk_var={"enabled": False}, seed=seed)
     return simulator, conn
 
 
@@ -77,6 +79,31 @@ def test_fundamental_regime_is_shared_and_reproducible(monkeypatch, tmp_path):
         assert p == pytest.approx(sim.fundamental_return_regime.value(0, "PZU.WA", 110.0))
     finally:
         conn.close()
+
+
+def test_fundamental_uses_scenario_derived_seed(monkeypatch, tmp_path):
+    first, first_conn = _simulator(monkeypatch, tmp_path, seed=67)
+    try:
+        expected = derive_seed(67, "fundamental_regime", "shared") % (2**31 - 1)
+        assert first.fundamental_return_regime.seed == expected
+        assert 0 <= expected < 2**31 - 1
+        first_value = first.fundamental_return_regime.value(0, "PZU.WA", 110.0)
+    finally:
+        first_conn.close()
+
+    repeat, repeat_conn = _simulator(monkeypatch, tmp_path, seed=67)
+    try:
+        assert repeat.fundamental_return_regime.seed == expected
+        assert repeat.fundamental_return_regime.value(0, "PZU.WA", 110.0) == first_value
+    finally:
+        repeat_conn.close()
+
+    different, different_conn = _simulator(monkeypatch, tmp_path, seed=68)
+    try:
+        assert different.fundamental_return_regime.seed != expected
+        assert different.fundamental_return_regime.value(0, "PZU.WA", 110.0) != first_value
+    finally:
+        different_conn.close()
 
 
 def test_eod_writes_hidden_values_without_recalibration(monkeypatch, tmp_path):
@@ -95,6 +122,7 @@ def test_eod_writes_hidden_values_without_recalibration(monkeypatch, tmp_path):
             (1, "PZU.WA"),
             (1, "KGH.WA"),
         }
+        assert {r["seed"] for r in records} == {sim.fundamental_return_regime.seed}
         pzu = next(r for r in records if r["day"] == 0 and r["symbol"] == "PZU.WA")
         assert pzu["market_close"] == pytest.approx(112.0)
         assert pzu["fundamental_price"] == pytest.approx(
@@ -103,7 +131,6 @@ def test_eod_writes_hidden_values_without_recalibration(monkeypatch, tmp_path):
         assert pzu["gap_pct"] == pytest.approx(
             100 * (pzu["market_close"] / pzu["fundamental_price"] - 1)
         )
-        # Repeated identical EOD writes do not create duplicate rows.
         rows = [r for r in records if r["day"] == 0]
         save_eod_fundamental_values(repository=sim.repository, rows=rows)
         assert len(load_fundamental_values(repository=sim.repository)) == 4
@@ -158,6 +185,7 @@ def test_fundamental_uses_existing_risk_calibration_without_database_reads(monke
         model, initial, markets, calibration_id = _fundamental_state(sim, calibration)
         assert calibration_id == "SIM-HISTORICAL"
         assert model.symbols == ("KGH.WA", "PZU.WA")
+        assert model.seed == sim.fundamental_return_regime.seed
         assert initial == {"KGH.WA": 213.0, "PZU.WA": 110.0}
         assert len(markets) == 2
     finally:

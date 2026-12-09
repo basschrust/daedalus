@@ -176,15 +176,27 @@ class NoiseAgent(Agent):
                 else:
                     # Preserve the old behavior for non-index/synthetic options.
                     activity /= activity_penalty
+            future_regime_factor = 1.0
             if market.instrument_class == "future":
                 activity *= float(self.configuration["future_lam_multiplier"])
-                if (
+                automatic_futures = (
                     self.future_historical_volume.get(asset_id) is not None
                     and "future_lam_multiplier" not in self.future_explicit_limits
-                ):
-                    # Increase real-market futures arrivals without changing
-                    # the public default or explicit synthetic-market settings.
+                )
+                if automatic_futures:
+                    # Historical futures use automatic participation calibration.
+                    # Explicit futures activity settings remain opt-outs.
                     activity *= _FUTURES_ACTIVITY_FACTOR
+                    if self.configuration.get("volume_fraction") is not None:
+                        regime = getattr(self, "volume_regime", None)
+                        if regime is not None:
+                            future_regime_factor = float(regime.factor(self.current_day, asset_id))
+                            if not math.isfinite(future_regime_factor) or future_regime_factor <= 0:
+                                raise ValueError("Invalid futures volume regime factor")
+                            # Vary opportunities and budget together. Order size
+                            # below divides the daily budget by *actual* arrivals,
+                            # avoiding a second multiplication of the shock.
+                            activity *= math.sqrt(future_regime_factor)
             # The shared daily volume regime changes participation as well
             # as order size. Order-size scaling remains in Agent.get_order_mean_volume.
             regime = getattr(self, "volume_regime", None)
@@ -292,7 +304,11 @@ class NoiseAgent(Agent):
                         # Automatic liquidity recovery only: callers opting
                         # into explicit futures activity retain legacy budgets.
                         participation = min(1.0, fraction * _FUTURES_PARTICIPATION_FACTOR)
-                    group_budget = int(daily * participation)
+                    # Same persistent market/instrument regime for every
+                    # member of this group and every tick of this session.
+                    # Explicit futures activity configuration keeps its former
+                    # deterministic volume budget (factor remains 1.0).
+                    group_budget = int(daily * participation * future_regime_factor)
                     slot = members.index(self.agent_id)
                     allowance = group_budget // len(members) + int(
                         slot < group_budget % len(members)
