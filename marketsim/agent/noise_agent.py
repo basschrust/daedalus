@@ -23,12 +23,14 @@ if TYPE_CHECKING:
     from database.connectors.duckdb_storage import Repository
 
 
-# WIG20 futures turnover is principally a liquidity problem: historical-volume
-# shares that work for equities do not yield enough futures order flow.
-# This factor applies only to futures with observed historical volume.  It is
-# deliberately internal, keeping the scenario YAML unchanged.
-_FUTURES_PARTICIPATION_FACTOR = 6.0
-_FUTURES_ACTIVITY_FACTOR = 3.0
+# WIG20 futures have high noise-order fill rates but too few submitted contracts.
+# Raise both group-level historical-volume participation and order-arrival
+# opportunities.  Changing only one would mostly redistribute order sizes.
+# These factors apply only to futures with observed history and without an
+# explicitly configured futures activity multiplier.  Synthetic scenarios and
+# explicit futures settings retain their existing behavior; no YAML change.
+_FUTURES_PARTICIPATION_FACTOR = 8.5
+_FUTURES_ACTIVITY_FACTOR = 4.0
 
 
 class NoiseAgent(Agent):
