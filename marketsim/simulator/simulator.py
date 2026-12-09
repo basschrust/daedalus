@@ -116,7 +116,7 @@ class Simulator:
 
         self.market_knowledge_by_asset = {}
         self.volume_regime = VolumeRegime(
-            seed=67,
+            seed=derive_seed(self.seed, "volume_regime", "shared"),
             market_sigma=0.55,
             stock_sigma=0.30,
         )
@@ -764,6 +764,13 @@ class Simulator:
 
         for market_key, market in self.markets.items():
             market.sod()
+            # Security.sod() creates a fresh EventQueue. Give each market/day
+            # its own scenario-derived shuffle stream, independent of global
+            # random state and the order in which queues were instantiated.
+            queue = getattr(market, "event_queue", None)
+            if queue is not None and hasattr(queue, "rand"):
+                identity = getattr(market, "short_name", None) or str(market_key)
+                queue.rand.seed(derive_seed(self.seed, "event_queue", f"{identity}:{day}"))
 
         for agent_id, agent in self.agents.items():
             agent.sod()
