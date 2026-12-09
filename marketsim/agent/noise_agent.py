@@ -112,6 +112,12 @@ class NoiseAgent(Agent):
         raise  # should not be used for noise agent
 
     def take_action(self, current_time: int) -> None:
+        """Place stock/futures noise orders and calibrated one-contract option orders.
+
+        Option arrival intensity varies smoothly with historical option volume.
+        It is *not* passed through a small-mean Poisson quantity, which used to
+        suppress almost every order above the old 2-contract/day threshold.
+        """
         for asset_id, market in self.markets.items():
             if market.instrument_class == "index":
                 continue
@@ -120,13 +126,11 @@ class NoiseAgent(Agent):
             activity = self.lam
             otm_distance = 0.0
             option_daily = self.option_historical_volume.get(asset_id)
-            sparse_index_option = (
-                market.instrument_class == "option"
-                and getattr(getattr(market, "underlying", None), "instrument_class", None)
-                == "index"
-                and (option_daily is None or option_daily <= 2.0)
+            option_flow = market.instrument_class == "option" and (
+                getattr(getattr(market, "underlying", None), "instrument_class", None) == "index"
                 and getattr(market, "status", "active") == "active"
             )
+            daily_option_target = 0.0
             if market.instrument_class == "option":
                 active_otm_policy = (
                     float(self.configuration["option_otm_activity_strength"]) > 0
@@ -139,12 +143,25 @@ class NoiseAgent(Agent):
                     threshold=float(self.configuration["option_otm_threshold"]),
                     strength=float(self.configuration["option_otm_activity_strength"]),
                 )
-                activity /= activity_penalty
-                if sparse_index_option:
-                    # Thin WIG20 options: model sporadic *one-contract arrivals*,
-                    # not a Poisson quantity with a mean rounded to zero.
-                    # Each series gets ~0.08-0.68 orders per session across
-                    # all noise agents, before the existing deep-OTM penalty.
+                if option_flow:
+                    # One-contract orders express OTM size penalties through a
+                    # lower arrival rate rather than a fractional contract.
+                    size_penalty = otm_penalty(
+                        otm_distance,
+                        threshold=float(self.configuration["option_otm_threshold"]),
+                        strength=float(self.configuration["option_otm_size_strength"]),
+                    )
+                    # Arrivals across a group, not per agent: preserve low-volume
+                    # behavior through 2/day, then increase continuously.
+                    # Bounded initial calibration: at most 12 one-contract
+                    # arrivals per group/series/day before OTM filtering.
+                    observed = float(option_daily or 0.0)
+                    if not math.isfinite(observed) or observed < 0:
+                        raise ValueError("Invalid historical option volume")
+                    daily_option_target = min(
+                        12.0,
+                        0.08 + 0.30 * min(observed, 2.0) + 0.65 * max(0.0, observed - 2.0),
+                    )
                     peers = max(
                         1,
                         sum(
@@ -152,9 +169,10 @@ class NoiseAgent(Agent):
                             for agent in getattr(market, "agents", {}).values()
                         ),
                     )
-                    observed = max(0.0, float(option_daily or 0.0))
-                    daily_orders = 0.08 + 0.30 * min(2.0, observed)
-                    activity = daily_orders / ((self.sim_time or 40) * peers)
+                    activity = daily_option_target / ((self.sim_time or 40) * peers)
+                    activity /= activity_penalty * size_penalty
+                else:
+                    # Preserve the old behavior for non-index/synthetic options.
                     activity /= activity_penalty
             if market.instrument_class == "future":
                 activity *= float(self.configuration["future_lam_multiplier"])
@@ -187,23 +205,37 @@ class NoiseAgent(Agent):
 
             side = choice(self, [BUY, SELL])
 
-            if market.instrument_class == "option" and sparse_index_option:
-                # At most one submitted contract per agent/series/session.
-                # A small inventory cap prevents long-run accumulation.
+            if market.instrument_class == "option" and option_flow:
+                # One native contract per arrival, irrespective of how much
+                # historical volume the option happens to have.
                 position = int(self.position.get(asset_id, 0))
-                allowance = 3 - position if side == BUY else 3 + position
-                quantity = min(1, self.q_max, max(0, allowance))
-                if self.option_daily_orders.get(asset_id, 0):
-                    quantity = 0
+                inventory_limit = 3
+                # The per-agent cap scales with target flow but remains small;
+                # no agent can flood one series with thousands of contracts.
+                # Preserve the established one-contract daily cap for sparse
+                # index options.  More active contracts may submit repeatedly;
+                # the smoothly calibrated arrival probability is unchanged.
+                max_per_agent = (
+                    1
+                    if option_daily is None or float(option_daily) <= 2.0
+                    else max(1, math.ceil(daily_option_target / peers) + 1)
+                )
+                if self.option_daily_orders.get(asset_id, 0) >= max_per_agent:
+                    continue
+                if side == BUY and position >= inventory_limit:
+                    side = SELL
+                elif side == SELL and position <= -inventory_limit:
+                    side = BUY
+                allowance = (
+                    inventory_limit - position if side == BUY else inventory_limit + position
+                )
+                quantity = min(1, int(self.q_max), max(0, allowance))
             elif market.instrument_class == "option":
-                # No market history (e.g. a synthetic scenario): allow a single
-                # exploratory contract, never a stock-sized fallback order.
+                # Preserve existing synthetic/non-index option calibration.
                 daily = self.option_historical_volume.get(asset_id)
                 if daily is None:
                     quantity = min(1, self.q_max)
                 else:
-                    # A zero-volume observation is evidence of no trading.
-                    # Share the existing volume_fraction across group members.
                     fraction = float(self.configuration.get("volume_fraction", 0.0))
                     if not math.isfinite(fraction) or not 0 <= fraction <= 1:
                         raise ValueError("Invalid option volume_fraction")
@@ -217,8 +249,6 @@ class NoiseAgent(Agent):
                     remaining = daily_limit - self.option_daily_orders.get(asset_id, 0)
                     if remaining <= 0:
                         continue
-                    # Apportion the historical-volume budget across expected
-                    # arrivals; position and submitted volume share this cap.
                     expected_orders = (self.sim_time or 40) * self.lam
                     if expected_orders <= 0:
                         continue
@@ -303,7 +333,7 @@ class NoiseAgent(Agent):
                     max_quantity=self.q_max,
                 )
 
-            if market.instrument_class == "option" and quantity > 0:
+            if market.instrument_class == "option" and quantity > 0 and not option_flow:
                 size_penalty = otm_penalty(
                     otm_distance,
                     threshold=float(self.configuration["option_otm_threshold"]),
@@ -324,7 +354,10 @@ class NoiseAgent(Agent):
                 float(best_ask) if best_ask is not None and math.isfinite(float(best_ask)) else None
             )
             last_price = float(market.last_traded_price)
-            if not math.isfinite(last_price) or last_price <= 0:
+            # Index options are priced from today's theoretical mark below.
+            # A zero historical last trade must not suppress a valid quote;
+            # nonpositive *theoretical* prices are still rejected later.
+            if not math.isfinite(last_price) or (last_price <= 0 and not option_flow):
                 continue
 
             if side == BUY:
@@ -366,14 +399,14 @@ class NoiseAgent(Agent):
             max_offset = reference * max_deviation
             offset = max(-max_offset, min(max_offset, raw_offset))
             price = reference + offset
-            if sparse_index_option and random_value(self) < 0.65:
-                # A minority of sparse orders execute against the maker's
-                # resting quote. Reject implausibly distant or missing quotes.
+            if option_flow and random_value(self) < 0.65:
+                # Take resting option liquidity at most 15% away from model value;
+                # don't force matching at arbitrary prices, including stale marks.
                 opposing = best_ask if side == BUY else best_bid
                 if (
                     opposing is not None
                     and opposing > 0
-                    and abs(opposing - reference) <= max(0.03, 0.35 * reference)
+                    and abs(opposing - reference) <= max(0.03, 0.15 * reference)
                 ):
                     price = max(price, opposing) if side == BUY else min(price, opposing)
             if (
