@@ -26,9 +26,8 @@ from marketsim.plot.simple_plot import (
 from marketsim.utils.id_generator import id_generator
 
 if TYPE_CHECKING:
-    from database.connectors.duckdb_storage import Repository
-
     from marketsim.agent import Agent
+    from marketsim.database.connectors.duckdb_storage import Repository
     from marketsim.market import Index
     from marketsim.market.fourheap import MatchedOrder, Order
 

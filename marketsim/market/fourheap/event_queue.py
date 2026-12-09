@@ -7,7 +7,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, List
 
 if TYPE_CHECKING:
-    from marketsim.fourheap.order import Order
+    from marketsim.market.fourheap.order import Order
 
 
 class EventQueue:

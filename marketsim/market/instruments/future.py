@@ -12,9 +12,8 @@ from marketsim.market.price import Price
 from marketsim.plot.candle import plot_candlestick_derivative
 
 if TYPE_CHECKING:
-    from database.connectors.duckdb_storage import Repository
-
-    from marketsim.fourheap import MatchedOrder
+    from marketsim.database.connectors.duckdb_storage import Repository
+    from marketsim.market.fourheap import MatchedOrder
 
 
 class Future(Security):

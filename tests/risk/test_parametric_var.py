@@ -1,9 +1,11 @@
+"""Portfolio parametric VaR tests (risk domain)."""
+
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from marketsim.market.parametric_var import ParametricVaR
+from marketsim.risk.parametric_var import ParametricVaR
 
 
 def test_two_asset_covariance_and_short_positions():

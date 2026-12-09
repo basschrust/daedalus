@@ -15,8 +15,7 @@ from marketsim.market.valuation_libs.historical_volatility import annualized_his
 from marketsim.plot.candle import plot_candlestick_derivative
 
 if TYPE_CHECKING:
-    from database.connectors.duckdb_storage import Repository
-
+    from marketsim.database.connectors.duckdb_storage import Repository
     from marketsim.market.fourheap import MatchedOrder
 
 
