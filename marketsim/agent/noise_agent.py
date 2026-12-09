@@ -32,6 +32,54 @@ if TYPE_CHECKING:
 _FUTURES_PARTICIPATION_FACTOR = 8.5
 _FUTURES_ACTIVITY_FACTOR = 4.0
 
+# Automatic front-curve recovery, expressed relative to the *other active*
+# futures rather than hard-coding contract names, dates, or GPW symbols.
+# A dominant near-term contract receives more noise flow and more opportunities
+# to take reasonably priced quotes. Far maturities keep their old calibration.
+_FRONT_FUTURE_VOLUME_DOMINANCE = 2.0
+_FRONT_FUTURE_PARTICIPATION = 1.8
+_NEXT_FUTURE_PARTICIPATION = 1.3
+_FRONT_FUTURE_TAKE_PROBABILITY = 0.60
+_NEXT_FUTURE_TAKE_PROBABILITY = 0.42
+
+
+def _futures_liquidity_tier(agent, asset_id: int) -> int:
+    """0: dominant nearest expiry, 1: dominant next expiry, 2: unchanged.
+
+    Use only historical, active futures available to this agent. The result
+    rolls to the next listed contract automatically after expiry. Requiring
+    *relative* liquidity dominance protects already realistic thin maturities.
+    """
+    contracts = []
+    day = int(getattr(agent, "current_day", 0))
+    for market in agent.markets.values():
+        if market.instrument_class != "future" or getattr(market, "status", "active") != "active":
+            continue
+        expiration = getattr(market, "expiration", None)
+        volume = agent.future_historical_volume.get(market.asset_id)
+        if (
+            not isinstance(expiration, int)
+            or expiration < day
+            or volume is None
+            or not math.isfinite(float(volume))
+            or volume <= 0
+        ):
+            continue
+        contracts.append((expiration, market.asset_id, float(volume)))
+    contracts.sort()
+    if len(contracts) < 2:
+        return 2
+    first, second = contracts[:2]
+    if asset_id == first[1] and first[2] >= _FRONT_FUTURE_VOLUME_DOMINANCE * second[2]:
+        return 0
+    if (
+        asset_id == second[1]
+        and len(contracts) > 2
+        and second[2] >= _FRONT_FUTURE_VOLUME_DOMINANCE * contracts[2][2]
+    ):
+        return 1
+    return 2
+
 
 class NoiseAgent(Agent):
     """
@@ -177,6 +225,7 @@ class NoiseAgent(Agent):
                     # Preserve the old behavior for non-index/synthetic options.
                     activity /= activity_penalty
             future_regime_factor = 1.0
+            future_liquidity_tier = 2
             if market.instrument_class == "future":
                 activity *= float(self.configuration["future_lam_multiplier"])
                 automatic_futures = (
@@ -184,6 +233,7 @@ class NoiseAgent(Agent):
                     and "future_lam_multiplier" not in self.future_explicit_limits
                 )
                 if automatic_futures:
+                    future_liquidity_tier = _futures_liquidity_tier(self, asset_id)
                     # Historical futures use automatic participation calibration.
                     # Explicit futures activity settings remain opt-outs.
                     activity *= _FUTURES_ACTIVITY_FACTOR
@@ -308,6 +358,10 @@ class NoiseAgent(Agent):
                     # member of this group and every tick of this session.
                     # Explicit futures activity configuration keeps its former
                     # deterministic volume budget (factor remains 1.0).
+                    if future_liquidity_tier == 0:
+                        participation = min(1.0, participation * _FRONT_FUTURE_PARTICIPATION)
+                    elif future_liquidity_tier == 1:
+                        participation = min(1.0, participation * _NEXT_FUTURE_PARTICIPATION)
                     group_budget = int(daily * participation * future_regime_factor)
                     slot = members.index(self.agent_id)
                     allowance = group_budget // len(members) + int(
@@ -432,9 +486,17 @@ class NoiseAgent(Agent):
                 and self.future_historical_volume.get(asset_id) is not None
                 and offset_std > 0
                 and "future_lam_multiplier" not in self.future_explicit_limits
-                and random_value(self) < 0.25
+                and random_value(self)
+                < (
+                    _FRONT_FUTURE_TAKE_PROBABILITY
+                    if future_liquidity_tier == 0
+                    else _NEXT_FUTURE_TAKE_PROBABILITY
+                    if future_liquidity_tier == 1
+                    else 0.25
+                )
             ):
-                # A minority of noise orders take available liquidity.  The
+                # Front-curve noise orders take fairly priced resting liquidity
+                # more often; distant maturities retain the earlier 25% rate.  The
                 # opposite quote must be reasonably close to fair value; the
                 # rest remain passive and continue providing book depth.
                 opposing = best_ask if side == BUY else best_bid
