@@ -80,7 +80,12 @@ def _versions() -> dict[str, str]:
     return found
 
 
-def _save_random_state() -> dict[str, Any]:
+def _save_random_state(simulator=None) -> dict[str, Any]:
+    # Production random streams and IDs live in the pickled Simulator graph.
+    # Only legacy standalone fixtures require process-global state snapshots.
+    if simulator is not None and hasattr(simulator, "id_generator"):
+        return {"simulator_next_id": simulator.id_generator.peek_next_id()}
+
     rng: dict[str, Any] = {
         "python": random.getstate(),
         "numpy_legacy": np.random.get_state(),
@@ -95,7 +100,12 @@ def _save_random_state() -> dict[str, Any]:
     return rng
 
 
-def _restore_random_state(rng: dict[str, Any]) -> None:
+def _restore_random_state(rng: dict[str, Any], simulator=None) -> None:
+    if simulator is not None and hasattr(simulator, "id_generator"):
+        expected = rng.get("simulator_next_id")
+        if expected is None or simulator.id_generator.peek_next_id() != int(expected):
+            raise CheckpointError("Simulator ID allocator disagrees with checkpoint")
+        return  # Do not modify another simulation's global RNG or IDs.
     if "torch_cpu" in rng:
         import torch
 
@@ -156,7 +166,7 @@ def _serialize_state(simulator: DailyCalibratedSimulator, next_day: int) -> byte
             changed.append((subject, key, getattr(subject, key)))
             setattr(subject, key, replacement)
 
-    rng = _save_random_state()
+    rng = _save_random_state(simulator)
     try:
         detach(simulator, "repository")
         detach(simulator, "logger")
@@ -365,7 +375,7 @@ def load_checkpoint(
     if next_day != manifest["next_day"] or simulator.days != manifest["total_days"]:
         raise CheckpointError("Serialized runtime disagrees with EoD manifest")
     _bind_live_repository(simulator=simulator, run_dir=run_dir)
-    _restore_random_state(payload["rng"])
+    _restore_random_state(payload["rng"], simulator)
     _check_eod(simulator, next_day)
     return simulator, next_day
 

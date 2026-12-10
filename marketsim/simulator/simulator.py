@@ -33,10 +33,15 @@ from marketsim.market.volume_regime import VolumeRegime
 from marketsim.plot.execution_volumes import plot_execution_volumes_by_asset
 from marketsim.plot.group_flows import plot_group_flows
 from marketsim.risk.eod_greeks import write_eod_greeks
+from marketsim.utils.id_generator import (
+    initialize_simulation_ids,
+    simulation_ids,
+)
 from marketsim.utils.seed import derive_seed
 
 
 class Simulator:
+    @initialize_simulation_ids
     def __init__(
         self,
         *,
@@ -354,6 +359,7 @@ class Simulator:
 
     #########################  __init__ ends here   ###################
 
+    @simulation_ids
     def add_agent_group(
         self, *, agent_group: dict, markets: list[Security], group_name: str
     ) -> None:
@@ -525,6 +531,7 @@ class Simulator:
                 )
                 self.add_agents([agent])
 
+    @simulation_ids
     def create_agents(self, *, agent_group: dict, group_name: str) -> None:
         if agent_group["agent_class"] == "IndexFuturesArbitrageAgent":
             futures = [
@@ -578,6 +585,7 @@ class Simulator:
             group_name=group_name,
         )
 
+    @simulation_ids
     def add_agents(self, agents: list[Agent]) -> None:
         for agent in agents:
             self.logger.info(f"Adding agent {str(agent)} to the simulation")
@@ -621,6 +629,7 @@ class Simulator:
             ) in agent.markets.items():  # TODO: this will serve the multimarket agents soon
                 market.add_agents([agent])  # TODO: check performance
 
+    @simulation_ids
     def step(self) -> None:
         # TODO: changing the architecture - first agents, then markets
         for agent_id, agent in self.agents.items():
@@ -673,6 +682,7 @@ class Simulator:
 
         self.current_time += 1
 
+    @simulation_ids
     def end_sim(self) -> None:
         """End the simulation and print summary"""
         self.logger.info(f"\n\nSimulation ended. time: {self.current_time}")
@@ -751,6 +761,7 @@ class Simulator:
 
             self.last_progress = percentage
 
+    @simulation_ids
     def sod(self, day: int):
         self.logger.info(f"\nStarting Start-of-Day procedure day: {day} ...")
 
@@ -777,6 +788,7 @@ class Simulator:
 
         self.logger.info(f"\nStart-of-Day day: {day} procedure completed.")
 
+    @simulation_ids
     def eod(self, day: int):
         self.logger.info(f"\nStarting End-of-Day procedure day: {day} ...")
 
@@ -802,6 +814,7 @@ class Simulator:
 
         self.logger.info(f"\nEnd-of-Day day: {day} procedure completed.")
 
+    @simulation_ids
     def run(self) -> None:
         terminal.write("\nStarting simulation...\n")
 
