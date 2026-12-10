@@ -245,6 +245,135 @@ Each invocation creates a distinct directory such as `reports/rebuild_0001/`, `r
 
 **Limitations:** Extensions require a checkpoint created by this version at the **final EOD** of a local DuckDB simulation. Older completed runs with only an intermediate checkpoint cannot safely be extended. The same Python version, dependency versions, and Daedalus source fingerprint are required. Dates follow the original trading calendar; existing derivative contracts are preserved, but additional listings are not created automatically. For instruments denominated in a foreign currency, corresponding FX rates must also cover the added sessions. Extension stages store independent DuckDB copies, so plan for extra disk space.
 
+## Parallel ensembles (independent processes)
+
+An **ensemble** runs the same frozen market structure and historical inputs many times,
+changing only the root `seed`. Each member runs in **its own Python process**, with its
+own agent RNGs, ID allocator, DuckDB, logs, checkpoints, and reports. The supervising
+orchestrator may use threads to monitor workers, but simulations do not share memory.
+
+### Start with two workers (Windows PowerShell)
+
+If `wig20_auto.yaml` and the historical data are already prepared:
+
+```powershell
+python -m run.simulation_main wig20_auto.yaml --ensemble-size 2 --workers 2 --ensemble-seed 10001
+```
+
+Or prepare WIG20 from Ikaros **once**, then launch the same two members:
+
+```powershell
+python -m run.simulation_main --dataset wig20 --ensemble-size 2 --workers 2 --ensemble-seed 10001
+```
+
+The first member uses seed `10001`, the second `10002`. All other scenario
+settings are identical. To check **sequential versus parallel reproducibility**:
+
+```powershell
+python -m run.simulation_main wig20_auto.yaml --ensemble-size 2 --workers 1 --ensemble-seed 10001
+python -m run.simulation_main wig20_auto.yaml --ensemble-size 2 --workers 2 --ensemble-seed 10001
+```
+
+Both commands create new ensemble directories and should produce identical market
+results for the same member seed. The first runs one member at a time; the second
+runs two subprocesses concurrently. Do **not** compare generated timestamps,
+log durations, or output directory names.
+
+### Live progress and logs
+
+The orchestrator prints a compact live progress bar every few seconds, including
+overall completion, each active worker's trading day and progress through the
+current day's steps, elapsed time and an approximate ETA. Example:
+
+```text
+Ensemble ensemble_20261210_135210_...: 2 members, 2 worker process(es), seeds 10001..10002
+Progress updates every 5 seconds; worker details: .../output/ensembles/ensemble_.../
+Ensemble [#######-------------] 35.1% | 0/2 done | 01:d11/30 5%, 02:d10/30 100% | elapsed 00:14:30 | ETA 00:26:49
+Ensemble member_000001: completed (exit=0)
+Ensemble member_000002: completed (exit=0)
+```
+
+The ETA is a rough extrapolation and will become more useful once sufficient
+progress is observed. On an interactive terminal the status line refreshes in
+place; redirected terminal output receives periodic separate status lines.
+Complete individual progress and errors are retained in each member's
+`worker_console.log`. Failed members are recorded in `manifest.json`; their
+existing output directories are never overwritten by a retry or a new ensemble.
+
+### Input/output structure
+
+The orchestrator stores replayable YAML files under `input/ensembles/` and results
+under `output/ensembles/`. A representative layout:
+
+```text
+input/
+  ensembles/
+    ensemble_20261210_135210_.../
+      historical_ohlcv.csv     # frozen once, shared read-only by members
+      member_000001.yaml       # root seed: 10001
+      member_000002.yaml       # root seed: 10002
+output/
+  ensembles/
+    ensemble_20261210_135210_.../
+      manifest.json            # seeds, config hashes, statuses and paths
+      member_000001/
+        market_structure.yaml  # member configuration copied into the run
+        worker_console.log
+        daedalus.duckdb
+        checkpoints/
+        ... reports and plots ...
+      member_000002/
+        market_structure.yaml
+        worker_console.log
+        daedalus.duckdb
+        checkpoints/
+        ... reports and plots ...
+```
+
+Members never write concurrently to the master `daedalus_master.duckdb`. The
+orchestrator registers results in the master registry serially after successful
+completion. Dataset preparation runs once before workers launch. Freeze and retain
+both `input/ensembles/<id>` and `output/ensembles/<id>` for later reproducibility.
+
+### Replay one member independently
+
+Use the exact `ensemble_id` found in the manifest and a **new output directory**:
+
+```powershell
+$env:PYTHONHASHSEED = "0"
+python -m run.simulation_main ensembles\<ensemble_id>\member_000001.yaml --run-dir output\replay_member_000001
+```
+
+The standalone replay uses the same root seed and the frozen CSV, and should match
+its ensemble member's trading results on the same Daedalus and dependency versions.
+Do not overwrite existing run directories. `--ensemble-size` is not used for a
+standalone replay.
+
+### Inner risk-model random seeds
+
+`risk_var.montecarlo_seed` is a stable **stream identifier/salt**, not a second
+independent ensemble seed. During every simulation's end-of-day VaR calculation,
+the actual 128-bit Monte Carlo seed is deterministically derived from the
+simulation root `seed`, the `risk_var_montecarlo` namespace, and the configured
+`risk_var.montecarlo_seed`. Thus, changing the ensemble root seed also changes
+its VaR scenarios without modifying other market or risk settings.
+The VaR horizon models still share the same daily innovation stream within one
+member; standalone `EodVaR` construction retains its existing explicit seed API.
+
+### Operational notes
+
+- Use `--workers 1` first to establish a reproducibility baseline, then increase
+  worker processes according to memory and CPU capacity.
+- Running two complete WIG20 simulations may require substantially more than
+  twice the memory of one worker while their reports are generated.
+- Keep the Daedalus source and dependency versions unchanged during each run.
+  EoD checkpoint manifests verify the application source. **Do not install code
+  updates while an ensemble is still running.**
+- Each member's saved YAML differs only in the root seed. The historical data
+  and calibration settings must remain frozen for meaningful comparisons.
+- The current release supervises independent simulations; it does not yet
+  parallelize agents or matching inside an individual simulation.
+
 ## Developer commands
 
 ```powershell

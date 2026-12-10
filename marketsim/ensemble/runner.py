@@ -11,17 +11,135 @@ import copy
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
 
 MAX_SEED = 2**32 - 1
+
+# A running worker writes a carriage-return progress bar to worker_console.log.
+# Parse only the appended bytes: large, verbose agent logs must not be reread.
+_PROGRESS_EVENT = re.compile(
+    r"Running day\s+(?P<day>\d+)\s+out of\s+(?P<days>\d+)"
+    r"|(?P<pct>\d{1,3})%\s+Steps completed:\s*(?P<step>\d+)/(?P<steps>\d+)"
+)
+
+
+class _WorkerProgress:
+    """Tail one worker's own console log without touching its process."""
+
+    def __init__(self, path: Path, days: int) -> None:
+        self.path = path
+        self.days = max(1, days)
+        self.day = 0
+        self.step = 0
+        self.steps = 1
+        self.fraction = 0.0
+        self.offset = 0
+        self.tail = ""
+
+    def poll(self) -> None:
+        try:
+            with self.path.open("rb") as stream:
+                stream.seek(self.offset)
+                data = stream.read()
+                self.offset = stream.tell()
+        except FileNotFoundError:
+            return
+        if not data:
+            return
+        chunk = self.tail + data.decode("utf-8", errors="replace")
+        for match in _PROGRESS_EVENT.finditer(chunk):
+            if match.group("day") is not None:
+                next_day = min(int(match.group("day")), self.days)
+                if next_day != self.day:
+                    self.day = next_day
+                    self.step = 0
+            elif self.day:
+                self.step = int(match.group("step"))
+                self.steps = max(1, int(match.group("steps")))
+            if self.day:
+                value = (self.day - 1 + self.step / self.steps) / self.days
+                self.fraction = max(self.fraction, min(1.0, value))
+        self.tail = chunk[-160:]
+
+    def describe(self) -> str:
+        if not self.day:
+            return "starting"
+        percent = min(100, int(self.step / self.steps * 100))
+        if self.day == self.days and percent == 100:
+            return "finalizing"
+        return f"d{self.day}/{self.days} {percent}%"
+
+
+def _duration(seconds: float) -> str:
+    total = max(0, int(seconds))
+    hours, seconds_left = divmod(total, 3600)
+    minutes, seconds_left = divmod(seconds_left, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds_left:02d}"
+
+
+def _display_progress(
+    *,
+    output: Path,
+    members: list[dict],
+    tracks: dict[str, _WorkerProgress],
+    started: float,
+    final: bool = False,
+) -> None:
+    for track in tracks.values():
+        track.poll()
+    completed = sum(member["status"] == "completed" for member in members)
+    failed = sum(member["status"] == "failed" for member in members)
+    fraction = sum(
+        1.0
+        if member["status"] in {"completed", "failed"}
+        else min(0.99, tracks[member["member"]].fraction)
+        for member in members
+    ) / len(members)
+    filled = min(20, int(fraction * 20))
+    bar = "#" * filled + "-" * (20 - filled)
+    elapsed = time.monotonic() - started
+    finishing = all(
+        m["status"] in {"completed", "failed"} or tracks[m["member"]].fraction >= 1.0
+        for m in members
+    )
+    if finishing and not final:
+        eta = "finalizing"
+    else:
+        eta = (
+            _duration(elapsed * (1 - fraction) / fraction)
+            if fraction >= 0.02 and not final
+            else "--:--:--"
+        )
+    active = [
+        f"{m['member'][-2:]}:{tracks[m['member']].describe()}"
+        for m in members
+        if m["status"] == "pending"
+    ]
+    preview = ", ".join(active[:3])
+    if len(active) > 3:
+        preview += f", +{len(active) - 3} more"
+    line = (
+        f"Ensemble [{bar}] {fraction:5.1%} | {completed}/{len(members)} done"
+        + (f", {failed} failed" if failed else "")
+        + f" | {preview or 'workers finished'} | elapsed {_duration(elapsed)} | ETA {eta}"
+    )
+    # ASCII-only: a Warsaw Windows console may still use CP1250 even when
+    # subprocesses use UTF-8. Limit repaint noise in redirected parent logs.
+    interactive = sys.stdout.isatty()
+    if interactive and not final:
+        print("\r" + line[:150].ljust(150), end="", flush=True)
+    else:
+        print(("\r" if interactive else "") + line[:150], flush=True)
 
 
 def _sha256(path: Path) -> str:
@@ -221,57 +339,81 @@ def run_ensemble(
     _write_json(manifest_path, manifest)
     by_id = {member["member"]: member for member in members}
     failures: list[str] = []
+    tracks = {
+        member["member"]: _WorkerProgress(
+            Path(member["run_dir"]) / "worker_console.log", days=int(scenario["days"])
+        )
+        for member in members
+    }
+    started = time.monotonic()
+    print(
+        f"Ensemble {output.name}: {size} members, {workers} worker process(es), "
+        f"seeds {seed}..{seed + size - 1}",
+        flush=True,
+    )
+    print(f"Progress updates every 5 seconds; worker details: {output}", flush=True)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         pending = {
             pool.submit(_execute_member, root=root, member=member, python=sys.executable): member
             for member in members
         }
-        for future in as_completed(pending):
-            member = pending[future]
-            try:
-                member_id, code = future.result()
-            except BaseException as exc:
-                member_id, code = member["member"], 127
-                (Path(member["run_dir"]) / "worker_console.log").write_text(
-                    f"Worker supervision failed: {exc!r}\n", encoding="utf-8"
-                )
-            state = by_id[member_id]
-            if code == 0:
-                # Process exit alone does not establish a completed simulation.
-                directory = Path(state["run_dir"])
-                pointer = directory / "checkpoints" / "checkpoint_latest.json"
+        last_report = 0.0
+        while pending:
+            finished, _ = wait(pending, timeout=1.0, return_when=FIRST_COMPLETED)
+            if time.monotonic() - last_report >= 5.0:
+                _display_progress(output=output, members=members, tracks=tracks, started=started)
+                last_report = time.monotonic()
+            for future in finished:
+                member = pending.pop(future)
                 try:
-                    checkpoint_state = json.loads(pointer.read_text(encoding="utf-8"))
-                    if (
-                        not (directory / "daedalus.duckdb").is_file()
-                        or checkpoint_state.get("status") != "complete"
-                    ):
-                        raise ValueError("Missing completed DuckDB/checkpoint")
-                except (OSError, ValueError, json.JSONDecodeError) as exc:
-                    state["error"] = (
-                        f"Worker exited successfully without a valid completed run: {exc}"
+                    member_id, code = future.result()
+                except BaseException as exc:
+                    member_id, code = member["member"], 127
+                    (Path(member["run_dir"]) / "worker_console.log").write_text(
+                        f"Worker supervision failed: {exc!r}\n", encoding="utf-8"
                     )
-                    code = 126
-            state["exit_code"] = code
-            state["status"] = "completed" if code == 0 else "failed"
-            if code != 0:
-                failures.append(member_id)
-            elif register_results and "PYTEST_CURRENT_TEST" not in os.environ:
-                # The single orchestrator process serializes registry writes.
-                try:
-                    from marketsim.database.run_registry import observe_stage
+                state = by_id[member_id]
+                if code == 0:
+                    # Process exit alone does not establish a completed simulation.
+                    directory = Path(state["run_dir"])
+                    pointer = directory / "checkpoints" / "checkpoint_latest.json"
+                    try:
+                        checkpoint_state = json.loads(pointer.read_text(encoding="utf-8"))
+                        if (
+                            not (directory / "daedalus.duckdb").is_file()
+                            or checkpoint_state.get("status") != "complete"
+                        ):
+                            raise ValueError("Missing completed DuckDB/checkpoint")
+                    except (OSError, ValueError, json.JSONDecodeError) as exc:
+                        state["error"] = (
+                            f"Worker exited successfully without a valid completed run: {exc}"
+                        )
+                        code = 126
+                state["exit_code"] = code
+                state["status"] = "completed" if code == 0 else "failed"
+                if code != 0:
+                    failures.append(member_id)
+                elif register_results and "PYTEST_CURRENT_TEST" not in os.environ:
+                    # The single orchestrator process serializes registry writes.
+                    try:
+                        from marketsim.database.run_registry import observe_stage
 
-                    observe_stage(
-                        root=root,
-                        stage_dir=Path(state["run_dir"]),
-                        status="completed",
-                        scenario_name=Path(config_file).name,
-                    )
-                except Exception as exc:
-                    state["registry_warning"] = str(exc)
-            manifest["members"] = members
-            _write_json(manifest_path, manifest)
-            print(f"Ensemble {member_id}: {state['status']} (exit={code})", flush=True)
+                        observe_stage(
+                            root=root,
+                            stage_dir=Path(state["run_dir"]),
+                            status="completed",
+                            scenario_name=Path(config_file).name,
+                        )
+                    except Exception as exc:
+                        state["registry_warning"] = str(exc)
+                manifest["members"] = members
+                _write_json(manifest_path, manifest)
+                if sys.stdout.isatty():
+                    print()  # Finish the live status line before a result message.
+                print(f"Ensemble {member_id}: {state['status']} (exit={code})", flush=True)
+        _display_progress(
+            output=output, members=members, tracks=tracks, started=started, final=True
+        )
     if failures:
         raise RuntimeError(
             f"Ensemble {output.name}: {len(failures)}/{size} members failed. "

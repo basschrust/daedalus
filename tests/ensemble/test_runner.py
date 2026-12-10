@@ -268,3 +268,67 @@ def test_worker_unicode_progress_survives_windows_legacy_encoding(monkeypatch, t
     assert code == 0, log
     assert "\u2588" * 40 in log
     assert "UnicodeEncodeError" not in log
+
+
+def test_progress_reader_parses_carriage_returns_and_partial_writes(tmp_path):
+    log = tmp_path / "worker_console.log"
+    monitor = runner._WorkerProgress(log, days=30)
+    monitor.poll()  # Not yet created.
+    log.write_bytes(b"Starting or resuming simulation...\nRunning day 1 out of 30\n")
+    monitor.poll()
+    assert monitor.day == 1 and monitor.fraction == 0
+    assert monitor.describe() == "d1/30 0%"
+    with log.open("ab") as stream:
+        stream.write("\r|".encode() + "█".encode("utf-8") * 6 + b"|  50%   Steps completed: 40/80")
+    monitor.poll()
+    assert monitor.step == 40
+    assert monitor.fraction == pytest.approx((0 + 0.5) / 30)
+    with log.open("ab") as stream:
+        stream.write(b"\r|#| 100%   Steps completed: 80/80\nRunning day 2 out of 30\n")
+        stream.write(b"\r|#|  25%   Steps completed: 20/")
+    monitor.poll()
+    assert monitor.day == 2
+    with log.open("ab") as stream:
+        stream.write(b"80")
+    monitor.poll()
+    assert monitor.fraction == pytest.approx(1.25 / 30)
+    assert monitor.describe() == "d2/30 25%"
+    # No progress regressions when a later incremental read rechecks the tail.
+    monitor.poll()
+    assert monitor.fraction == pytest.approx(1.25 / 30)
+
+
+def test_console_progress_is_ascii_only_and_includes_eta(tmp_path, capsys):
+    root = _project(tmp_path)
+    _, members = runner.prepare_members(root=root, scenario=_scenario(), count=2, base_seed=5)
+    tracks = {
+        m["member"]: runner._WorkerProgress(Path(m["run_dir"]) / "worker_console.log", days=2)
+        for m in members
+    }
+    for member in members:
+        path = Path(member["run_dir"]) / "worker_console.log"
+        path.write_text(
+            "Running day 1 out of 2\r|###|  40%   Steps completed: 4/10", encoding="utf-8"
+        )
+    runner._display_progress(
+        output=root, members=members, tracks=tracks, started=runner.time.monotonic() - 10
+    )
+    message = capsys.readouterr().out
+    assert "Ensemble [" in message
+    assert "0/2 done" in message
+    assert "01:d1/2 40%" in message
+    assert "02:d1/2 40%" in message
+    assert "ETA " in message
+    message.encode("cp1250")  # The parent's console need not support block glyphs.
+
+
+def test_progress_reader_reports_finalizing_after_last_trading_step(tmp_path):
+    log = tmp_path / "worker_console.log"
+    log.write_text(
+        "Running day 30 out of 30\r|####| 100% Steps completed: 80/80\n",
+        encoding="utf-8",
+    )
+    monitor = runner._WorkerProgress(log, days=30)
+    monitor.poll()
+    assert monitor.fraction == 1.0
+    assert monitor.describe() == "finalizing"
