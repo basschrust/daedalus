@@ -33,6 +33,7 @@ from marketsim.database.ikaros.ikaros_local import (
 )
 from marketsim.database.ikaros.ikaros_queries import connect
 from marketsim.database.prepared_snapshot_restore import restore_historical_csv
+from marketsim.ensemble.runner import run_ensemble
 from marketsim.market.historical_prices import load_historical_prices, load_simulation_dates
 from marketsim.risk.calibration_sync import (
     GreeksCalibrationSetupError,
@@ -569,6 +570,27 @@ def main(argv: list[str] | None = None) -> None:
         help="Resume, extend or report from an existing checkpointed run directory",
     )
     parser.add_argument(
+        "--run-dir",
+        type=Path,
+        help="Private output directory for a standalone simulation/replay",
+    )
+    parser.add_argument(
+        "--ensemble-size",
+        type=int,
+        help="Run this many independently seeded simulations",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Maximum concurrent ensemble worker processes (default: 1)",
+    )
+    parser.add_argument(
+        "--ensemble-seed",
+        type=int,
+        help="First member seed (default: seed from selected YAML)",
+    )
+    parser.add_argument(
         "--stop-after-day",
         type=int,
         help="Pause immediately after this 1-based EoD; resume in the same run directory",
@@ -594,6 +616,23 @@ def main(argv: list[str] | None = None) -> None:
         help="Regenerate agent plots from the latest EoD checkpoint without trading",
     )
     args = parser.parse_args(argv)
+    if args.continue_run is not None and (
+        args.run_dir is not None
+        or args.ensemble_size is not None
+        or args.workers != 1
+        or args.ensemble_seed is not None
+    ):
+        parser.error("--continue cannot be combined with ensemble or --run-dir")
+    if args.ensemble_size is None and (args.workers != 1 or args.ensemble_seed is not None):
+        parser.error("--workers and --ensemble-seed require --ensemble-size")
+    if args.ensemble_size is not None and args.run_dir is not None:
+        parser.error("--run-dir is managed automatically for ensemble members")
+    if args.ensemble_size is not None and args.stop_after_day is not None:
+        parser.error("--stop-after-day is not supported in ensemble mode yet")
+    if args.ensemble_size is not None and args.prepare_only:
+        parser.error("--prepare-only cannot be combined with --ensemble-size")
+    if args.run_dir is not None and (args.run_dir / "market_structure.yaml").exists():
+        parser.error(f"Run directory already contains a simulation: {args.run_dir}")
 
     if args.continue_run is not None:
         continue_dir = args.continue_run
@@ -660,6 +699,8 @@ def main(argv: list[str] | None = None) -> None:
             or args.prepare_only
             or args.refresh_data
             or args.stop_after_day is not None
+            or args.ensemble_size is not None
+            or args.run_dir is not None
         ):
             parser.error("--check-scenarios cannot be combined with a simulation or dataset")
         try:
@@ -685,8 +726,10 @@ def main(argv: list[str] | None = None) -> None:
 
     prepared_run_dir: Path | None = None
     if args.dataset:
-        if not args.prepare_only:
-            prepared_run_dir = create_run_directory()
+        if not args.prepare_only and args.ensemble_size is None:
+            prepared_run_dir = args.run_dir or create_run_directory()
+            if args.run_dir is not None:
+                prepared_run_dir.mkdir(parents=True, exist_ok=True)
         try:
             config_file, realism_enabled = prepare_dataset(
                 args.dataset,
@@ -712,6 +755,24 @@ def main(argv: list[str] | None = None) -> None:
         realism_enabled = False
 
     try:
+        if args.ensemble_size is not None:
+            try:
+                output = run_ensemble(
+                    root=ROOT,
+                    config_file=config_file,
+                    size=args.ensemble_size,
+                    workers=args.workers,
+                    base_seed=args.ensemble_seed,
+                )
+            except (ValueError, RuntimeError, FileNotFoundError) as exc:
+                parser.exit(2, f"Ensemble failed: {exc}\n")
+            print(f"Ensemble complete: {output}")
+            return
+        if args.run_dir is not None and prepared_run_dir is None:
+            prepared_run_dir = args.run_dir
+            if (prepared_run_dir / "market_structure.yaml").exists():
+                parser.error(f"Run directory already contains a simulation: {prepared_run_dir}")
+            prepared_run_dir.mkdir(parents=True, exist_ok=True)
         if args.stop_after_day is None:
             run_simulation(config_file, realism_enabled=realism_enabled, run_dir=prepared_run_dir)
         else:

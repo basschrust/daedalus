@@ -38,7 +38,7 @@ def _should_register_simulation() -> bool:
     inherited by subprocesses started by a test, so their runs are excluded too.
     Registry unit tests can still call the DB repository directly with a temp root.
     """
-    return "PYTEST_CURRENT_TEST" not in os.environ
+    return "PYTEST_CURRENT_TEST" not in os.environ and "DAEDALUS_ENSEMBLE_WORKER" not in os.environ
 
 
 def report_after_completion(*, run_dir: Path) -> list[Path]:
