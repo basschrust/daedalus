@@ -15,7 +15,7 @@ agents:
       mean_volume: 150
       mean_spread: 0.7
       validity_period: 3
-      volume_fraction: 0.004
+      volume_fraction: 0.008
       use_historical_volatility: true
       historical_volatility_scale: 0.15
       volume_lookback: 20
@@ -38,7 +38,7 @@ agents:
       mean_volume: 200
       mean_spread: 1.5
       validity_period: 10
-      volume_fraction: 0.03
+      volume_fraction: 0.075
       historical_volatility_scale: 0.2
       max_price_deviation: 0.02
       volume_basis: notional
@@ -59,7 +59,7 @@ agents:
       mean_volume: 250
       mean_spread: 4.0
       validity_period: 20
-      volume_fraction: 0.003
+      volume_fraction: 0.006
       historical_volatility_scale: 0.15
       max_price_deviation: 0.02
       volume_basis: notional
@@ -79,7 +79,7 @@ agents:
     config:
       rebalance_by: time
       rebalance_period: 4
-      volume_fraction: 0.2
+      volume_fraction: 0.28
       historical_volatility_scale: 0.9
       max_price_deviation: 0.04
       K: 4
