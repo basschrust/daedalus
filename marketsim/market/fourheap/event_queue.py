@@ -1,4 +1,10 @@
-"""Order-arrival scheduling with reproducible per-queue randomization."""
+"""Order-arrival scheduling with isolated, reproducible queue randomization.
+
+Production queues are assigned a scenario/market/day seed by Simulator.sod()
+after Security.sod() creates them, before order processing starts. An unseeded
+standalone queue uses a deterministic placeholder rather than global RNG state
+or OS entropy; pass rand_seed explicitly for distinct standalone streams.
+"""
 
 from __future__ import annotations
 
@@ -12,14 +18,9 @@ if TYPE_CHECKING:
 
 class EventQueue:
     def __init__(self, rand_seed: int | None = None):
-        # input.config.load_config seeds Python's module-level RNG from YAML.
-        # Derive a separate stream for each queue from that seeded state.
-        # Random(None) would instead use system entropy and make identical
-        # simulations produce different execution ordering.
-        # The checkpoint machinery saves/restores this module-level state.
-        if rand_seed is None:
-            rand_seed = random.getrandbits(128)
-        self.rand = random.Random(rand_seed)
+        # Never consume or depend on the process-global random generator.
+        # Simulator.sod() supplies the derived market/day seed before trading.
+        self.rand = random.Random(0 if rand_seed is None else rand_seed)
         self.scheduled_activities = defaultdict(list)
 
     def schedule_activity(self, order: Order):
