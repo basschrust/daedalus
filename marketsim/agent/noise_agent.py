@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import math
-import random
+import random  # noqa: F401 - legacy test patch target
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import numpy as np
+import numpy as np  # noqa: F401 - legacy test patch target
 
 from marketsim.agent.agent import Agent
 from marketsim.agent.helpers.fundamental_signal import fundamental_reference
 from marketsim.agent.helpers.option_liquidity import option_otm_distance, otm_penalty
+from marketsim.agent.rng import choice, normal, poisson, random_value
 from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
@@ -22,12 +23,62 @@ if TYPE_CHECKING:
     from database.connectors.duckdb_storage import Repository
 
 
-# WIG20 futures turnover is principally a liquidity problem: historical-volume
-# shares that work for equities do not yield enough futures order flow.
-# This factor applies only to futures with observed historical volume.  It is
-# deliberately internal, keeping the scenario YAML unchanged.
-_FUTURES_PARTICIPATION_FACTOR = 6.0
-_FUTURES_ACTIVITY_FACTOR = 3.0
+# WIG20 futures have high noise-order fill rates but too few submitted contracts.
+# Raise both group-level historical-volume participation and order-arrival
+# opportunities.  Changing only one would mostly redistribute order sizes.
+# These factors apply only to futures with observed history and without an
+# explicitly configured futures activity multiplier.  Synthetic scenarios and
+# explicit futures settings retain their existing behavior; no YAML change.
+_FUTURES_PARTICIPATION_FACTOR = 8.5
+_FUTURES_ACTIVITY_FACTOR = 4.0
+
+# Automatic front-curve recovery, expressed relative to the *other active*
+# futures rather than hard-coding contract names, dates, or GPW symbols.
+# A dominant near-term contract receives more noise flow and more opportunities
+# to take reasonably priced quotes. Far maturities keep their old calibration.
+_FRONT_FUTURE_VOLUME_DOMINANCE = 2.0
+_FRONT_FUTURE_PARTICIPATION = 1.8
+_NEXT_FUTURE_PARTICIPATION = 1.3
+_FRONT_FUTURE_TAKE_PROBABILITY = 0.60
+_NEXT_FUTURE_TAKE_PROBABILITY = 0.42
+
+
+def _futures_liquidity_tier(agent, asset_id: int) -> int:
+    """0: dominant nearest expiry, 1: dominant next expiry, 2: unchanged.
+
+    Use only historical, active futures available to this agent. The result
+    rolls to the next listed contract automatically after expiry. Requiring
+    *relative* liquidity dominance protects already realistic thin maturities.
+    """
+    contracts = []
+    day = int(getattr(agent, "current_day", 0))
+    for market in agent.markets.values():
+        if market.instrument_class != "future" or getattr(market, "status", "active") != "active":
+            continue
+        expiration = getattr(market, "expiration", None)
+        volume = agent.future_historical_volume.get(market.asset_id)
+        if (
+            not isinstance(expiration, int)
+            or expiration < day
+            or volume is None
+            or not math.isfinite(float(volume))
+            or volume <= 0
+        ):
+            continue
+        contracts.append((expiration, market.asset_id, float(volume)))
+    contracts.sort()
+    if len(contracts) < 2:
+        return 2
+    first, second = contracts[:2]
+    if asset_id == first[1] and first[2] >= _FRONT_FUTURE_VOLUME_DOMINANCE * second[2]:
+        return 0
+    if (
+        asset_id == second[1]
+        and len(contracts) > 2
+        and second[2] >= _FRONT_FUTURE_VOLUME_DOMINANCE * contracts[2][2]
+    ):
+        return 1
+    return 2
 
 
 class NoiseAgent(Agent):
@@ -111,6 +162,12 @@ class NoiseAgent(Agent):
         raise  # should not be used for noise agent
 
     def take_action(self, current_time: int) -> None:
+        """Place stock/futures noise orders and calibrated one-contract option orders.
+
+        Option arrival intensity varies smoothly with historical option volume.
+        It is *not* passed through a small-mean Poisson quantity, which used to
+        suppress almost every order above the old 2-contract/day threshold.
+        """
         for asset_id, market in self.markets.items():
             if market.instrument_class == "index":
                 continue
@@ -119,13 +176,11 @@ class NoiseAgent(Agent):
             activity = self.lam
             otm_distance = 0.0
             option_daily = self.option_historical_volume.get(asset_id)
-            sparse_index_option = (
-                market.instrument_class == "option"
-                and getattr(getattr(market, "underlying", None), "instrument_class", None)
-                == "index"
-                and (option_daily is None or option_daily <= 2.0)
+            option_flow = market.instrument_class == "option" and (
+                getattr(getattr(market, "underlying", None), "instrument_class", None) == "index"
                 and getattr(market, "status", "active") == "active"
             )
+            daily_option_target = 0.0
             if market.instrument_class == "option":
                 active_otm_policy = (
                     float(self.configuration["option_otm_activity_strength"]) > 0
@@ -138,12 +193,25 @@ class NoiseAgent(Agent):
                     threshold=float(self.configuration["option_otm_threshold"]),
                     strength=float(self.configuration["option_otm_activity_strength"]),
                 )
-                activity /= activity_penalty
-                if sparse_index_option:
-                    # Thin WIG20 options: model sporadic *one-contract arrivals*,
-                    # not a Poisson quantity with a mean rounded to zero.
-                    # Each series gets ~0.08-0.68 orders per session across
-                    # all noise agents, before the existing deep-OTM penalty.
+                if option_flow:
+                    # One-contract orders express OTM size penalties through a
+                    # lower arrival rate rather than a fractional contract.
+                    size_penalty = otm_penalty(
+                        otm_distance,
+                        threshold=float(self.configuration["option_otm_threshold"]),
+                        strength=float(self.configuration["option_otm_size_strength"]),
+                    )
+                    # Arrivals across a group, not per agent: preserve low-volume
+                    # behavior through 2/day, then increase continuously.
+                    # Bounded initial calibration: at most 12 one-contract
+                    # arrivals per group/series/day before OTM filtering.
+                    observed = float(option_daily or 0.0)
+                    if not math.isfinite(observed) or observed < 0:
+                        raise ValueError("Invalid historical option volume")
+                    daily_option_target = min(
+                        12.0,
+                        0.08 + 0.30 * min(observed, 2.0) + 0.65 * max(0.0, observed - 2.0),
+                    )
                     peers = max(
                         1,
                         sum(
@@ -151,19 +219,34 @@ class NoiseAgent(Agent):
                             for agent in getattr(market, "agents", {}).values()
                         ),
                     )
-                    observed = max(0.0, float(option_daily or 0.0))
-                    daily_orders = 0.08 + 0.30 * min(2.0, observed)
-                    activity = daily_orders / ((self.sim_time or 40) * peers)
+                    activity = daily_option_target / ((self.sim_time or 40) * peers)
+                    activity /= activity_penalty * size_penalty
+                else:
+                    # Preserve the old behavior for non-index/synthetic options.
                     activity /= activity_penalty
+            future_regime_factor = 1.0
+            future_liquidity_tier = 2
             if market.instrument_class == "future":
                 activity *= float(self.configuration["future_lam_multiplier"])
-                if (
+                automatic_futures = (
                     self.future_historical_volume.get(asset_id) is not None
                     and "future_lam_multiplier" not in self.future_explicit_limits
-                ):
-                    # Increase real-market futures arrivals without changing
-                    # the public default or explicit synthetic-market settings.
+                )
+                if automatic_futures:
+                    future_liquidity_tier = _futures_liquidity_tier(self, asset_id)
+                    # Historical futures use automatic participation calibration.
+                    # Explicit futures activity settings remain opt-outs.
                     activity *= _FUTURES_ACTIVITY_FACTOR
+                    if self.configuration.get("volume_fraction") is not None:
+                        regime = getattr(self, "volume_regime", None)
+                        if regime is not None:
+                            future_regime_factor = float(regime.factor(self.current_day, asset_id))
+                            if not math.isfinite(future_regime_factor) or future_regime_factor <= 0:
+                                raise ValueError("Invalid futures volume regime factor")
+                            # Vary opportunities and budget together. Order size
+                            # below divides the daily budget by *actual* arrivals,
+                            # avoiding a second multiplication of the shock.
+                            activity *= math.sqrt(future_regime_factor)
             # The shared daily volume regime changes participation as well
             # as order size. Order-size scaling remains in Agent.get_order_mean_volume.
             regime = getattr(self, "volume_regime", None)
@@ -178,31 +261,45 @@ class NoiseAgent(Agent):
                     raise ValueError("Invalid volume activity multiplier bounds")
                 activity *= min(upper, max(lower, factor**sensitivity))
             activity = min(1.0, max(0.0, activity))
-            if random.random() >= activity:
+            if random_value(self) >= activity:
                 continue
 
             if self.withdraw_old:
                 market.withdraw_all(agent_id=self.agent_id)
 
-            side = random.choice([BUY, SELL])
+            side = choice(self, [BUY, SELL])
 
-            if market.instrument_class == "option" and sparse_index_option:
-                # At most one submitted contract per agent/series/session.
-                # A small inventory cap prevents long-run accumulation.
+            if market.instrument_class == "option" and option_flow:
+                # One native contract per arrival, irrespective of how much
+                # historical volume the option happens to have.
                 position = int(self.position.get(asset_id, 0))
-                allowance = 3 - position if side == BUY else 3 + position
-                quantity = min(1, self.q_max, max(0, allowance))
-                if self.option_daily_orders.get(asset_id, 0):
-                    quantity = 0
+                inventory_limit = 3
+                # The per-agent cap scales with target flow but remains small;
+                # no agent can flood one series with thousands of contracts.
+                # Preserve the established one-contract daily cap for sparse
+                # index options.  More active contracts may submit repeatedly;
+                # the smoothly calibrated arrival probability is unchanged.
+                max_per_agent = (
+                    1
+                    if option_daily is None or float(option_daily) <= 2.0
+                    else max(1, math.ceil(daily_option_target / peers) + 1)
+                )
+                if self.option_daily_orders.get(asset_id, 0) >= max_per_agent:
+                    continue
+                if side == BUY and position >= inventory_limit:
+                    side = SELL
+                elif side == SELL and position <= -inventory_limit:
+                    side = BUY
+                allowance = (
+                    inventory_limit - position if side == BUY else inventory_limit + position
+                )
+                quantity = min(1, int(self.q_max), max(0, allowance))
             elif market.instrument_class == "option":
-                # No market history (e.g. a synthetic scenario): allow a single
-                # exploratory contract, never a stock-sized fallback order.
+                # Preserve existing synthetic/non-index option calibration.
                 daily = self.option_historical_volume.get(asset_id)
                 if daily is None:
                     quantity = min(1, self.q_max)
                 else:
-                    # A zero-volume observation is evidence of no trading.
-                    # Share the existing volume_fraction across group members.
                     fraction = float(self.configuration.get("volume_fraction", 0.0))
                     if not math.isfinite(fraction) or not 0 <= fraction <= 1:
                         raise ValueError("Invalid option volume_fraction")
@@ -216,13 +313,11 @@ class NoiseAgent(Agent):
                     remaining = daily_limit - self.option_daily_orders.get(asset_id, 0)
                     if remaining <= 0:
                         continue
-                    # Apportion the historical-volume budget across expected
-                    # arrivals; position and submitted volume share this cap.
                     expected_orders = (self.sim_time or 40) * self.lam
                     if expected_orders <= 0:
                         continue
                     quantity = min(
-                        int(np.random.poisson(budget / expected_orders)),
+                        int(poisson(self, budget / expected_orders)),
                         remaining,
                         self.q_max,
                     )
@@ -259,7 +354,15 @@ class NoiseAgent(Agent):
                         # Automatic liquidity recovery only: callers opting
                         # into explicit futures activity retain legacy budgets.
                         participation = min(1.0, fraction * _FUTURES_PARTICIPATION_FACTOR)
-                    group_budget = int(daily * participation)
+                    # Same persistent market/instrument regime for every
+                    # member of this group and every tick of this session.
+                    # Explicit futures activity configuration keeps its former
+                    # deterministic volume budget (factor remains 1.0).
+                    if future_liquidity_tier == 0:
+                        participation = min(1.0, participation * _FRONT_FUTURE_PARTICIPATION)
+                    elif future_liquidity_tier == 1:
+                        participation = min(1.0, participation * _NEXT_FUTURE_PARTICIPATION)
+                    group_budget = int(daily * participation * future_regime_factor)
                     slot = members.index(self.agent_id)
                     allowance = group_budget // len(members) + int(
                         slot < group_budget % len(members)
@@ -280,7 +383,7 @@ class NoiseAgent(Agent):
                     )
                     if "future_max_order_contracts" not in self.future_explicit_limits:
                         max_order = max(max_order, math.ceil(3 * mean_contracts))
-                quantity = min(int(np.random.poisson(mean_contracts)), max_order)
+                quantity = min(int(poisson(self, mean_contracts)), max_order)
                 position = int(self.futures_position.get(asset_id, 0))
                 max_position = int(self.configuration["future_max_position_contracts"])
                 if (
@@ -302,7 +405,7 @@ class NoiseAgent(Agent):
                     max_quantity=self.q_max,
                 )
 
-            if market.instrument_class == "option" and quantity > 0:
+            if market.instrument_class == "option" and quantity > 0 and not option_flow:
                 size_penalty = otm_penalty(
                     otm_distance,
                     threshold=float(self.configuration["option_otm_threshold"]),
@@ -323,7 +426,10 @@ class NoiseAgent(Agent):
                 float(best_ask) if best_ask is not None and math.isfinite(float(best_ask)) else None
             )
             last_price = float(market.last_traded_price)
-            if not math.isfinite(last_price) or last_price <= 0:
+            # Index options are priced from today's theoretical mark below.
+            # A zero historical last trade must not suppress a valid quote;
+            # nonpositive *theoretical* prices are still rejected later.
+            if not math.isfinite(last_price) or (last_price <= 0 and not option_flow):
                 continue
 
             if side == BUY:
@@ -347,7 +453,7 @@ class NoiseAgent(Agent):
                 asset_id,
                 fallback=float(self.mean_spread),
             )
-            raw_offset = float(np.random.normal(loc=0.0, scale=max(0.0, offset_std)))
+            raw_offset = float(normal(self, loc=0.0, scale=max(0.0, offset_std)))
             if market.instrument_class == "stock" and offset_std > 0:
                 # Evaluate the entire proposed order at the actual filled inventory.
                 # Inventory aversion is monotone, while the persistent private
@@ -365,14 +471,14 @@ class NoiseAgent(Agent):
             max_offset = reference * max_deviation
             offset = max(-max_offset, min(max_offset, raw_offset))
             price = reference + offset
-            if sparse_index_option and random.random() < 0.65:
-                # A minority of sparse orders execute against the maker's
-                # resting quote. Reject implausibly distant or missing quotes.
+            if option_flow and random_value(self) < 0.65:
+                # Take resting option liquidity at most 15% away from model value;
+                # don't force matching at arbitrary prices, including stale marks.
                 opposing = best_ask if side == BUY else best_bid
                 if (
                     opposing is not None
                     and opposing > 0
-                    and abs(opposing - reference) <= max(0.03, 0.35 * reference)
+                    and abs(opposing - reference) <= max(0.03, 0.15 * reference)
                 ):
                     price = max(price, opposing) if side == BUY else min(price, opposing)
             if (
@@ -380,9 +486,17 @@ class NoiseAgent(Agent):
                 and self.future_historical_volume.get(asset_id) is not None
                 and offset_std > 0
                 and "future_lam_multiplier" not in self.future_explicit_limits
-                and random.random() < 0.25
+                and random_value(self)
+                < (
+                    _FRONT_FUTURE_TAKE_PROBABILITY
+                    if future_liquidity_tier == 0
+                    else _NEXT_FUTURE_TAKE_PROBABILITY
+                    if future_liquidity_tier == 1
+                    else 0.25
+                )
             ):
-                # A minority of noise orders take available liquidity.  The
+                # Front-curve noise orders take fairly priced resting liquidity
+                # more often; distant maturities retain the earlier 25% rate.  The
                 # opposite quote must be reasonably close to fair value; the
                 # rest remain passive and continue providing book depth.
                 opposing = best_ask if side == BUY else best_bid

@@ -81,6 +81,35 @@ class InstrumentLimitMixin:
             self.daily_executed_volume_by_asset[asset_id] = 0
             self.blocked_quote_calls_by_asset[asset_id] = 0
 
+    def effective_quote_levels(self, asset_id: int, maximum: int) -> int:
+        """Use fewer futures ladder levels when native-contract capacity is thin.
+
+        Preserve the existing symmetric daily turnover reservation and per-side
+        inventory constraints. The less constrained side can still quote when
+        the other side has reached its inventory boundary.
+        """
+        if maximum <= 0:
+            return 0
+        limit = self.q_max_by_asset.get(asset_id, 0)
+        if limit <= 0:
+            return 0
+        position = (
+            self.futures_position.get(asset_id, 0)
+            if asset_id in self.futures_position
+            else self.position.get(asset_id, 0)
+        )
+        available = max(
+            0,
+            self.daily_volume_limit_by_asset[asset_id]
+            - self.daily_executed_volume_by_asset[asset_id],
+        )
+        side_budget = available // 2
+        capacities = (max(0, limit - position), max(0, limit + position))
+        positive = [capacity for capacity in capacities if capacity > 0]
+        if not positive:
+            return 0
+        return min(maximum, side_budget, min(positive))
+
     def limited_quote_sizes(self, asset_id: int, desired, levels):
         """Conservative capacity: every level on either side could execute."""
         limit = self.q_max_by_asset.get(asset_id, 0)

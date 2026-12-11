@@ -17,6 +17,7 @@ import random
 import shutil
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -80,7 +81,12 @@ def _versions() -> dict[str, str]:
     return found
 
 
-def _save_random_state() -> dict[str, Any]:
+def _save_random_state(simulator=None) -> dict[str, Any]:
+    # Production random streams and IDs live in the pickled Simulator graph.
+    # Only legacy standalone fixtures require process-global state snapshots.
+    if simulator is not None and hasattr(simulator, "id_generator"):
+        return {"simulator_next_id": simulator.id_generator.peek_next_id()}
+
     rng: dict[str, Any] = {
         "python": random.getstate(),
         "numpy_legacy": np.random.get_state(),
@@ -95,7 +101,12 @@ def _save_random_state() -> dict[str, Any]:
     return rng
 
 
-def _restore_random_state(rng: dict[str, Any]) -> None:
+def _restore_random_state(rng: dict[str, Any], simulator=None) -> None:
+    if simulator is not None and hasattr(simulator, "id_generator"):
+        expected = rng.get("simulator_next_id")
+        if expected is None or simulator.id_generator.peek_next_id() != int(expected):
+            raise CheckpointError("Simulator ID allocator disagrees with checkpoint")
+        return  # Do not modify another simulation's global RNG or IDs.
     if "torch_cpu" in rng:
         import torch
 
@@ -156,7 +167,7 @@ def _serialize_state(simulator: DailyCalibratedSimulator, next_day: int) -> byte
             changed.append((subject, key, getattr(subject, key)))
             setattr(subject, key, replacement)
 
-    rng = _save_random_state()
+    rng = _save_random_state(simulator)
     try:
         detach(simulator, "repository")
         detach(simulator, "logger")
@@ -365,7 +376,7 @@ def load_checkpoint(
     if next_day != manifest["next_day"] or simulator.days != manifest["total_days"]:
         raise CheckpointError("Serialized runtime disagrees with EoD manifest")
     _bind_live_repository(simulator=simulator, run_dir=run_dir)
-    _restore_random_state(payload["rng"])
+    _restore_random_state(payload["rng"], simulator)
     _check_eod(simulator, next_day)
     return simulator, next_day
 
@@ -414,6 +425,72 @@ def _finish_checkpointed_run(
         mark_complete(run_dir=run_dir)
 
 
+def _reopen_periodic_repository(simulator: DailyCalibratedSimulator) -> None:
+    """Rebind shared DuckDB after save_checkpoint closed it at the EoD barrier.
+
+    This is deliberately not _bind_live_repository: that helper resets the
+    agent/market books for loading a *serialized* simulator. Here the live
+    simulator must retain its state until the next SoD.
+    """
+    from marketsim.database.repositories.factory import create_repository
+
+    directory = Path(simulator.output_dir).resolve()
+    repository = create_repository(driver="duckdb", output_dir=directory)
+    simulator.repository = repository
+    calibration = getattr(simulator, "daily_risk_calibration", None)
+    if calibration is not None:
+        calibration.repository = repository
+    for agent in simulator.agents.values():
+        agent.repository = repository
+    for market in _all_markets(simulator):
+        market.repository = repository
+
+
+def _record_ensemble_timing(
+    simulator: DailyCalibratedSimulator,
+    *,
+    day: int,
+    trading_seconds: float,
+    checkpoint_seconds: float | None,
+    checkpoint_bytes: int | None,
+) -> None:
+    """Append one durable, comparable timing row per fully completed day."""
+    if os.environ.get("DAEDALUS_ENSEMBLE_WORKER") != "1":
+        return
+    directory = Path(simulator.output_dir).resolve()
+    record = {
+        "day": day,
+        "trading_and_eod_seconds": round(trading_seconds, 6),
+        "checkpoint_seconds": round(checkpoint_seconds, 6)
+        if checkpoint_seconds is not None
+        else None,
+        "checkpoint_bytes": checkpoint_bytes,
+        "recorded_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    with (directory / "ensemble_timings.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _trim_periodic_checkpoints(directory: Path, *, keep: int = 2) -> None:
+    """Keep the active checkpoint plus its predecessor to bound disk usage."""
+    snapshots = directory / "checkpoints"
+    pointer = snapshots / LATEST_FILE
+    if not pointer.is_file():
+        return
+    current = json.loads(pointer.read_text(encoding="utf-8")).get("checkpoint")
+    all_days = sorted(
+        (p for p in snapshots.glob("day_*") if p.is_dir()),
+        key=lambda p: p.name,
+        reverse=True,
+    )
+    protected = {current} | {p.name for p in all_days[:keep]}
+    for checkpoint in all_days:
+        if checkpoint.name not in protected:
+            shutil.rmtree(checkpoint)
+
+
 def run_days(
     *,
     simulator: DailyCalibratedSimulator,
@@ -425,8 +502,16 @@ def run_days(
         raise ValueError("Invalid resume start day")
     if stop_after_day is not None and not start_day < stop_after_day <= simulator.days:
         raise ValueError(f"--stop-after-day must be > {start_day} and <= {simulator.days}")
+    raw_interval = os.environ.get("DAEDALUS_CHECKPOINT_EVERY", "0")
+    try:
+        interval = int(raw_interval)
+    except ValueError as exc:
+        raise ValueError("DAEDALUS_CHECKPOINT_EVERY must be an integer") from exc
+    if interval < 0:
+        raise ValueError("DAEDALUS_CHECKPOINT_EVERY cannot be negative")
     terminal.write("\nStarting or resuming simulation...\n")
     for day in range(start_day, simulator.days):
+        day_started = time.perf_counter()
         terminal.write(f"\nRunning day {day + 1} out of {simulator.days}\n")
         simulator.sod(day=day)
         for step in range(simulator.sim_time):
@@ -436,12 +521,45 @@ def run_days(
         simulator.eod(day=day)
         if simulator.market_realism_report is not None:
             simulator.market_realism_report.collect_day(simulator, day)
-        if stop_after_day == day + 1 and day + 1 < simulator.days:
-            save_checkpoint(simulator=simulator, next_day=day + 1)
+        trading_seconds = time.perf_counter() - day_started
+        is_last = day + 1 == simulator.days
+        needs_checkpoint = not is_last and (
+            stop_after_day == day + 1 or (interval and (day + 1) % interval == 0)
+        )
+        checkpoint_seconds = None
+        checkpoint_bytes = None
+        if needs_checkpoint:
+            cp_started = time.perf_counter()
+            checkpoint = save_checkpoint(simulator=simulator, next_day=day + 1)
+            if stop_after_day != day + 1:
+                _reopen_periodic_repository(simulator)
+            checkpoint_seconds = time.perf_counter() - cp_started
+            checkpoint_bytes = sum(p.stat().st_size for p in checkpoint.rglob("*") if p.is_file())
+            _trim_periodic_checkpoints(Path(simulator.output_dir))
+        if not is_last:
+            _record_ensemble_timing(
+                simulator,
+                day=day + 1,
+                trading_seconds=trading_seconds,
+                checkpoint_seconds=checkpoint_seconds,
+                checkpoint_bytes=checkpoint_bytes,
+            )
+        else:
+            final_trading_seconds = trading_seconds
+        if stop_after_day == day + 1 and not is_last:
             return False
 
     run_dir = Path(simulator.output_dir).resolve()
-    save_checkpoint(simulator=simulator, next_day=simulator.days)
+    cp_started = time.perf_counter()
+    checkpoint = save_checkpoint(simulator=simulator, next_day=simulator.days)
+    _record_ensemble_timing(
+        simulator,
+        day=simulator.days,
+        trading_seconds=final_trading_seconds,
+        checkpoint_seconds=time.perf_counter() - cp_started,
+        checkpoint_bytes=sum(p.stat().st_size for p in checkpoint.rglob("*") if p.is_file()),
+    )
+    _trim_periodic_checkpoints(run_dir)
     terminal.write("\nSimulation complete. Preparing summary from final checkpoint...\n")
     _finish_checkpointed_run(run_dir=run_dir)
     terminal.write("\nSummary complete.\n")
@@ -458,7 +576,26 @@ def resume_run(
     _, run_dir = _root_and_source(run_dir, allow_incomplete=True)
     if (run_dir / "report_snapshot.json").exists():
         raise CheckpointError("A report snapshot cannot be resumed as a simulation")
+    # A worker may crash after its terminal checkpoint, while building reports.
+    # Recover the complete EoD state and finish reports rather than rerunning trading.
+    _, _, checkpoint_status = _load_manifest(run_dir)
+    if checkpoint_status == "terminal" and os.environ.get("DAEDALUS_ENSEMBLE_WORKER") == "1":
+        restored, _ = load_checkpoint(run_dir=run_dir, recover=recover, allow_complete=True)
+        close_local_repository(repository=restored.repository)
+        _finish_checkpointed_run(run_dir=run_dir)
+        return True
     simulator, next_day = load_checkpoint(run_dir=run_dir, recover=recover)
+    if os.environ.get("DAEDALUS_ENSEMBLE_WORKER") == "1":
+        # Timings beyond the restored EoD belong to discarded trading work.
+        timings = run_dir / "ensemble_timings.jsonl"
+        if timings.is_file():
+            previous = timings.read_text(encoding="utf-8").splitlines()
+            retained = []
+            for line in previous:
+                row = json.loads(line)
+                if int(row["day"]) <= next_day:
+                    retained.append(line)
+            timings.write_text("\n".join(retained) + ("\n" if retained else ""), encoding="utf-8")
     try:
         return run_days(simulator=simulator, start_day=next_day, stop_after_day=stop_after_day)
     finally:

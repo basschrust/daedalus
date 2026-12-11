@@ -8,9 +8,10 @@ import pandas as pd
 import pytest
 
 from marketsim.risk.daily_calibration import _fundamental_state
+from marketsim.utils.seed import derive_seed
 
 
-def _simulator(histories):
+def _simulator(histories, *, seed: int = 67):
     stocks = {
         index: SimpleNamespace(instrument_class="stock", symbol=symbol)
         for index, symbol in enumerate(histories, start=1)
@@ -20,6 +21,7 @@ def _simulator(histories):
         for symbol, values in histories.items()
     }
     return SimpleNamespace(
+        seed=seed,
         markets=stocks,
         historical_ohlcv_by_symbol=frames,
         simulation_dates=[date(2026, 12, 7)],
@@ -40,6 +42,7 @@ def test_sparse_stocks_are_marked_to_last_observed_close():
     assert regime.symbols == ("NCA", "NCB", "NCC")
     assert calibration_id.startswith("FUND-20261204-")
     assert np.isfinite(regime.covariance).all()
+    assert regime.seed == derive_seed(sim.seed, "fundamental_regime", "shared") % (2**31 - 1)
     # Original observations must remain sparse: no synthetic Ikaros prices.
     assert len(sim.historical_ohlcv_by_symbol["NCB"]) == 2
 
@@ -70,3 +73,15 @@ def test_missing_three_common_valuation_dates_is_still_rejected():
     )
     with pytest.raises(ValueError, match="at least three historical valuation sessions"):
         _fundamental_state(sim, None)
+
+
+def test_sparse_fundamental_seed_changes_with_scenario_seed():
+    history = {
+        "AAA": {"2026-12-01": 10.0, "2026-12-02": 11.0, "2026-12-03": 12.0},
+        "BBB": {"2026-12-01": 20.0, "2026-12-02": 22.0, "2026-12-03": 21.0},
+    }
+    first, *_ = _fundamental_state(_simulator(history, seed=67), None)
+    same, *_ = _fundamental_state(_simulator(history, seed=67), None)
+    different, *_ = _fundamental_state(_simulator(history, seed=68), None)
+    assert first.seed == same.seed
+    assert first.seed != different.seed

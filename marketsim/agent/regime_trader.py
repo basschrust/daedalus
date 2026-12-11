@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import math
-import random
+import random  # noqa: F401 - legacy test patch target
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import numpy as np
+import numpy as np  # noqa: F401 - legacy test patch target
 
 from marketsim.agent.agent import Agent
+from marketsim.agent.rng import poisson, random_value
 from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
@@ -93,7 +94,7 @@ class RegimeTraderAgent(Agent):
         return self.agent_id
 
     def _draw_regime(self) -> int:
-        u = random.random()
+        u = random_value(self)
         if u < self.configuration["bullish_probability"]:
             return BUY
         if (
@@ -109,7 +110,7 @@ class RegimeTraderAgent(Agent):
             state = {"tick": None, "regime": self._draw_regime()}
             market.regime_sentiment = state
         if state["tick"] != current_time:
-            if random.random() < self.configuration["regime_switch_probability"]:
+            if random_value(self) < self.configuration["regime_switch_probability"]:
                 state["regime"] = self._draw_regime()
             state["tick"] = current_time
         return state["regime"]
@@ -158,7 +159,7 @@ class RegimeTraderAgent(Agent):
                     * min(float(cfg["fundamental_max_activity_multiplier"]), 1.0 + strength),
                 )
                 size_multiplier = min(float(cfg["fundamental_max_size_multiplier"]), 1.0 + strength)
-            if regime == 0 or random.random() >= activity:
+            if regime == 0 or random_value(self) >= activity:
                 continue
             position = self.position[asset_id]
             max_position = int(cfg["max_position"])
@@ -166,7 +167,7 @@ class RegimeTraderAgent(Agent):
             if capacity <= 0:
                 continue
             mean_volume = self.get_order_mean_volume(asset_id, fallback=float(cfg["mean_volume"]))
-            quantity = min(max(1, int(np.random.poisson(mean_volume * size_multiplier))), capacity)
+            quantity = min(max(1, int(poisson(self, mean_volume * size_multiplier))), capacity)
             opposing = (
                 market.order_book.get_best_ask()
                 if regime == BUY

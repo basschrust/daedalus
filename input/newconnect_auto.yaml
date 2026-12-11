@@ -15,7 +15,7 @@ agents:
       mean_volume: 150
       mean_spread: 0.7
       validity_period: 3
-      volume_fraction: 0.004
+      volume_fraction: 0.008
       use_historical_volatility: true
       historical_volatility_scale: 0.15
       volume_lookback: 20
@@ -38,7 +38,7 @@ agents:
       mean_volume: 200
       mean_spread: 1.5
       validity_period: 10
-      volume_fraction: 0.03
+      volume_fraction: 0.075
       historical_volatility_scale: 0.2
       max_price_deviation: 0.02
       volume_basis: notional
@@ -59,7 +59,7 @@ agents:
       mean_volume: 250
       mean_spread: 4.0
       validity_period: 20
-      volume_fraction: 0.003
+      volume_fraction: 0.006
       historical_volatility_scale: 0.15
       max_price_deviation: 0.02
       volume_basis: notional
@@ -79,7 +79,7 @@ agents:
     config:
       rebalance_by: time
       rebalance_period: 4
-      volume_fraction: 0.2
+      volume_fraction: 0.28
       historical_volatility_scale: 0.9
       max_price_deviation: 0.04
       K: 4
@@ -162,7 +162,7 @@ markets:
     symbol: 4MB.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '1.13'
+    reference_price: '1.12'
     currency: PLN
   7ft.wa:
     name: 7FT.WA
@@ -210,7 +210,7 @@ markets:
     symbol: AGP.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '3.10'
+    reference_price: '3.04'
     currency: PLN
   ain.wa:
     name: AIN.WA
@@ -242,7 +242,7 @@ markets:
     symbol: AOL.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '28.20'
+    reference_price: '29.40'
     currency: PLN
   apa.wa:
     name: APA.WA
@@ -250,7 +250,7 @@ markets:
     symbol: APA.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.77'
+    reference_price: '0.78'
     currency: PLN
   aps.wa:
     name: APS.WA
@@ -362,7 +362,7 @@ markets:
     symbol: BGD.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '18.70'
+    reference_price: '17.50'
     currency: PLN
   bhx.wa:
     name: BHX.WA
@@ -394,7 +394,7 @@ markets:
     symbol: BLT.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '17.70'
+    reference_price: '18.30'
     currency: PLN
   bpc.wa:
     name: BPC.WA
@@ -450,7 +450,7 @@ markets:
     symbol: BTC.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.27'
+    reference_price: '0.30'
     currency: PLN
   btf.wa:
     name: BTF.WA
@@ -482,7 +482,7 @@ markets:
     symbol: CCR.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '4.30'
+    reference_price: '3.90'
     currency: PLN
   ccs.wa:
     name: CCS.WA
@@ -506,7 +506,7 @@ markets:
     symbol: CFS.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '4.98'
+    reference_price: '4.80'
     currency: PLN
   cla.wa:
     name: CLA.WA
@@ -602,7 +602,7 @@ markets:
     symbol: DNS.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.89'
+    reference_price: '0.88'
     currency: PLN
   dpg.wa:
     name: DPG.WA
@@ -618,7 +618,7 @@ markets:
     symbol: DRF.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '1.10'
+    reference_price: '0.90'
     currency: PLN
   drg.wa:
     name: DRG.WA
@@ -714,7 +714,7 @@ markets:
     symbol: EGH.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '5.35'
+    reference_price: '5.45'
     currency: PLN
   egy.wa:
     name: EGY.WA
@@ -778,7 +778,7 @@ markets:
     symbol: EXA.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '3.00'
+    reference_price: '3.06'
     currency: PLN
   exc.wa:
     name: EXC.WA
@@ -794,7 +794,7 @@ markets:
     symbol: EXM.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '134.00'
+    reference_price: '106.00'
     currency: PLN
   far.wa:
     name: FAR.WA
@@ -802,7 +802,7 @@ markets:
     symbol: FAR.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '30.10'
+    reference_price: '29.60'
     currency: PLN
   fhd.wa:
     name: FHD.WA
@@ -810,7 +810,7 @@ markets:
     symbol: FHD.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '2.70'
+    reference_price: '2.86'
     currency: PLN
   fib.wa:
     name: FIB.WA
@@ -842,7 +842,7 @@ markets:
     symbol: FPO.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '2.40'
+    reference_price: '2.20'
     currency: PLN
   frb.wa:
     name: FRB.WA
@@ -850,7 +850,7 @@ markets:
     symbol: FRB.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '4.40'
+    reference_price: '4.20'
     currency: PLN
   frm.wa:
     name: FRM.WA
@@ -858,7 +858,7 @@ markets:
     symbol: FRM.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '7.72'
+    reference_price: '7.98'
     currency: PLN
   frw.wa:
     name: FRW.WA
@@ -874,7 +874,7 @@ markets:
     symbol: FVE.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.25'
+    reference_price: '0.23'
     currency: PLN
   gal.wa:
     name: GAL.WA
@@ -930,7 +930,7 @@ markets:
     symbol: GME.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '43.80'
+    reference_price: '42.00'
     currency: PLN
   gmv.wa:
     name: GMV.WA
@@ -970,7 +970,7 @@ markets:
     symbol: GRM.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '1.34'
+    reference_price: '1.24'
     currency: PLN
   grz.wa:
     name: GRZ.WA
@@ -1026,7 +1026,7 @@ markets:
     symbol: HPM.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '35.60'
+    reference_price: '32.00'
     currency: PLN
   hps.wa:
     name: HPS.WA
@@ -1042,7 +1042,7 @@ markets:
     symbol: HRC.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.91'
+    reference_price: '0.98'
     currency: PLN
   hrt.wa:
     name: HRT.WA
@@ -1074,7 +1074,7 @@ markets:
     symbol: ICD.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.92'
+    reference_price: '0.91'
     currency: PLN
   icg.wa:
     name: ICG.WA
@@ -1098,7 +1098,7 @@ markets:
     symbol: IFA.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '1.62'
+    reference_price: '1.51'
     currency: PLN
   ifl.wa:
     name: IFL.WA
@@ -1106,7 +1106,7 @@ markets:
     symbol: IFL.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '1.39'
+    reference_price: '1.40'
     currency: PLN
   igt.wa:
     name: IGT.WA
@@ -1138,7 +1138,7 @@ markets:
     symbol: INS.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '3.28'
+    reference_price: '3.30'
     currency: PLN
   int.wa:
     name: INT.WA
@@ -1170,7 +1170,7 @@ markets:
     symbol: IVE.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '1.66'
+    reference_price: '1.51'
     currency: PLN
   ivo.wa:
     name: IVO.WA
@@ -1210,7 +1210,7 @@ markets:
     symbol: K2P.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.67'
+    reference_price: '0.70'
     currency: PLN
   kbj.wa:
     name: KBJ.WA
@@ -1242,7 +1242,7 @@ markets:
     symbol: KLN.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '1.27'
+    reference_price: '1.39'
     currency: PLN
   kmb.wa:
     name: KMB.WA
@@ -1250,7 +1250,7 @@ markets:
     symbol: KMB.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.81'
+    reference_price: '0.76'
     currency: PLN
   kme.wa:
     name: KME.WA
@@ -1274,7 +1274,7 @@ markets:
     symbol: KPC.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.79'
+    reference_price: '0.70'
     currency: PLN
   kpi.wa:
     name: KPI.WA
@@ -1322,7 +1322,7 @@ markets:
     symbol: LFR.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '42.30'
+    reference_price: '38.00'
     currency: PLN
   lgt.wa:
     name: LGT.WA
@@ -1426,7 +1426,7 @@ markets:
     symbol: MDP.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.55'
+    reference_price: '0.65'
     currency: PLN
   mdt.wa:
     name: MDT.WA
@@ -1442,7 +1442,7 @@ markets:
     symbol: MER.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '1.14'
+    reference_price: '1.10'
     currency: PLN
   mfd.wa:
     name: MFD.WA
@@ -1458,7 +1458,7 @@ markets:
     symbol: MGS.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '2.00'
+    reference_price: '1.88'
     currency: PLN
   mid.wa:
     name: MID.WA
@@ -1506,7 +1506,7 @@ markets:
     symbol: MLT.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.33'
+    reference_price: '0.30'
     currency: PLN
   mmc.wa:
     name: MMC.WA
@@ -1514,7 +1514,7 @@ markets:
     symbol: MMC.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '6.10'
+    reference_price: '6.60'
     currency: PLN
   mms.wa:
     name: MMS.WA
@@ -1530,7 +1530,7 @@ markets:
     symbol: MND.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.58'
+    reference_price: '0.69'
     currency: PLN
   mns.wa:
     name: MNS.WA
@@ -1770,7 +1770,7 @@ markets:
     symbol: PIT.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.35'
+    reference_price: '0.27'
     currency: PLN
   pli.wa:
     name: PLI.WA
@@ -1850,7 +1850,7 @@ markets:
     symbol: PRS.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '6.10'
+    reference_price: '5.90'
     currency: PLN
   ptn.wa:
     name: PTN.WA
@@ -1874,7 +1874,7 @@ markets:
     symbol: QUB.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.85'
+    reference_price: '0.75'
     currency: PLN
   ray.wa:
     name: RAY.WA
@@ -1882,7 +1882,7 @@ markets:
     symbol: RAY.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '3.20'
+    reference_price: '3.22'
     currency: PLN
   rbs.wa:
     name: RBS.WA
@@ -1898,7 +1898,7 @@ markets:
     symbol: RCA.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '3.51'
+    reference_price: '3.39'
     currency: PLN
   rcw.wa:
     name: RCW.WA
@@ -1922,7 +1922,7 @@ markets:
     symbol: RKG.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '6.95'
+    reference_price: '7.60'
     currency: PLN
   rrh.wa:
     name: RRH.WA
@@ -2154,7 +2154,7 @@ markets:
     symbol: TGS.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.13'
+    reference_price: '0.14'
     currency: PLN
   thd.wa:
     name: THD.WA
@@ -2170,7 +2170,7 @@ markets:
     symbol: THS.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '12.60'
+    reference_price: '11.00'
     currency: PLN
   tlg.wa:
     name: TLG.WA
@@ -2186,7 +2186,7 @@ markets:
     symbol: TLO.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '13.00'
+    reference_price: '12.90'
     currency: PLN
   tls.wa:
     name: TLS.WA
@@ -2194,7 +2194,7 @@ markets:
     symbol: TLS.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '29.20'
+    reference_price: '28.00'
     currency: PLN
   tme.wa:
     name: TME.WA
@@ -2210,7 +2210,7 @@ markets:
     symbol: TMP.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.39'
+    reference_price: '0.40'
     currency: PLN
   tos.wa:
     name: TOS.WA
@@ -2250,7 +2250,7 @@ markets:
     symbol: UFG.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.59'
+    reference_price: '0.58'
     currency: PLN
   unv.wa:
     name: UNV.WA
@@ -2258,7 +2258,7 @@ markets:
     symbol: UNV.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '4.30'
+    reference_price: '4.94'
     currency: PLN
   vai.wa:
     name: VAI.WA
@@ -2330,7 +2330,7 @@ markets:
     symbol: VMX.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '12.90'
+    reference_price: '12.60'
     currency: PLN
   vrb.wa:
     name: VRB.WA
@@ -2346,7 +2346,7 @@ markets:
     symbol: WHH.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.14'
+    reference_price: '0.15'
     currency: PLN
   wli.wa:
     name: WLI.WA
@@ -2354,7 +2354,7 @@ markets:
     symbol: WLI.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.61'
+    reference_price: '0.62'
     currency: PLN
   wod.wa:
     name: WOD.WA
@@ -2394,7 +2394,7 @@ markets:
     symbol: YBS.WA
     instrument_class: stock
     market_type: continuous
-    reference_price: '0.19'
+    reference_price: '0.17'
     currency: PLN
   yos.wa:
     name: YOS.WA
@@ -2424,7 +2424,7 @@ historical_prices:
   enabled: true
   path: market_data/newconnect_auto.ohlcv.csv
   lookback_sessions: 252
-  cutoff_date: '2026-12-04'
+  cutoff_date: '2026-12-09'
   allow_short_history:
   - 4MB.WA
   - 7FT.WA
@@ -2709,4 +2709,4 @@ historical_prices:
   - YOS.WA
   - ZEN.WA
   - ZRX.WA
-start_date: '2026-12-05'
+start_date: '2026-12-10'

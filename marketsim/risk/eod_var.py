@@ -20,6 +20,7 @@ import numpy as np
 
 from marketsim.market.valuation_libs.BlackScholes import BSCall, BSPut
 from marketsim.risk.shared_montecarlo import SharedGaussianPaths
+from marketsim.utils.seed import derive_seed
 
 if TYPE_CHECKING:
     from marketsim.agent.agent import Agent
@@ -426,7 +427,18 @@ def write_eod_var(
     simulator: Simulator, day: int, calibration: DailyRiskCalibration, config: dict
 ) -> None:
     """Persist three method tables using exactly the same calibrated daily ID."""
-    engine = EodVaR(calibration, config, greeks_config=simulator.risk_greeks)
+    # Vary the inner VaR Monte Carlo stream with the outer simulation seed.
+    # The configured montecarlo_seed is a stable domain-specific salt.
+    stream_seed = derive_seed(
+        getattr(simulator, "seed", 67),
+        "risk_var_montecarlo",
+        int(config.get("montecarlo_seed", 67)),
+    )
+    engine = EodVaR(
+        calibration,
+        {**config, "montecarlo_seed": stream_seed},
+        greeks_config=simulator.risk_greeks,
+    )
     rows: dict[str, list[dict]] = {"parametric": [], "historical": [], "montecarlo": []}
     for agent in simulator.agents.values():
         agent_rows = engine.rows_for_agent(agent, day)

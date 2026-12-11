@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import pandas as pd
@@ -11,12 +12,17 @@ from marketsim.market.price import Price
 from marketsim.plot.candle import plot_candlestick_derivative
 
 if TYPE_CHECKING:
-    from database.connectors.duckdb_storage import Repository
-
-    from marketsim.fourheap import MatchedOrder
+    from marketsim.database.connectors.duckdb_storage import Repository
+    from marketsim.market.fourheap import MatchedOrder
 
 
 class Future(Security):
+    # The rate is a first-stage, continuously compounded annual PLN funding
+    # assumption. A dated rate curve from Ikaros can replace this attribute
+    # when the underlying source and its as-of semantics are available.
+    DEFAULT_FINANCING_RATE = 0.05
+    TRADING_DAYS_PER_YEAR = 252
+
     def __init__(
         self,
         *,
@@ -37,6 +43,7 @@ class Future(Security):
         self.expiration = expiration
         self.multiplier = multiplier
         self.margin_rate = margin_rate
+        self.financing_rate = self.DEFAULT_FINANCING_RATE
 
         super().__init__(
             market_type=market_type,
@@ -65,9 +72,16 @@ class Future(Security):
             matched_order=matched_order,
         )
 
-    def fill_theoretical_value(self):
+    def fill_theoretical_value(self, *, valuation_day: int | None = None):
+        # Preserve the intraday mark of the underlying index when available.
+        # Carry and forecast dividends are applied to each observed index mark.
+        underlying_ticks = getattr(self.underlying, "traded_prices", {})
         for t in self.traded_prices:
-            self.traded_prices[t]["theoretical"] = self.underlying.traded_prices[t]["close"]
+            observed = underlying_ticks.get(t, {}).get("close")
+            self.traded_prices[t]["theoretical"] = self.calculate_theoretical_value(
+                spot_override=float(observed) if observed is not None else None,
+                day_override=valuation_day,
+            )
 
     def plot_history(self, traded_prices: dict):
         traded_prices_float = {
@@ -90,8 +104,7 @@ class Future(Security):
             super().sod()
 
             if self.eod_status == "open":
-                theoretical_price = self.underlying.last_traded_price
-                # TODO: adjust for dividends and financing
+                theoretical_price = self.calculate_theoretical_value()
                 self.traded_prices = {
                     0: {
                         "open": Price(theoretical_price),
@@ -112,7 +125,9 @@ class Future(Security):
             self.exercise()
             super().eod()
 
-            self.fill_theoretical_value()
+            # Security.eod advances current_day before this method returns.
+            # Persist marks at the session just closed, not tomorrow's tenor.
+            self.fill_theoretical_value(valuation_day=self.current_day - 1)
             self.traded_prices_df = (
                 pd.DataFrame.from_dict(self.traded_prices, orient="index")
                 .rename_axis("time_tick")
@@ -127,7 +142,6 @@ class Future(Security):
             self.logger.info(f"Traded_prices_df: {self.traded_prices_df.head()}")
             self.repository.save_traded_prices(self.traded_prices_df)
 
-            # eod_prices
             eod_prices_df = pd.DataFrame(
                 [
                     {
@@ -142,7 +156,9 @@ class Future(Security):
                         "volume": self.traded_prices_df["volume"].sum(),
                         "asset_id": self.asset_id,
                         "day": self.current_day - 1,
-                        "theoretical": self.calculate_theoretical_value(),
+                        "theoretical": self.calculate_theoretical_value(
+                            day_override=self.current_day - 1
+                        ),
                     }
                 ]
             )
@@ -160,7 +176,6 @@ class Future(Security):
             self.logger.info("Final settlement day!")
             # TODO: calculate final settlement
             self.status = "expired"
-            # for all agents that had open positions make final settlement, give them cash back :)
             for agent_id, agent in self.agents.items():
                 agent.settle(self)
         else:
@@ -168,8 +183,6 @@ class Future(Security):
 
     def get_theoretical_history(self) -> pd.Series:
         parts = []
-
-        # Historical phase: official WIG20 index closes.
         historical = self.underlying.historical_ohlcv
 
         if historical is not None and not historical.empty:
@@ -177,7 +190,6 @@ class Future(Security):
             series.index = pd.to_datetime(series.index).normalize()
             parts.append(series.astype(float))
 
-        # Simulated phase: theoretical values already persisted for futures.
         if self.simulation_dates is not None:
             eod = self.repository.get_eod_prices(asset_id=self.asset_id)
 
@@ -186,9 +198,7 @@ class Future(Security):
                     raise ValueError(f"Missing theoretical EoD prices for {self.name}")
 
                 dates = pd.DatetimeIndex(pd.to_datetime(self.simulation_dates)).normalize()
-
                 day_numbers = eod["day"].astype(int).to_numpy()
-
                 if (day_numbers < 0).any() or (day_numbers >= len(dates)).any():
                     raise ValueError("Invalid futures EoD day numbers")
 
@@ -197,17 +207,90 @@ class Future(Security):
                     index=dates.take(day_numbers),
                     name="theoretical",
                 )
-
                 parts.append(series)
 
         if not parts:
             return pd.Series(dtype=float)
-
         return pd.concat(parts).sort_index()
 
-    def calculate_theoretical_value(self) -> Price:
-        """Simplified futures fair value, excluding carry and dividends."""
-        if self.underlying.instrument_class == "index":
-            return Price(self.underlying.calculate_value())
+    def _expected_dividend_points(self, *, current_day: int, expiry: int, rate: float) -> float:
+        """Present value of known *future* WIG20 ex-dividend point deductions.
 
-        return Price(self.underlying.last_traded_price)
+        A component may optionally carry ``expected_dividends`` as an iterable
+        of (simulation_ex_day, cash_dividend_per_share) pairs. The index's
+        existing valuation coefficients convert a share's dividend into index
+        points; dividends on/after expiry or already ex-dividend are excluded.
+        No dividend forecast is fabricated when Ikaros has none.
+        """
+        index = self.underlying
+        if getattr(index, "instrument_class", None) != "index":
+            return 0.0
+        components = getattr(index, "components", None)
+        if not components:
+            return 0.0
+        total_weight = sum(float(item["weight"]) for item in components.values())
+        if total_weight <= 0:
+            raise ValueError("Invalid index component weights")
+        pv = 0.0
+        for component in components.values():
+            events = component.get("expected_dividends", ())
+            if not events:
+                continue
+            weight = float(component["weight"])
+            if not math.isfinite(weight) or weight <= 0:
+                raise ValueError("Invalid index component weight")
+            if getattr(index, "base_index_level", None) is not None:
+                base_price = float(component["base_price"])
+                if not math.isfinite(base_price) or base_price <= 0:
+                    raise ValueError("Invalid index component base price")
+                coefficient = float(index.base_index_level) * weight / (base_price * total_weight)
+            else:
+                coefficient = weight
+            for ex_day, cash_per_share in events:
+                ex_day = int(ex_day)
+                cash_per_share = float(cash_per_share)
+                if not math.isfinite(cash_per_share) or cash_per_share < 0:
+                    raise ValueError("Invalid expected dividend")
+                if current_day <= ex_day < expiry:
+                    pv += (
+                        coefficient
+                        * cash_per_share
+                        * math.exp(-rate * (ex_day - current_day) / self.TRADING_DAYS_PER_YEAR)
+                    )
+        return pv
+
+    def calculate_theoretical_value(
+        self, *, spot_override: float | None = None, day_override: int | None = None
+    ) -> Price:
+        """Continuous-carry fair value for a price-return index future.
+
+        F = (S - PV(expected cash dividends in index points)) * exp(r*T).
+        Futures expiry is measured in trading sessions (252/year). With no
+        configured forecasts, the dividend adjustment is conservatively zero.
+        """
+        spot = (
+            float(spot_override)
+            if spot_override is not None
+            else float(self.underlying.calculate_value())
+            if self.underlying.instrument_class == "index"
+            else float(self.underlying.last_traded_price)
+        )
+        # Preserve simple isolated legacy callers that create an uninitialized
+        # Future just to test its underlying price reference.
+        if not hasattr(self, "expiration"):
+            return Price(spot)
+        current_day = int(getattr(self, "current_day", 0) if day_override is None else day_override)
+        expiry = int(self.expiration)
+        remaining = max(0, expiry - current_day)
+        rate = float(getattr(self, "financing_rate", self.DEFAULT_FINANCING_RATE))
+        if not math.isfinite(rate):
+            raise ValueError("Financing rate must be finite")
+        if not math.isfinite(spot) or spot <= 0:
+            raise ValueError("Futures underlying valuation must be positive and finite")
+        pv_dividends = self._expected_dividend_points(
+            current_day=current_day, expiry=expiry, rate=rate
+        )
+        prepaid = spot - pv_dividends
+        if prepaid <= 0:
+            raise ValueError("Expected dividends exceed underlying index value")
+        return Price(prepaid * math.exp(rate * remaining / self.TRADING_DAYS_PER_YEAR))

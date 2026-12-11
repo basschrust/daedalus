@@ -32,15 +32,18 @@ def load(repo, rule_set="GPW_EQUITY", band="1", as_of=date(2026, 12, 7)):
 def test_first_run_bootstrap_and_idempotency(repository, tmp_path):
     ensure_price_rule_tables(repository)
     assert (
-        repository.connection.execute("SELECT COUNT(*) FROM price_rule_ranges").fetchone()[0] == 19
+        repository.connection.execute("SELECT COUNT(*) FROM market_price_rule_ranges").fetchone()[0]
+        == 19
     )
     assert (
-        repository.connection.execute("SELECT COUNT(*) FROM price_rule_ticks").fetchone()[0] == 114
+        repository.connection.execute("SELECT COUNT(*) FROM market_price_rule_ticks").fetchone()[0]
+        == 114
     )
     repository._price_rule_tables_ready = False
     ensure_price_rule_tables(repository, reference_dir=tmp_path / "not_present")
     assert (
-        repository.connection.execute("SELECT COUNT(*) FROM price_rule_ticks").fetchone()[0] == 114
+        repository.connection.execute("SELECT COUNT(*) FROM market_price_rule_ticks").fetchone()[0]
+        == 114
     )
 
 
@@ -65,18 +68,20 @@ def test_unchanged_gpw_seed_values(repository, band, price, expected):
 def test_rule_version_lookup_is_dated(repository):
     ensure_price_rule_tables(repository)
     db = repository.connection
-    db.execute("UPDATE price_rule_ranges SET valid_to='2027-01-01' WHERE rule_set='GPW_EQUITY'")
     db.execute(
-        "INSERT INTO price_rule_ranges SELECT 'GPW_EQUITY_2027', rule_set, "
+        "UPDATE market_price_rule_ranges SET valid_to='2027-01-01' WHERE rule_set='GPW_EQUITY'"
+    )
+    db.execute(
+        "INSERT INTO market_price_rule_ranges SELECT 'GPW_EQUITY_2027', rule_set, "
         "'2027-01-01', NULL, range_id, price_from, price_to "
-        "FROM price_rule_ranges WHERE schedule_id='GPW_EQUITY_2025_04_01'"
+        "FROM market_price_rule_ranges WHERE schedule_id='GPW_EQUITY_2025_04_01'"
     )
     db.execute(
-        "INSERT INTO price_rule_ticks SELECT 'GPW_EQUITY_2027', range_id, band, tick_size "
-        "FROM price_rule_ticks WHERE schedule_id='GPW_EQUITY_2025_04_01'"
+        "INSERT INTO market_price_rule_ticks SELECT 'GPW_EQUITY_2027', range_id, band, tick_size "
+        "FROM market_price_rule_ticks WHERE schedule_id='GPW_EQUITY_2025_04_01'"
     )
     db.execute(
-        "UPDATE price_rule_ticks SET tick_size='0.25' "
+        "UPDATE market_price_rule_ticks SET tick_size='0.25' "
         "WHERE schedule_id='GPW_EQUITY_2027' AND range_id=10 AND band='1'"
     )
     assert tick_for_price(price="50", schedule=load(repository)) == Decimal("0.50")
@@ -89,10 +94,12 @@ def test_other_instrument_type_is_not_forced_into_gpw_ranges(repository):
     ensure_price_rule_tables(repository)
     db = repository.connection
     db.execute(
-        "INSERT INTO price_rule_ranges VALUES "
+        "INSERT INTO market_price_rule_ranges VALUES "
         "('SYNTHETIC_2026', 'SYNTHETIC', '2026-01-01', NULL, 1, '0', NULL)"
     )
-    db.execute("INSERT INTO price_rule_ticks VALUES ('SYNTHETIC_2026', 1, 'DEFAULT', '0.125')")
+    db.execute(
+        "INSERT INTO market_price_rule_ticks VALUES ('SYNTHETIC_2026', 1, 'DEFAULT', '0.125')"
+    )
     assert load(repository, rule_set="SYNTHETIC", band="DEFAULT") == (
         (Decimal("0"), None, Decimal("0.125")),
     )
@@ -112,17 +119,17 @@ def test_overlapping_versions_rejected_at_lookup(repository):
     ensure_price_rule_tables(repository)
     db = repository.connection
     db.execute(
-        "INSERT INTO price_rule_ranges SELECT 'BAD_OVERLAP', rule_set, "
+        "INSERT INTO market_price_rule_ranges SELECT 'BAD_OVERLAP', rule_set, "
         "'2026-01-01', NULL, range_id, price_from, price_to "
-        "FROM price_rule_ranges WHERE schedule_id='GPW_EQUITY_2025_04_01'"
+        "FROM market_price_rule_ranges WHERE schedule_id='GPW_EQUITY_2025_04_01'"
     )
     with pytest.raises(ValueError, match="Expected one"):
         load(repository)
 
 
 def test_missing_part_of_catalog_not_silently_seeded(repository):
-    repository.connection.execute("CREATE TABLE price_rule_ranges (schedule_id VARCHAR)")
-    repository.connection.execute("INSERT INTO price_rule_ranges VALUES ('EXISTING')")
+    repository.connection.execute("CREATE TABLE market_price_rule_ranges (schedule_id VARCHAR)")
+    repository.connection.execute("INSERT INTO market_price_rule_ranges VALUES ('EXISTING')")
     with pytest.raises(ValueError, match="Incomplete price-rule catalog"):
         ensure_price_rule_tables(repository)
 
@@ -187,7 +194,7 @@ def test_snowflake_placeholder_path_uses_generic_schema():
     try:
         repo = SimpleNamespace(connection=_SnowflakeConnection(real), schema="SIMULATION_RUN")
         assert tick_for_price(price="50", schedule=load(repo, "GPW_EQUITY", "1")) == Decimal("0.5")
-        assert real.execute("SELECT COUNT(*) FROM price_rule_ranges").fetchone()[0] == 19
+        assert real.execute("SELECT COUNT(*) FROM market_price_rule_ranges").fetchone()[0] == 19
     finally:
         real.close()
 
@@ -196,15 +203,15 @@ def test_generic_schedule_can_store_negative_price_intervals(repository):
     ensure_price_rule_tables(repository)
     db = repository.connection
     db.execute(
-        "INSERT INTO price_rule_ranges VALUES "
+        "INSERT INTO market_price_rule_ranges VALUES "
         "('SIGNED_1', 'SIGNED_QUOTE', '2026-01-01', NULL, 1, '-100', '0')"
     )
     db.execute(
-        "INSERT INTO price_rule_ranges VALUES "
+        "INSERT INTO market_price_rule_ranges VALUES "
         "('SIGNED_1', 'SIGNED_QUOTE', '2026-01-01', NULL, 2, '0', NULL)"
     )
-    db.execute("INSERT INTO price_rule_ticks VALUES ('SIGNED_1', 1, 'DEFAULT', '0.01')")
-    db.execute("INSERT INTO price_rule_ticks VALUES ('SIGNED_1', 2, 'DEFAULT', '0.05')")
+    db.execute("INSERT INTO market_price_rule_ticks VALUES ('SIGNED_1', 1, 'DEFAULT', '0.01')")
+    db.execute("INSERT INTO market_price_rule_ticks VALUES ('SIGNED_1', 2, 'DEFAULT', '0.05')")
     rows = load(repository, "SIGNED_QUOTE", "DEFAULT")
     assert tick_for_price(price="-5", schedule=rows) == Decimal("0.01")
     assert tick_for_price(price="0", schedule=rows) == Decimal("0.05")

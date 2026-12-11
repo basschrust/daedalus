@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import math
-import random
+import random  # noqa: F401 - legacy test patch target
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import numpy as np
+import numpy as np  # noqa: F401 - legacy test patch target
 import pandas as pd
 
 from marketsim.agent.agent import Agent
+from marketsim.agent.rng import poisson, random_value
 from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
@@ -108,7 +109,7 @@ class MomentumAgent(Agent):
                 # TODO: it just should check whether the instrument is tradable
                 continue
 
-            if random.random() >= self.lam:
+            if random_value(self) >= self.lam:
                 continue
 
             current_price = float(market.last_traded_price)
@@ -159,7 +160,7 @@ class MomentumAgent(Agent):
             )
 
             quantity = min(
-                max(1, int(np.random.poisson(mean_volume))),
+                max(1, int(poisson(self, mean_volume))),
                 capacity,
             )
 

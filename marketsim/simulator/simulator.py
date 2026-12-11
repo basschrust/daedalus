@@ -5,6 +5,7 @@ import random
 from datetime import date
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from loguru import logger
 
@@ -32,13 +33,20 @@ from marketsim.market.volume_regime import VolumeRegime
 from marketsim.plot.execution_volumes import plot_execution_volumes_by_asset
 from marketsim.plot.group_flows import plot_group_flows
 from marketsim.risk.eod_greeks import write_eod_greeks
+from marketsim.utils.id_generator import (
+    initialize_simulation_ids,
+    simulation_ids,
+)
+from marketsim.utils.seed import derive_seed
 
 
 class Simulator:
+    @initialize_simulation_ids
     def __init__(
         self,
         *,
         sim_time: int,
+        seed: int = 67,
         days: int = 1,
         lam: float = 0.1,
         mean: float = 100.0,
@@ -77,6 +85,7 @@ class Simulator:
         self.historical_ohlcv_by_symbol = historical_ohlcv_by_symbol or {}
         self.simulation_dates = simulation_dates
 
+        self.seed = seed
         self.sim_time = sim_time  # steps per day
         self.days = days
         self.lam = lam  # lambda (activity factor)
@@ -112,7 +121,7 @@ class Simulator:
 
         self.market_knowledge_by_asset = {}
         self.volume_regime = VolumeRegime(
-            seed=67,
+            seed=derive_seed(self.seed, "volume_regime", "shared"),
             market_sigma=0.55,
             stock_sigma=0.30,
         )
@@ -350,6 +359,7 @@ class Simulator:
 
     #########################  __init__ ends here   ###################
 
+    @simulation_ids
     def add_agent_group(
         self, *, agent_group: dict, markets: list[Security], group_name: str
     ) -> None:
@@ -521,6 +531,7 @@ class Simulator:
                 )
                 self.add_agents([agent])
 
+    @simulation_ids
     def create_agents(self, *, agent_group: dict, group_name: str) -> None:
         if agent_group["agent_class"] == "IndexFuturesArbitrageAgent":
             futures = [
@@ -574,12 +585,22 @@ class Simulator:
             group_name=group_name,
         )
 
+    @simulation_ids
     def add_agents(self, agents: list[Agent]) -> None:
         for agent in agents:
             self.logger.info(f"Adding agent {str(agent)} to the simulation")
             agent.fx_rate_provider = self.fx_rate_provider
             agent.sim_time = self.sim_time
             agent.volume_regime = self.volume_regime
+            # Agent-local generator: no dependence on execution order of peers.
+            agent.rng = np.random.default_rng(derive_seed(self.seed, "agent", agent.agent_id))
+            # Marginal private values share the agent's one generator.
+            for private_values in (
+                getattr(agent, "pv", None),
+                getattr(agent, "private_values", None),
+            ):
+                if private_values is not None and hasattr(private_values, "rng"):
+                    private_values.rng = agent.rng
 
             for asset_id in agent.markets:
                 historical = self.market_knowledge_by_asset.get(asset_id)
@@ -608,7 +629,12 @@ class Simulator:
             ) in agent.markets.items():  # TODO: this will serve the multimarket agents soon
                 market.add_agents([agent])  # TODO: check performance
 
+    @simulation_ids
     def step(self) -> None:
+        # Keep the audit clock aligned with the agents, which act before market.step().
+        for market in self.markets.values():
+            if hasattr(market, "_record_order_audit"):
+                market._order_audit_tick = self.current_time
         # TODO: changing the architecture - first agents, then markets
         for agent_id, agent in self.agents.items():
             agent.take_action(current_time=self.current_time)  #
@@ -660,6 +686,7 @@ class Simulator:
 
         self.current_time += 1
 
+    @simulation_ids
     def end_sim(self) -> None:
         """End the simulation and print summary"""
         self.logger.info(f"\n\nSimulation ended. time: {self.current_time}")
@@ -738,6 +765,7 @@ class Simulator:
 
             self.last_progress = percentage
 
+    @simulation_ids
     def sod(self, day: int):
         self.logger.info(f"\nStarting Start-of-Day procedure day: {day} ...")
 
@@ -751,12 +779,20 @@ class Simulator:
 
         for market_key, market in self.markets.items():
             market.sod()
+            # Security.sod() creates a fresh EventQueue. Give each market/day
+            # its own scenario-derived shuffle stream, independent of global
+            # random state and the order in which queues were instantiated.
+            queue = getattr(market, "event_queue", None)
+            if queue is not None and hasattr(queue, "rand"):
+                identity = getattr(market, "short_name", None) or str(market_key)
+                queue.rand.seed(derive_seed(self.seed, "event_queue", f"{identity}:{day}"))
 
         for agent_id, agent in self.agents.items():
             agent.sod()
 
         self.logger.info(f"\nStart-of-Day day: {day} procedure completed.")
 
+    @simulation_ids
     def eod(self, day: int):
         self.logger.info(f"\nStarting End-of-Day procedure day: {day} ...")
 
@@ -782,6 +818,7 @@ class Simulator:
 
         self.logger.info(f"\nEnd-of-Day day: {day} procedure completed.")
 
+    @simulation_ids
     def run(self) -> None:
         terminal.write("\nStarting simulation...\n")
 

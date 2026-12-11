@@ -118,7 +118,7 @@ TABLES: dict[str, dict[str, str]] = {
         excluded_exposure="FLOAT",
         calibration_id="VARCHAR",
     ),
-    "securities": dict(
+    "securities_definition": dict(
         asset_id="NUMBER(38,0)",
         instrument_class="VARCHAR",
         market_type="VARCHAR",
@@ -128,14 +128,14 @@ TABLES: dict[str, dict[str, str]] = {
         reference_price="FLOAT",
         currency="VARCHAR",
     ),
-    "indices": dict(index_id="NUMBER(38,0)", name="VARCHAR", short_name="VARCHAR"),
-    "index_components": dict(
+    "securities_indices": dict(index_id="NUMBER(38,0)", name="VARCHAR", short_name="VARCHAR"),
+    "securities_index_components": dict(
         index_id="NUMBER(38,0)",
         asset_id="NUMBER(38,0)",
         weight="FLOAT",
         valuation_coefficient="FLOAT",
     ),
-    "futures": dict(
+    "securities_futures": dict(
         contract_id="NUMBER(38,0)",
         underlying_type="VARCHAR",
         underlying_id="NUMBER(38,0)",
@@ -145,14 +145,14 @@ TABLES: dict[str, dict[str, str]] = {
         name="VARCHAR",
         short_name="VARCHAR",
     ),
-    "options": dict(
+    "securities_options": dict(
         asset_id="NUMBER(38,0)",
         underlying_id="NUMBER(38,0)",
         configuration="VARCHAR",
         expiration_day="NUMBER(38,0)",
         strike="FLOAT",
     ),
-    "agents": dict(
+    "agent_definitions": dict(
         agent_id="NUMBER(38,0)", name="VARCHAR", group_name="VARCHAR", configuration="VARCHAR"
     ),
     "agent_position_history": dict(
@@ -221,7 +221,7 @@ TABLES: dict[str, dict[str, str]] = {
     "eod_agent_cash": dict(
         day="NUMBER(38,0)", agent_id="NUMBER(38,0)", cash="FLOAT", currency="VARCHAR"
     ),
-    "traded_prices": dict(
+    "market_prices": dict(
         day="NUMBER(38,0)",
         time_tick="NUMBER(38,0)",
         asset_id="NUMBER(38,0)",
@@ -242,7 +242,7 @@ TABLES: dict[str, dict[str, str]] = {
         volume="FLOAT",
         theoretical="FLOAT",
     ),
-    "index_values": dict(
+    "market_index_values": dict(
         day="NUMBER(38,0)",
         time_tick="NUMBER(38,0)",
         index_id="NUMBER(38,0)",
@@ -259,7 +259,7 @@ TABLES: dict[str, dict[str, str]] = {
         low="FLOAT",
         close="FLOAT",
     ),
-    "future_rates": dict(
+    "market_future_rates": dict(
         contract_id="NUMBER(38,0)",
         day="NUMBER(38,0)",
         time_tick="NUMBER(38,0)",
@@ -282,7 +282,7 @@ TABLES: dict[str, dict[str, str]] = {
         lop="NUMBER(38,0)",
         theoretical="FLOAT",
     ),
-    "orders": dict(
+    "market_orders": dict(
         day="NUMBER(38,0)",
         price="FLOAT",
         order_type="NUMBER(38,0)",
@@ -296,8 +296,12 @@ TABLES: dict[str, dict[str, str]] = {
         parent_id="NUMBER(38,0)",
         matched_with="NUMBER(38,0)",
         valid_until="NUMBER(38,0)",
+        status="VARCHAR",
+        cancel_reason="VARCHAR",
+        cancel_time="NUMBER(38,0)",
+        executed_quantity="NUMBER(38,0)",
     ),
-    "trades": dict(
+    "market_trades": dict(
         day="NUMBER(38,0)",
         asset_id="NUMBER(38,0)",
         agent_id="NUMBER(38,0)",
@@ -311,7 +315,7 @@ TABLES: dict[str, dict[str, str]] = {
         cash="FLOAT",
         phase="VARCHAR",
     ),
-    "option_expiration": dict(
+    "market_option_expiration": dict(
         day="NUMBER(38,0)", asset_id="NUMBER(38,0)", exercise_price="FLOAT", premium="FLOAT"
     ),
     "l1_group_flows": dict(
@@ -496,7 +500,7 @@ class SnowflakeRepository:
 
     def save_security(self, security: Security) -> None:
         self._insert_one(
-            "securities",
+            "securities_definition",
             dict(
                 asset_id=security.asset_id,
                 instrument_class=security.instrument_class,
@@ -510,15 +514,16 @@ class SnowflakeRepository:
 
     def save_index(self, index: Index) -> None:
         self._insert_one(
-            "indices", dict(index_id=index.index_id, name=index.name, short_name=index.short_name)
+            "securities_indices",
+            dict(index_id=index.index_id, name=index.name, short_name=index.short_name),
         )
 
     def save_index_components(self, components_df: pd.DataFrame) -> None:
-        self._insert_frame("index_components", components_df)
+        self._insert_frame("securities_index_components", components_df)
 
     def save_future(self, future: Future) -> None:
         self._insert_one(
-            "futures",
+            "securities_futures",
             dict(
                 contract_id=future.asset_id,
                 underlying_type="index",
@@ -531,10 +536,10 @@ class SnowflakeRepository:
         )
 
     # def save_agent(self, agent: Agent) -> None:
-    # self._insert_one("agents", dict(agent_id=agent.agent_id, name=agent.name, group_name=agent.group, configuration=agent.configuration))
+    # self._insert_one("agent_definitions", dict(agent_id=agent.agent_id, name=agent.name, group_name=agent.group, configuration=agent.configuration))
     def save_agent(self, agent: Agent) -> None:
         self._insert_one(
-            table="agents",
+            table="agent_definitions",
             values=dict(
                 agent_id=agent.agent_id,
                 name=agent.name,
@@ -582,19 +587,19 @@ class SnowflakeRepository:
         self._insert_frame("eod_agent_cash", eod_cash_df)
 
     def save_traded_prices(self, traded_prices_df: pd.DataFrame) -> None:
-        self._insert_frame("traded_prices", traded_prices_df)
+        self._insert_frame("market_prices", traded_prices_df)
 
     def save_eod_prices(self, eod_prices_df: pd.DataFrame) -> None:
         self._insert_frame("eod_prices", eod_prices_df)
 
     def save_orders(self, orders_df: pd.DataFrame) -> None:
-        self._insert_frame("orders", orders_df)
+        self._insert_frame("market_orders", orders_df)
 
     def save_trades(self, trades_df: pd.DataFrame) -> None:
-        self._insert_frame("trades", trades_df)
+        self._insert_frame("market_trades", trades_df)
 
     def save_option_expiration(self, option_expiration_df: pd.DataFrame) -> None:
-        self._insert_frame("option_expiration", option_expiration_df)
+        self._insert_frame("market_option_expiration", option_expiration_df)
 
     def get_eod_positions(self, agent_id: int) -> pd.DataFrame:
         return self._read(
@@ -720,14 +725,14 @@ class SnowflakeRepository:
     def calculate_index_values(self, day: int) -> None:
         self._execute(
             """
-            INSERT INTO INDEX_VALUES (DAY, TIME_TICK, INDEX_ID, OPEN, HIGH, LOW, CLOSE)
+            INSERT INTO MARKET_INDEX_VALUES (DAY, TIME_TICK, INDEX_ID, OPEN, HIGH, LOW, CLOSE)
             SELECT TP.DAY, TP.TIME_TICK, IC.INDEX_ID,
                    SUM(IC.VALUATION_COEFFICIENT * TP.OPEN),
                    SUM(IC.VALUATION_COEFFICIENT * TP.CLOSE),
                    SUM(IC.VALUATION_COEFFICIENT * TP.CLOSE),
                    SUM(IC.VALUATION_COEFFICIENT * TP.CLOSE)
-            FROM INDEX_COMPONENTS IC
-            JOIN TRADED_PRICES TP ON IC.ASSET_ID = TP.ASSET_ID
+            FROM SECURITIES_INDEX_COMPONENTS IC
+            JOIN MARKET_PRICES TP ON IC.ASSET_ID = TP.ASSET_ID
             WHERE TP.DAY = %s
             GROUP BY TP.DAY, TP.TIME_TICK, IC.INDEX_ID
         """,
@@ -742,7 +747,7 @@ class SnowflakeRepository:
                    MIN_BY(OPEN, TIME_TICK),
                    MAX(CLOSE), MIN(CLOSE),
                    MAX_BY(CLOSE, TIME_TICK)
-            FROM INDEX_VALUES
+            FROM MARKET_INDEX_VALUES
             WHERE DAY = %s
             GROUP BY DAY, INDEX_ID
         """,

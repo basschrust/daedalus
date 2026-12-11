@@ -110,7 +110,7 @@ class PerformanceStore:
         if day in self._benchmark_cache:
             return self._benchmark_cache[day]
         sql = (
-            "SELECT idx.index_id, v.close FROM indices idx "
+            "SELECT idx.index_id, v.close FROM securities_indices idx "
             "JOIN eod_index_values v ON v.index_id = idx.index_id "
             f"WHERE v.day = {self.placeholder} "
             "AND (UPPER(idx.name) = 'WIG20' OR UPPER(idx.short_name) = 'WIG20') "

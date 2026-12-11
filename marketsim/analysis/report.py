@@ -151,6 +151,17 @@ class MarketRealismReport:
                 frame = getattr(market, "traded_prices_df", None)
                 if frame is None or frame.empty:
                     continue
+                # Expired derivatives retain their last traded_prices_df, but
+                # have no new EoD executions. Never reuse that old candle for
+                # later days; otherwise a 55-day report repeats expiry-day
+                # volume, artificially fabricating executions and volatility.
+                # Production EoD frames carry the simulation day. Preserve
+                # legacy lightweight fixtures that omit the day column.
+                if "day" in frame.columns:
+                    rows = frame.loc[frame["day"] == day]
+                    if rows.empty:
+                        continue
+                    frame = rows
                 observation = daily_ohlcv(frame, session_date)
             self.observations.setdefault(symbol, []).append(observation)
 
@@ -269,9 +280,11 @@ class MarketRealismReport:
             columns=["symbol", "instrument_class", "volume_basis", *SCORECARD_COLUMNS[1:]],
         ).to_csv(output_dir / "market_realism_scorecard.csv", index=False)
         pd.DataFrame(
-            controls, columns=["symbol", "instrument_class", *SCORECARD_COLUMNS[1:]]
+            controls,
+            columns=["symbol", "instrument_class", *SCORECARD_COLUMNS[1:]],
         ).to_csv(output_dir / "market_realism_historical_control.csv", index=False)
         pd.DataFrame(
-            relatives, columns=["symbol", "instrument_class", *SCORECARD_COLUMNS[3:]]
+            relatives,
+            columns=["symbol", "instrument_class", *SCORECARD_COLUMNS[3:]],
         ).to_csv(output_dir / "market_realism_relative_scorecard.csv", index=False)
         return report

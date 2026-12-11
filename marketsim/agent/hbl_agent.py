@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import random
+import random  # noqa: F401 - legacy test patch target
 import sys
 from pathlib import Path
 from time import perf_counter
@@ -10,6 +10,7 @@ import numpy as np
 import scipy as sp
 
 from marketsim.agent.agent import Agent
+from marketsim.agent.rng import choice, random_value
 from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
@@ -832,10 +833,7 @@ class HBLAgent(Agent):
         """
         try:
             for asset_id, market in self.markets.items():
-                random.seed(
-                    current_time + seed
-                )  # TODO: AK why not save it somehow to recreate specific scenarios?
-                side = random.choice([BUY, SELL])  # TODO: why random?
+                side = choice(self, [BUY, SELL])  # TODO: why random?
                 # TODO: estimate = self.estimate_fundamental(current_time=current_time) # AK: last trade?
                 estimate = market.last_traded_price
                 spread = self.shade[1] - self.shade[0]
@@ -870,7 +868,7 @@ class HBLAgent(Agent):
                 else:
                     # ZI Agent # AK - if there is not enough trades to fill the L memory then behavior the same as ZI
                     # AK - but we have changed their behavior already - so let's reuse, and rely on last traded price
-                    valuation_offset = spread * random.random() + self.shade[0]
+                    valuation_offset = spread * random_value(self) + self.shade[0]
                     if side == BUY:
                         price = estimate + Price(
                             self.pv.value_for_exchange(self.position, BUY) - valuation_offset

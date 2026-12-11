@@ -21,7 +21,7 @@ def load_agent_daily_trade_value(*, repository, agent_id: int) -> pd.DataFrame:
     sql = """
         SELECT day, asset_id, order_side,
                SUM(executed_volume * executed_price) AS native_turnover
-        FROM trades
+        FROM market_trades
         WHERE agent_id = {param} AND order_side IN (-1, 1)
         GROUP BY day, asset_id, order_side
         ORDER BY day, asset_id, order_side

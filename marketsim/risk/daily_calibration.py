@@ -17,8 +17,7 @@ import pandas as pd
 
 from marketsim.market.fundamental_return_regime import FundamentalReturnRegime
 from marketsim.simulator.simulator import Simulator
-
-FUNDAMENTAL_SEED = 1729  # Separate stream from VolumeRegime(seed=67).
+from marketsim.utils.seed import derive_seed
 
 
 def _symbol(market: object) -> str:
@@ -304,8 +303,11 @@ def _fundamental_state(
     ]
     initial = {symbol: float(prices[-1, i]) for i, symbol in enumerate(ordered)}
 
+    # Separate, scenario-derived stream; keep the persisted seed within the
+    # existing SQL INTEGER range without changing the repository schema.
+    seed = derive_seed(simulator.seed, "fundamental_regime", "shared") % (2**31 - 1)
     regime = FundamentalReturnRegime.from_statistics_rows(
-        calibration_id, instruments, pairs, symbols=ordered, seed=FUNDAMENTAL_SEED
+        calibration_id, instruments, pairs, symbols=ordered, seed=seed
     )
     return regime, initial, stocks, calibration_id
 
@@ -363,7 +365,7 @@ class DailyCalibratedSimulator(Simulator):
                         "market_close": market_close,
                         "gap_pct": 100.0 * (market_close / fundamental - 1.0),
                         "calibration_id": self.fundamental_calibration_id,
-                        "seed": FUNDAMENTAL_SEED,
+                        "seed": self.fundamental_return_regime.seed,
                     }
                 )
             save_eod_fundamental_values(repository=self.repository, rows=rows)

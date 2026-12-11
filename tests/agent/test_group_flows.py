@@ -12,7 +12,7 @@ from marketsim.database.connectors.duckdb_storage import Repository
 def repository(tmp_path):
     repo = Repository(output_dir=tmp_path)
     repo.connection.executemany(
-        "INSERT INTO agents (agent_id, name, group_name) VALUES (?, ?, ?)",
+        "INSERT INTO agent_definitions (agent_id, name, group_name) VALUES (?, ?, ?)",
         [
             (1, "Buyer A", "MM"),
             (2, "Seller B", "NOISE"),
@@ -34,7 +34,7 @@ def add_execution(
         (day, asset, sell_agent, buy_order, tick, price, sell_order, -1, volume, cash),
     ]
     repo.connection.executemany(
-        """INSERT INTO trades
+        """INSERT INTO market_trades
         (day, asset_id, agent_id, matched_with, executed_time, executed_price,
          order_id, order_side, executed_volume, cash)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -155,13 +155,13 @@ def test_rebuild_is_idempotent(repository):
 
 def test_unmatched_and_wrong_day_do_not_join(repository):
     repository.connection.execute(
-        """INSERT INTO trades
+        """INSERT INTO market_trades
         (day, asset_id, agent_id, matched_with, executed_time, order_id,
          order_side, executed_volume, cash)
         VALUES (0, 10, 1, 200, 3, 100, 1, 5, -50)"""
     )
     repository.connection.execute(
-        """INSERT INTO trades
+        """INSERT INTO market_trades
         (day, asset_id, agent_id, matched_with, executed_time, order_id,
          order_side, executed_volume, cash)
         VALUES (1, 10, 2, 100, 3, 200, -1, 5, 50)"""

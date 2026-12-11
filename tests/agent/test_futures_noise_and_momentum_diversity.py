@@ -56,11 +56,11 @@ def test_automatic_futures_liquidity_is_shared_within_group(tmp_path):
             for agent in agents:
                 agent.take_action(current_time=tick)
 
-    # 2% historical allocation receives the built-in 6x futures liquidity
-    # recovery, still shared across agents: 1000 * 0.02 * 6 = 120 contracts.
+    # The automatic 8.5x futures recovery is a GROUP budget, not a per-agent
+    # multiplier: 1000 historical contracts * 0.02 * 8.5 = 170 contracts.
     orders = [call.args[0][0] for call in market.add_orders.call_args_list]
-    assert sum(order.quantity for order in orders) == 120
-    assert {agent.future_daily_volume[101] for agent in agents} == {40}
+    assert sum(order.quantity for order in orders) == 170
+    assert sorted(agent.future_daily_volume[101] for agent in agents) == [56, 57, 57]
 
 
 def test_futures_noise_can_take_fairly_priced_available_liquidity(tmp_path):

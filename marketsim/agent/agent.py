@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pandas as pd
 
+from marketsim.agent.rng import poisson
 from marketsim.agent.stock_volume_calibration import calibrated_mean_order_size
 from marketsim.database.agent_execution_activity import load_agent_daily_trade_value
 from marketsim.loggers.basic import setup_agent_logger
@@ -77,6 +78,7 @@ class Agent(ABC):
         #     )
         self.sim_time = sim_time
         self.agent_id = id_generator.next()
+        self.rng: np.random.Generator | None = None  # injected by Simulator.add_agents
 
         self.group = group  # previously group_name
         self.name = name if name is not None else f"{self.agent_id}_{self.group}"
@@ -1039,7 +1041,7 @@ class Agent(ABC):
         if mean <= 0:
             return 0
 
-        quantity = int(np.random.poisson(mean))
+        quantity = int(poisson(self, mean))
 
         if max_quantity is not None:
             quantity = min(quantity, int(max_quantity))

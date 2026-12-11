@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import random
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from marketsim.agent.agent import Agent
+from marketsim.agent.rng import choice
 from marketsim.market import FXRateProvider, Price
 from marketsim.market.fourheap.order import Order
 from marketsim.market.private_values.private_values import PrivateValues
@@ -90,7 +90,7 @@ class SpoofingAgent(Agent):
             orders = []
             if current_time in self.spoofing_times:
                 market.withdraw_all(agent_id=self.get_id())
-                spoof_side = random.choice([-1, 1])
+                spoof_side = choice(self, [-1, 1])
 
                 # TODO - calculate them - we can inspect LOB (just like WTs)!
                 if spoof_side == 1:
