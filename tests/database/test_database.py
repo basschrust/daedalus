@@ -40,6 +40,7 @@ EXPECTED_TABLES = {
     "eod_future_rates",
     "market_orders",
     "market_trades",
+    "market_executions",
     "market_option_expiration",
     "l1_group_flows",
     "l1_eod_group_flows",
@@ -370,6 +371,45 @@ def test_save_orders(repository: Repository):
                     FROM market_orders""").fetchdf()
 
     assert ret.shape == (0, 17)
+
+
+def test_save_executions(repository: Repository):
+    ret = repository.connection.execute("SELECT * FROM market_executions").fetchdf()
+    assert ret.shape == (0, 15)
+
+
+def test_save_executions_roundtrip_and_primary_key(repository: Repository):
+    from pytest import raises
+
+    row = pd.DataFrame(
+        [
+            {
+                "execution_id": "7:0:1",
+                "day": 0,
+                "time_tick": 4,
+                "event_seq": 3,
+                "arrival_seq": 2,
+                "asset_id": 7,
+                "price": 102.5,
+                "quantity": 6,
+                "buy_order_id": 101,
+                "sell_order_id": 102,
+                "buy_agent_id": 11,
+                "sell_agent_id": 12,
+                "aggressor_order_id": 102,
+                "passive_order_id": 101,
+                "trading_phase": "continuous",
+            }
+        ]
+    )
+    repository.save_executions(executions_df=row)
+    frame = repository.connection.execute("SELECT * FROM market_executions").fetchdf()
+    assert len(frame) == 1
+    assert frame.iloc[0]["execution_id"] == "7:0:1"
+    assert frame.iloc[0]["quantity"] == 6
+    assert frame.iloc[0]["event_seq"] == 3
+    with raises(Exception):
+        repository.save_executions(executions_df=row)
 
 
 def test_save_trades(repository: Repository):

@@ -80,6 +80,10 @@ class Security(ABC):
         # A market may receive orders before the first SoD (e.g. isolated
         # option market maker actions). SoD resets this daily ledger.
         self.submitted_orders = []
+        self._executions = []
+        self._exchange_event_seq = 0
+        self._arrival_seq = 0
+        self._execution_seq = 0
         self._order_remainders = {}
         self._order_cancellations = {}
         self._order_audit_tick = None
@@ -250,6 +254,42 @@ class Security(ABC):
             "valid_until": order.valid_until,
         }
 
+    def _record_execution(
+        self,
+        arriving: Order,
+        resting: Order,
+        price,
+        quantity: int,
+        arrival_seq: int | None,
+        trading_phase: str,
+    ) -> None:
+        """One execution per match. Never mutate the orders or the matching book."""
+        self._execution_seq += 1
+        self._exchange_event_seq += 1
+        buying = arriving if arriving.order_type == 1 else resting
+        selling = arriving if arriving.order_type == -1 else resting
+        self._executions.append(
+            {
+                # Text PK is collision-free within one simulation, unlike a hash
+                # or a counter that would consume the existing order ID stream.
+                "execution_id": (f"{self.asset_id}:{self.current_day}:{self._execution_seq}"),
+                "day": self.current_day,
+                "time_tick": self._order_audit_tick,
+                "event_seq": self._exchange_event_seq,
+                "arrival_seq": arrival_seq,
+                "asset_id": self.asset_id,
+                "price": float(price),
+                "quantity": int(quantity),
+                "buy_order_id": buying.order_id,
+                "sell_order_id": selling.order_id,
+                "buy_agent_id": buying.agent_id,
+                "sell_agent_id": selling.agent_id,
+                "aggressor_order_id": arriving.order_id,
+                "passive_order_id": resting.order_id,
+                "trading_phase": trading_phase,
+            }
+        )
+
     def _record_order_audit(
         self, event: str, order: Order, reason: str | None = None, tick: int | None = None
     ) -> None:
@@ -404,6 +444,11 @@ class Security(ABC):
                     f"order={order}"
                 )
             self.logger.info(f"Inserting order: {order}")
+            # Count actual LOB arrivals *after* EventQueue's seeded shuffle,
+            # not scheduled submissions. One exchange timeline per market/day.
+            self._exchange_event_seq += 1
+            self._arrival_seq = self._exchange_event_seq
+            self.order_book.current_arrival_seq = self._arrival_seq
             self.order_book.insert(order)
             # if we are in continuous mode we should clear the market here, after entering each order
             # let's see what happens ...
@@ -853,6 +898,10 @@ class Security(ABC):
             self.bid_ask_history = {}
             self.realized_volatility = {0: 0}
             self.submitted_orders = []
+            self._executions = []
+            self._exchange_event_seq = 0
+            self._arrival_seq = 0
+            self._execution_seq = 0
             self._order_remainders = {}
             self._order_cancellations = {}
             self._order_audit_tick = 0
@@ -1046,6 +1095,32 @@ class Security(ABC):
             )
             self.repository.save_trades(trades_df=matched_orders_df)
 
+            # Canonical exchange executions: exactly one row per match.
+            # Persist at EoD like the existing market_trades ledger.
+            if hasattr(self.repository, "save_executions"):
+                self.repository.save_executions(
+                    executions_df=pd.DataFrame(
+                        self._executions,
+                        columns=[
+                            "execution_id",
+                            "day",
+                            "time_tick",
+                            "event_seq",
+                            "arrival_seq",
+                            "asset_id",
+                            "price",
+                            "quantity",
+                            "buy_order_id",
+                            "sell_order_id",
+                            "buy_agent_id",
+                            "sell_agent_id",
+                            "aggressor_order_id",
+                            "passive_order_id",
+                            "trading_phase",
+                        ],
+                    )
+                )
+
             # EOD liquidity diagnostics: all submitted orders (not just unmatched),
             # actual executions, and per-market-maker limits.
 
@@ -1139,6 +1214,7 @@ class Security(ABC):
             market_id=self.asset_id,
         )
         book.order_audit_callback = self._record_order_audit
+        book.execution_audit_callback = self._record_execution
         return book
 
     def get_theoretical_history(self) -> pd.Series | None:

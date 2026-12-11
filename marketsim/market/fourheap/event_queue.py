@@ -30,7 +30,32 @@ class EventQueue:
     def step(self) -> List[Order]:
         raise
 
+    @staticmethod
+    def _canonical_order_key(order: Order) -> tuple:
+        """Stable pre-shuffle ordering, independent of concurrent queue append order.
+
+        Stable economic/order attributes precede order_id. Identical orders
+        still need a deterministic producer-assigned ID in future parallel runs.
+        """
+        # Lightweight event stubs used by older queue tests have time/number
+        # only; production Order instances supply every economic field.
+        valid_until = getattr(order, "valid_until", None)
+        parent_id = getattr(order, "parent_id", None)
+        return (
+            int(getattr(order, "day", 0)),
+            int(order.time),
+            int(getattr(order, "agent_id", -1)),
+            int(getattr(order, "asset_id", -1)),
+            int(getattr(order, "order_type", 0)),
+            getattr(order, "price", 0),
+            int(getattr(order, "quantity", 0)),
+            -1 if valid_until is None else int(valid_until),
+            -1 if parent_id is None else int(parent_id),
+            int(getattr(order, "order_id", getattr(order, "number", 0))),
+        )
+
     def get_activities(self, current_time: int) -> list[Order]:
         activities = self.scheduled_activities.pop(current_time, [])
+        activities.sort(key=self._canonical_order_key)
         self.rand.shuffle(activities)
         return activities

@@ -301,6 +301,23 @@ TABLES: dict[str, dict[str, str]] = {
         cancel_time="NUMBER(38,0)",
         executed_quantity="NUMBER(38,0)",
     ),
+    "market_executions": dict(
+        execution_id="VARCHAR",
+        day="NUMBER(38,0)",
+        time_tick="NUMBER(38,0)",
+        event_seq="NUMBER(38,0)",
+        arrival_seq="NUMBER(38,0)",
+        asset_id="NUMBER(38,0)",
+        price="FLOAT",
+        quantity="NUMBER(38,0)",
+        buy_order_id="NUMBER(38,0)",
+        sell_order_id="NUMBER(38,0)",
+        buy_agent_id="NUMBER(38,0)",
+        sell_agent_id="NUMBER(38,0)",
+        aggressor_order_id="NUMBER(38,0)",
+        passive_order_id="NUMBER(38,0)",
+        trading_phase="VARCHAR",
+    ),
     "market_trades": dict(
         day="NUMBER(38,0)",
         asset_id="NUMBER(38,0)",
@@ -427,6 +444,8 @@ class SnowflakeRepository:
     def prepare_tables(self) -> None:
         for table, columns in TABLES.items():
             ddl = ", ".join(f'"{name.upper()}" {sql_type}' for name, sql_type in columns.items())
+            if table == "market_executions":
+                ddl += ', PRIMARY KEY ("EXECUTION_ID")'
             self._execute(f'CREATE TABLE IF NOT EXISTS "{_identifier(table)}" ({ddl})')
 
     def _insert_one(self, table: str, values: dict[str, Any]) -> None:
@@ -594,6 +613,9 @@ class SnowflakeRepository:
 
     def save_orders(self, orders_df: pd.DataFrame) -> None:
         self._insert_frame("market_orders", orders_df)
+
+    def save_executions(self, executions_df: pd.DataFrame) -> None:
+        self._insert_frame("market_executions", executions_df)
 
     def save_trades(self, trades_df: pd.DataFrame) -> None:
         self._insert_frame("market_trades", trades_df)
