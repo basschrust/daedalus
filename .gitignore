@@ -56,3 +56,6 @@ tmp/
 # input and output data
 output/
 input/market_data/
+
+# Generated ensemble inputs
+/input/ensembles/
