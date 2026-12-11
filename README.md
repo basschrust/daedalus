@@ -247,6 +247,46 @@ Each invocation creates a distinct directory such as `reports/rebuild_0001/`, `r
 
 ## Parallel ensembles (independent processes)
 
+### Recovering an interrupted ensemble
+
+The orchestrator records the original seed, frozen YAML, and private output
+path for every member. After a Windows restart, recover the **same ensemble**:
+
+```powershell
+python -m run.simulation_main --resume-ensemble "output\ensembles\ensemble_<id>" --workers 2
+```
+
+Completed members are not rerun or overwritten. A member with a valid paused
+EoD checkpoint resumes at that boundary, rolling back any later incomplete DB
+changes. A member whose final EoD checkpoint is already terminal completes
+report generation without repeating trading. A member without a checkpoint
+starts again with its original frozen
+YAML and root seed. Its previous partial outputs are archived under
+`output/ensembles/<id>/recovery_archive/` for diagnostics.
+
+New ensembles create a periodic checkpoint after every **10 completed trading
+sessions** (default), plus the final EoD checkpoint. Override with:
+
+```powershell
+python -m run.simulation_main --dataset wig20 --ensemble-size 10 --workers 2 --ensemble-seed 10001 --checkpoint-every 5
+```
+
+Set `--checkpoint-every 0` to disable periodic snapshots. The checkpoint
+operation serializes the simulator and copies its DuckDB, so smaller intervals
+trade more I/O for less computation lost after interruption. The current and
+previous periodic checkpoints are retained; completed runs keep their final
+checkpoint. Existing member YAMLs remain replayable using the existing
+standalone CLI.
+
+Every ensemble worker writes `ensemble_timings.jsonl` in its private run
+directory. Each JSON line records a completed trading day, time spent in
+trading/EoD, checkpoint duration (when performed), checkpoint size in bytes,
+and UTC record timestamp. The orchestrator also produces
+`output/ensembles/<id>/timing_summary.csv`, including checkpoint overhead
+fraction and subprocess wall time, for comparing checkpoint intervals. Timing
+does not affect the random state.
+
+
 An **ensemble** runs the same frozen market structure and historical inputs many times,
 changing only the root `seed`. Each member runs in **its own Python process**, with its
 own agent RNGs, ID allocator, DuckDB, logs, checkpoints, and reports. The supervising

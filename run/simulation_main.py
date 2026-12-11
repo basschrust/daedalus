@@ -33,7 +33,7 @@ from marketsim.database.ikaros.ikaros_local import (
 )
 from marketsim.database.ikaros.ikaros_queries import connect
 from marketsim.database.prepared_snapshot_restore import restore_historical_csv
-from marketsim.ensemble.runner import run_ensemble
+from marketsim.ensemble.runner import resume_ensemble, run_ensemble
 from marketsim.market.historical_prices import load_historical_prices, load_simulation_dates
 from marketsim.risk.calibration_sync import (
     GreeksCalibrationSetupError,
@@ -591,6 +591,14 @@ def main(argv: list[str] | None = None) -> None:
         help="First member seed (default: seed from selected YAML)",
     )
     parser.add_argument(
+        "--resume-ensemble", type=Path,
+        help="Complete unfinished members of an existing ensemble in place",
+    )
+    parser.add_argument(
+        "--checkpoint-every", type=int, default=None,
+        help="Ensemble EoD checkpoint interval (default: 10, 0 disables)",
+    )
+    parser.add_argument(
         "--stop-after-day",
         type=int,
         help="Pause immediately after this 1-based EoD; resume in the same run directory",
@@ -616,6 +624,27 @@ def main(argv: list[str] | None = None) -> None:
         help="Regenerate agent plots from the latest EoD checkpoint without trading",
     )
     args = parser.parse_args(argv)
+    if args.checkpoint_every is not None and args.checkpoint_every < 0:
+        parser.error("--checkpoint-every must be 0 or a positive integer")
+    if args.resume_ensemble is not None:
+        if (args.config or args.dataset or args.continue_run is not None
+            or args.ensemble_size is not None or args.ensemble_seed is not None
+            or args.run_dir is not None or args.stop_after_day is not None
+            or args.prepare_only or args.check_scenarios or args.refresh_data
+            or args.ikaros_db is not None or args.recover_checkpoint
+            or args.extend_days is not None or args.report_only or args.agent_report_only):
+            parser.error("--resume-ensemble accepts only --workers and --checkpoint-every")
+        try:
+            output = resume_ensemble(
+                root=ROOT, ensemble_dir=args.resume_ensemble, workers=args.workers,
+                checkpoint_every=args.checkpoint_every,
+            )
+        except (ValueError, RuntimeError, FileNotFoundError, OSError) as exc:
+            parser.exit(2, f"Ensemble recovery failed: {exc}\n")
+        print(f"Ensemble complete: {output}")
+        return
+    if args.checkpoint_every is not None and args.ensemble_size is None:
+        parser.error("--checkpoint-every requires --ensemble-size or --resume-ensemble")
     if args.continue_run is not None and (
         args.run_dir is not None
         or args.ensemble_size is not None
@@ -763,6 +792,7 @@ def main(argv: list[str] | None = None) -> None:
                     size=args.ensemble_size,
                     workers=args.workers,
                     base_seed=args.ensemble_seed,
+                    checkpoint_every=(10 if args.checkpoint_every is None else args.checkpoint_every),
                 )
             except (ValueError, RuntimeError, FileNotFoundError) as exc:
                 parser.exit(2, f"Ensemble failed: {exc}\n")
