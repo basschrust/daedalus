@@ -371,11 +371,17 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
                     pending[order.order_id] = order
         return list(pending.values())
 
-    def _cancel_pending_hedges(self, market: Security) -> None:
+    def _cancel_pending_hedges(self, market: Security, current_time: int | None = None) -> None:
         """Cancel unfilled hedge orders, including orders not yet in the book."""
         activities = market.event_queue.scheduled_activities
         for tick, orders in list(activities.items()):
             retained = [order for order in orders if order.agent_id != self.agent_id]
+            cancelled = [order for order in orders if order.agent_id == self.agent_id]
+            for order in cancelled:
+                if hasattr(market, "_record_order_audit"):
+                    market._record_order_audit(
+                        "cancelled", order, "STRATEGY_REPLACED", current_time
+                    )
             if retained:
                 activities[tick] = retained
             else:
@@ -389,6 +395,10 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
             ):
                 for order_id, order in list(queue.order_dict.items()):
                     if order.agent_id == self.agent_id:
+                        if hasattr(market, "_record_order_audit"):
+                            market._record_order_audit(
+                                "cancelled", order, "STRATEGY_REPLACED", current_time
+                            )
                         market.order_book.remove(order_id)
 
     def _submit_hedge_adjustment(
@@ -406,7 +416,7 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
             or pending_gross != abs(pending_signed)
             or abs(pending_signed) > abs(desired)
         ):
-            self._cancel_pending_hedges(market)
+            self._cancel_pending_hedges(market, current_time=current_time)
             pending_signed = 0
 
         adjustment = desired - pending_signed

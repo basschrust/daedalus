@@ -80,6 +80,9 @@ class Security(ABC):
         # A market may receive orders before the first SoD (e.g. isolated
         # option market maker actions). SoD resets this daily ledger.
         self.submitted_orders = []
+        self._order_remainders = {}
+        self._order_cancellations = {}
+        self._order_audit_tick = None
 
         self.market_type = (
             market_type  # "discrete" or "continuous" # TODO: what if two phased? or more phased :)
@@ -228,26 +231,88 @@ class Security(ABC):
             "short_contracts": short_contracts,
         }
 
+    @staticmethod
+    def _order_record(order: Order) -> dict:
+        """Immutable submission snapshot; internal remainder orders use the same format."""
+        return {
+            "day": order.day,
+            "price": order.price,
+            "order_type": order.order_type,
+            "quantity": order.quantity,
+            "agent_id": order.agent_id,
+            "time": order.time,
+            "order_id": order.order_id,
+            "asset_id": order.asset_id,
+            "executed_price": None,
+            "executed_mode": None,
+            "parent_id": order.parent_id,
+            "matched_with": None,
+            "valid_until": order.valid_until,
+        }
+
+    def _record_order_audit(
+        self, event: str, order: Order, reason: str | None = None, tick: int | None = None
+    ) -> None:
+        """Observe order-book events without changing matching or cancellation behavior."""
+        if event == "remainder":
+            self._order_remainders[order.order_id] = self._order_record(order)
+        elif event == "cancelled":
+            self._order_cancellations.setdefault(
+                order.order_id,
+                (
+                    reason or "AGENT_WITHDRAWAL",
+                    tick if tick is not None else self._order_audit_tick,
+                ),
+            )
+
+    def _build_order_audit_rows(self) -> list[dict]:
+        """One record per original order or internally split remainder.
+
+        Descendant fills/cancellations also roll up to the originating order.
+        This affects persistence only; no order-book quantities are modified.
+        """
+        rows = [dict(record) for record in self.submitted_orders]
+        rows.extend(dict(record) for record in self._order_remainders.values())
+        indexed = {record["order_id"]: record for record in rows}
+        fills: dict[int, int] = {}
+        for matched in self.matched_orders:
+            order_id = matched.order.order_id
+            executed = int(matched.volume)
+            seen: set[int] = set()
+            while order_id in indexed and order_id not in seen:
+                fills[order_id] = fills.get(order_id, 0) + executed
+                seen.add(order_id)
+                order_id = indexed[order_id]["parent_id"]
+
+        cancellations: dict[int, tuple[str, int | None]] = {}
+        for order_id, cancellation in self._order_cancellations.items():
+            seen: set[int] = set()
+            while order_id in indexed and order_id not in seen:
+                cancellations.setdefault(order_id, cancellation)
+                seen.add(order_id)
+                order_id = indexed[order_id]["parent_id"]
+
+        for record in rows:
+            order_id = record["order_id"]
+            executed = fills.get(order_id, 0)
+            cancelled = cancellations.get(order_id)
+            record["executed_quantity"] = executed
+            record["cancel_reason"] = cancelled[0] if cancelled else None
+            record["cancel_time"] = cancelled[1] if cancelled else None
+            if executed > 0 and executed >= int(record["quantity"]):
+                record["status"] = "EXECUTED"
+            elif cancelled:
+                record["status"] = "CANCELLED"
+            elif executed:
+                record["status"] = "PARTIALLY_EXECUTED"
+            else:
+                record["status"] = "UNMATCHED"
+        return rows
+
     def add_orders(self, orders: list[Order]) -> None:
         for order in orders:
             # Preserve the submitted quantity before matching alters the order.
-            self.submitted_orders.append(
-                {
-                    "day": order.day,
-                    "price": order.price,
-                    "order_type": order.order_type,
-                    "quantity": order.quantity,
-                    "agent_id": order.agent_id,
-                    "time": order.time,
-                    "order_id": order.order_id,
-                    "asset_id": order.asset_id,
-                    "executed_price": None,
-                    "executed_mode": None,
-                    "parent_id": order.parent_id,
-                    "matched_with": None,
-                    "valid_until": order.valid_until,
-                }
-            )
+            self.submitted_orders.append(self._order_record(order))
             self.event_queue.schedule_activity(order)
             if order.order_type == 1:
                 self.orders_by_agent_type[self.agents[order.agent_id].group]["count_buy"] += 1
@@ -279,6 +344,7 @@ class Security(ABC):
     def step(self, current_time: int) -> list[MatchedOrder]:
         # step is operations happening during single time_tick
         # TODO Need to figure out how to handle ties for price and time - AK: maybe fractal time?
+        self._order_audit_tick = current_time
         self.logger.info(
             f"Starting step for time tick: {str(current_time)} (day: {str(self.current_day)})"
         )
@@ -787,6 +853,9 @@ class Security(ABC):
             self.bid_ask_history = {}
             self.realized_volatility = {0: 0}
             self.submitted_orders = []
+            self._order_remainders = {}
+            self._order_cancellations = {}
+            self._order_audit_tick = 0
             self.orders_by_agent_type = {}
             self.trades_by_agent_type = {}
             self.trades_by_agent_type_ext = {}
@@ -899,7 +968,7 @@ class Security(ABC):
             # All submitted orders are persisted, including fully executed and
             # expired/cancelled orders. Trades are persisted separately below.
             orders_df = pd.DataFrame(
-                self.submitted_orders,
+                self._build_order_audit_rows(),
                 columns=[
                     "day",
                     "price",
@@ -914,6 +983,10 @@ class Security(ABC):
                     "parent_id",
                     "matched_with",
                     "valid_until",
+                    "status",
+                    "cancel_reason",
+                    "cancel_time",
+                    "executed_quantity",
                 ],
             )
             orders_df["day"] = self.current_day - 1
@@ -1061,10 +1134,12 @@ class Security(ABC):
         self.trade_history_by_groups = None
 
     def _create_order_book(self) -> FourHeap:
-        return FourHeap(
+        book = FourHeap(
             plus_one=True,
             market_id=self.asset_id,
         )
+        book.order_audit_callback = self._record_order_audit
+        return book
 
     def get_theoretical_history(self) -> pd.Series | None:
         return None

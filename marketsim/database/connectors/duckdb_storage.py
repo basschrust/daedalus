@@ -378,6 +378,10 @@ class Repository:
                         parent_id INTEGER,
                         matched_with INTEGER,
                         valid_until INTEGER,
+                        status STRING,
+                        cancel_reason STRING,
+                        cancel_time INTEGER,
+                        executed_quantity INTEGER,
                     )
                 """)
 
@@ -749,7 +753,11 @@ class Repository:
                     executed_mode,
                     parent_id,
                     matched_with,
-                    valid_until
+                    valid_until,
+                    status,
+                    cancel_reason,
+                    cancel_time,
+                    executed_quantity
             FROM orders_df
         """)
         self.connection.unregister("orders_df")

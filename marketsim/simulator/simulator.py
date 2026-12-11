@@ -631,6 +631,10 @@ class Simulator:
 
     @simulation_ids
     def step(self) -> None:
+        # Keep the audit clock aligned with the agents, which act before market.step().
+        for market in self.markets.values():
+            if hasattr(market, "_record_order_audit"):
+                market._order_audit_tick = self.current_time
         # TODO: changing the architecture - first agents, then markets
         for agent_id, agent in self.agents.items():
             agent.take_action(current_time=self.current_time)  #

@@ -369,7 +369,7 @@ def test_save_orders(repository: Repository):
     ret = repository.connection.execute("""SELECT *
                     FROM market_orders""").fetchdf()
 
-    assert ret.shape == (0, 13)
+    assert ret.shape == (0, 17)
 
 
 def test_save_trades(repository: Repository):

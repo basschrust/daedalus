@@ -37,8 +37,15 @@ class FourHeap:
 
         self.heaps = [self.buy_matched, self.buy_unmatched, self.sell_matched, self.sell_unmatched]
         self.agent_id_map = defaultdict(list)
+        self.order_audit_callback = None
 
         self.midprices = defaultdict(Price)  # [] # AK: well, it should be tied to the time slots
+
+    def _notify_order_audit(
+        self, event: str, order: Order, reason: str | None = None, tick: int | None = None
+    ) -> None:
+        if self.order_audit_callback is not None:
+            self.order_audit_callback(event, order, reason, tick)
 
     def handle_new_order(self, order: Order) -> None:
         self.logger.debug("handle_new_order order_id={}", order.order_id)
@@ -80,11 +87,13 @@ class FourHeap:
             # the returned object contains the remainder.
             if order.quantity > executed_quantity:
                 remaining_order = order.copy_and_decrease(executed_quantity)
+                self._notify_order_audit("remainder", remaining_order)
             else:
                 remaining_order = None
 
             if to_match.quantity > executed_quantity:
                 excess_order = to_match.copy_and_decrease(executed_quantity)
+                self._notify_order_audit("remainder", excess_order)
                 counter_unmatched.add_order(excess_order)
 
             orders_matched.add_order(
@@ -188,11 +197,17 @@ class FourHeap:
                 else:
                     self.buy_unmatched.add_order(order)
 
-    def remove(self, order_id: int) -> None:
+    def remove(
+        self, order_id: int, *, reason: str = "AGENT_WITHDRAWAL", tick: int | None = None
+    ) -> None:
         if self.buy_unmatched.contains(order_id):
+            order = self.buy_unmatched.order_dict[order_id]
             self.buy_unmatched.remove(order_id)
+            self._notify_order_audit("cancelled", order, reason, tick)
         elif self.sell_unmatched.contains(order_id):
+            order = self.sell_unmatched.order_dict[order_id]
             self.sell_unmatched.remove(order_id)
+            self._notify_order_audit("cancelled", order, reason, tick)
         elif self.buy_matched.contains(order_id):
             raise  # this should not happen - order already executed (in continuous, but in closing/fixing it may)
             order_q = self.buy_matched.order_dict[order_id].quantity
@@ -375,10 +390,14 @@ class FourHeap:
             if order.valid_until is not None and order.valid_until < current_time:
                 sell_to_remove.append(ord_id)
         for ord_id in sell_to_remove:
+            order = self.sell_unmatched.order_dict[ord_id]
             self.sell_unmatched.remove(order_id=ord_id)
+            self._notify_order_audit("cancelled", order, "VALIDITY_EXPIRED", current_time)
         buy_to_remove = []
         for ord_id, order in self.buy_unmatched.order_dict.items():
             if order.valid_until is not None and order.valid_until < current_time:
                 buy_to_remove.append(ord_id)
         for ord_id in buy_to_remove:
+            order = self.buy_unmatched.order_dict[ord_id]
             self.buy_unmatched.remove(order_id=ord_id)
+            self._notify_order_audit("cancelled", order, "VALIDITY_EXPIRED", current_time)

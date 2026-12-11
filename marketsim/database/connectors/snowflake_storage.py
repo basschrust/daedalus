@@ -296,6 +296,10 @@ TABLES: dict[str, dict[str, str]] = {
         parent_id="NUMBER(38,0)",
         matched_with="NUMBER(38,0)",
         valid_until="NUMBER(38,0)",
+        status="VARCHAR",
+        cancel_reason="VARCHAR",
+        cancel_time="NUMBER(38,0)",
+        executed_quantity="NUMBER(38,0)",
     ),
     "market_trades": dict(
         day="NUMBER(38,0)",
