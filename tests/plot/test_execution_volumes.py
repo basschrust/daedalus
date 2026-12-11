@@ -10,13 +10,13 @@ from marketsim.plot.execution_volumes import plot_execution_volumes_by_asset
 def test_sql_aggregates_by_group_side_and_mode() -> None:
     duckdb = pytest.importorskip("duckdb")
     conn = duckdb.connect(":memory:")
-    conn.execute("CREATE TABLE agents(agent_id INTEGER, group_name VARCHAR)")
+    conn.execute("CREATE TABLE agent_definitions(agent_id INTEGER, group_name VARCHAR)")
     conn.execute(
-        "CREATE TABLE trades(asset_id INTEGER, agent_id INTEGER, order_side INTEGER, executed_mode VARCHAR, executed_volume INTEGER)"
+        "CREATE TABLE market_trades(asset_id INTEGER, agent_id INTEGER, order_side INTEGER, executed_mode VARCHAR, executed_volume INTEGER)"
     )
-    conn.execute("INSERT INTO agents VALUES (1,'MM'),(2,'ZI'),(3,'MM')")
+    conn.execute("INSERT INTO agent_definitions VALUES (1,'MM'),(2,'ZI'),(3,'MM')")
     conn.execute(
-        "INSERT INTO trades VALUES (5,1,1,'waited',10),(5,3,1,'waited',7),(5,1,1,'arrived',4),(5,2,-1,'arrived',21),(6,1,-1,'waited',2)"
+        "INSERT INTO market_trades VALUES (5,1,1,'waited',10),(5,3,1,'waited',7),(5,1,1,'arrived',4),(5,2,-1,'arrived',21),(6,1,-1,'waited',2)"
     )
     df = conn.execute(EXECUTION_VOLUME_SQL).fetchdf()
     row = df.query(

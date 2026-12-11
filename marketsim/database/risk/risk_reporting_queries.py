@@ -18,7 +18,7 @@ def load_risk_report_data(db_path: Path | str) -> tuple[pd.DataFrame, pd.DataFra
         raise FileNotFoundError(f"Simulation DuckDB not found: {db_path}")
     with duckdb.connect(str(db_path), read_only=True) as conn:
         present = {str(row[0]).lower() for row in conn.execute("SHOW TABLES").fetchall()}
-        required = {"agents", "eod_agent_portfolio_value"}
+        required = {"agent_definitions", "eod_agent_portfolio_value"}
         required.update(f"eod_agent_var_{method}" for method in METHODS)
         if missing := required - present:
             raise ValueError(f"Simulation missing risk tables: {sorted(missing)}")
@@ -31,7 +31,7 @@ def load_risk_report_data(db_path: Path | str) -> tuple[pd.DataFrame, pd.DataFra
             for method in METHODS
         ]
         risk = conn.execute(" UNION ALL ".join(queries)).fetchdf()
-        agents = conn.execute("SELECT agent_id, group_name, name FROM agents").fetchdf()
+        agents = conn.execute("SELECT agent_id, group_name, name FROM agent_definitions").fetchdf()
         equity = conn.execute(
             "SELECT day, agent_id, portfolio_value FROM eod_agent_portfolio_value"
         ).fetchdf()
@@ -65,9 +65,9 @@ def load_derivative_exposure(db_path: Path | str) -> pd.DataFrame:
     with duckdb.connect(str(db_path), read_only=True) as conn:
         present = {str(row[0]).lower() for row in conn.execute("SHOW TABLES").fetchall()}
         required = {
-            "agents",
-            "securities",
-            "futures",
+            "agent_definitions",
+            "securities_definition",
+            "securities_futures",
             "eod_agent_positions",
             "eod_agent_futures_position",
             "eod_agent_portfolio_value",
@@ -82,12 +82,12 @@ def load_derivative_exposure(db_path: Path | str) -> pd.DataFrame:
             WITH held AS (
                 SELECT p.day, p.agent_id, p.asset_id, 'option' AS instrument
                 FROM eod_agent_positions p
-                JOIN securities s ON s.asset_id = p.asset_id
+                JOIN securities_definition s ON s.asset_id = p.asset_id
                 WHERE LOWER(s.instrument_class) = 'option' AND p.position <> 0
                 UNION ALL
                 SELECT p.day, p.agent_id, p.asset_id, 'future' AS instrument
                 FROM eod_agent_futures_position p
-                JOIN futures f ON f.contract_id = p.asset_id
+                JOIN securities_futures f ON f.contract_id = p.asset_id
                 WHERE p.position <> 0
             )
             SELECT a.agent_id,
@@ -99,7 +99,7 @@ def load_derivative_exposure(db_path: Path | str) -> pd.DataFrame:
                     THEN h.asset_id END) AS options_any_eod,
                 COUNT(DISTINCT CASE WHEN h.instrument = 'future'
                     THEN h.asset_id END) AS futures_any_eod
-            FROM agents a
+            FROM agent_definitions a
             LEFT JOIN held h ON h.agent_id = a.agent_id
             GROUP BY a.agent_id
             ORDER BY a.agent_id
@@ -140,10 +140,12 @@ def load_wig20_greeks(db_path: Path | str) -> pd.DataFrame:
                 "No eod_agent_option_greeks table. The run may have had "
                 "risk_greeks.enabled=false; no Greeks plots can be reconstructed."
             )
-        if not {"agents", "indices"} <= tables:
+        if not {"agent_definitions", "securities_indices"} <= tables:
             return _empty_wig20_greeks("Missing agents or indices needed to identify WIG20 Greeks")
 
-        indices = conn.execute("SELECT index_id, name, short_name FROM indices").fetchdf()
+        indices = conn.execute(
+            "SELECT index_id, name, short_name FROM securities_indices"
+        ).fetchdf()
         indices["symbol"] = indices["short_name"].fillna(indices["name"])
         wig20 = indices.loc[indices["symbol"].astype(str).str.upper().str.strip() == "WIG20"]
         if wig20.empty:
@@ -215,7 +217,7 @@ def load_wig20_greeks(db_path: Path | str) -> pd.DataFrame:
                     "Cannot plot a reliable exposure series."
                 )
 
-        agents = conn.execute("SELECT agent_id, group_name, name FROM agents").fetchdf()
+        agents = conn.execute("SELECT agent_id, group_name, name FROM agent_definitions").fetchdf()
         if agents["agent_id"].duplicated().any():
             raise ValueError("Duplicate agent IDs in agent registry")
 

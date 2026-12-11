@@ -11,13 +11,13 @@ import hashlib
 import importlib.metadata
 import json
 import os
-import time
 import pickle
 import platform
 import random
 import shutil
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -425,7 +425,6 @@ def _finish_checkpointed_run(
         mark_complete(run_dir=run_dir)
 
 
-
 def _reopen_periodic_repository(simulator: DailyCalibratedSimulator) -> None:
     """Rebind shared DuckDB after save_checkpoint closed it at the EoD barrier.
 
@@ -448,8 +447,11 @@ def _reopen_periodic_repository(simulator: DailyCalibratedSimulator) -> None:
 
 
 def _record_ensemble_timing(
-    simulator: DailyCalibratedSimulator, *, day: int,
-    trading_seconds: float, checkpoint_seconds: float | None,
+    simulator: DailyCalibratedSimulator,
+    *,
+    day: int,
+    trading_seconds: float,
+    checkpoint_seconds: float | None,
     checkpoint_bytes: int | None,
 ) -> None:
     """Append one durable, comparable timing row per fully completed day."""
@@ -459,7 +461,9 @@ def _record_ensemble_timing(
     record = {
         "day": day,
         "trading_and_eod_seconds": round(trading_seconds, 6),
-        "checkpoint_seconds": round(checkpoint_seconds, 6) if checkpoint_seconds is not None else None,
+        "checkpoint_seconds": round(checkpoint_seconds, 6)
+        if checkpoint_seconds is not None
+        else None,
         "checkpoint_bytes": checkpoint_bytes,
         "recorded_utc": datetime.now(timezone.utc).isoformat(),
     }
@@ -478,7 +482,8 @@ def _trim_periodic_checkpoints(directory: Path, *, keep: int = 2) -> None:
     current = json.loads(pointer.read_text(encoding="utf-8")).get("checkpoint")
     all_days = sorted(
         (p for p in snapshots.glob("day_*") if p.is_dir()),
-        key=lambda p: p.name, reverse=True,
+        key=lambda p: p.name,
+        reverse=True,
     )
     protected = {current} | {p.name for p in all_days[:keep]}
     for checkpoint in all_days:
@@ -518,10 +523,8 @@ def run_days(
             simulator.market_realism_report.collect_day(simulator, day)
         trading_seconds = time.perf_counter() - day_started
         is_last = day + 1 == simulator.days
-        needs_checkpoint = (
-            not is_last and (
-                stop_after_day == day + 1 or (interval and (day + 1) % interval == 0)
-            )
+        needs_checkpoint = not is_last and (
+            stop_after_day == day + 1 or (interval and (day + 1) % interval == 0)
         )
         checkpoint_seconds = None
         checkpoint_bytes = None
@@ -535,8 +538,11 @@ def run_days(
             _trim_periodic_checkpoints(Path(simulator.output_dir))
         if not is_last:
             _record_ensemble_timing(
-                simulator, day=day + 1, trading_seconds=trading_seconds,
-                checkpoint_seconds=checkpoint_seconds, checkpoint_bytes=checkpoint_bytes,
+                simulator,
+                day=day + 1,
+                trading_seconds=trading_seconds,
+                checkpoint_seconds=checkpoint_seconds,
+                checkpoint_bytes=checkpoint_bytes,
             )
         else:
             final_trading_seconds = trading_seconds
@@ -547,7 +553,9 @@ def run_days(
     cp_started = time.perf_counter()
     checkpoint = save_checkpoint(simulator=simulator, next_day=simulator.days)
     _record_ensemble_timing(
-        simulator, day=simulator.days, trading_seconds=final_trading_seconds,
+        simulator,
+        day=simulator.days,
+        trading_seconds=final_trading_seconds,
         checkpoint_seconds=time.perf_counter() - cp_started,
         checkpoint_bytes=sum(p.stat().st_size for p in checkpoint.rglob("*") if p.is_file()),
     )

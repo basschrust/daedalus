@@ -132,13 +132,13 @@ def test_repository_query_aggregates_each_side_separately():
     db = duckdb.connect(":memory:")
     try:
         db.execute("""
-            CREATE TABLE trades (
+            CREATE TABLE market_trades (
                 day INT, asset_id INT, agent_id INT, order_side INT,
                 executed_volume INT, executed_price DOUBLE
             )
         """)
         db.executemany(
-            "INSERT INTO trades VALUES (?,?,?,?,?,?)",
+            "INSERT INTO market_trades VALUES (?,?,?,?,?,?)",
             [
                 (0, 1, 11, 1, 4, 100),
                 (0, 1, 11, 1, 6, 105),

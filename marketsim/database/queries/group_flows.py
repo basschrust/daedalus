@@ -13,16 +13,16 @@ SELECT
     SUM(CASE WHEN t.order_side = -1 THEN t.executed_volume ELSE 0 END),
     SUM(CASE WHEN t.order_side = 1 THEN ABS(t.cash) ELSE 0 END),
     SUM(CASE WHEN t.order_side = -1 THEN ABS(t.cash) ELSE 0 END)
-FROM trades t
-JOIN trades t_cp
+FROM market_trades t
+JOIN market_trades t_cp
     ON t_cp.day = t.day
    AND t_cp.asset_id = t.asset_id
    AND t_cp.order_id = t.matched_with
    AND t_cp.matched_with = t.order_id
    AND t_cp.executed_time = t.executed_time
    AND t_cp.order_side = -t.order_side
-JOIN agents a ON a.agent_id = t.agent_id
-JOIN agents cp ON cp.agent_id = t_cp.agent_id
+JOIN agent_definitions a ON a.agent_id = t.agent_id
+JOIN agent_definitions cp ON cp.agent_id = t_cp.agent_id
 GROUP BY t.day, t.executed_time, t.asset_id, t.agent_id,
          a.group_name, cp.group_name
 """

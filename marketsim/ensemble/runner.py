@@ -101,7 +101,8 @@ def _display_progress(
     completed = sum(member["status"] == "completed" for member in members)
     failed = sum(member["status"] == "failed" for member in members)
     fraction = sum(
-        1.0 if member["status"] in {"completed", "failed"}
+        1.0
+        if member["status"] in {"completed", "failed"}
         else min(0.99, tracks[member["member"]].fraction)
         for member in members
     ) / len(members)
@@ -109,21 +110,25 @@ def _display_progress(
     bar = "#" * filled + "-" * (20 - filled)
     elapsed = time.monotonic() - started
     finishing = all(
-        m["status"] in {"completed", "failed"}
-        or tracks[m["member"]].fraction >= 1.0
+        m["status"] in {"completed", "failed"} or tracks[m["member"]].fraction >= 1.0
         for m in members
     )
     if finishing and not final:
         eta = "finalizing"
     else:
-        eta = _duration(elapsed * (1 - fraction) / fraction) if fraction >= 0.02 and not final else "--:--:--"
+        eta = (
+            _duration(elapsed * (1 - fraction) / fraction)
+            if fraction >= 0.02 and not final
+            else "--:--:--"
+        )
     active = [
         f"{m['member'][-2:]}:{tracks[m['member']].describe()}"
-        for m in members if m["status"] == "pending"
+        for m in members
+        if m["status"] == "pending"
     ]
     preview = ", ".join(active[:3])
     if len(active) > 3:
-        preview += f", +{len(active)-3} more"
+        preview += f", +{len(active) - 3} more"
     line = (
         f"Ensemble [{bar}] {fraction:5.1%} | {completed}/{len(members)} done"
         + (f", {failed} failed" if failed else "")
@@ -136,7 +141,6 @@ def _display_progress(
         print("\r" + line[:150].ljust(150), end="", flush=True)
     else:
         print(("\r" if interactive else "") + line[:150], flush=True)
-
 
 
 def _sha256(path: Path) -> str:
@@ -157,7 +161,9 @@ def _write_json(path: Path, payload: dict) -> None:
 def _reserve_ensemble(root: Path) -> tuple[Path, Path, str]:
     """Reserve independent output and input namespaces without overwriting runs."""
     for _ in range(10):
-        identity = datetime.now(timezone.utc).strftime("ensemble_%Y%m%d_%H%M%S_%f_") + uuid.uuid4().hex[:8]
+        identity = (
+            datetime.now(timezone.utc).strftime("ensemble_%Y%m%d_%H%M%S_%f_") + uuid.uuid4().hex[:8]
+        )
         output = root / "output" / "ensembles" / identity
         source = root / "input" / "ensembles" / identity
         try:
@@ -217,9 +223,7 @@ def prepare_members(
             frozen_history = source / "historical_ohlcv.csv"
             shutil.copy2(original_history, frozen_history)
             shared_hash = _sha256(frozen_history)
-            prepared["historical_prices"]["path"] = (
-                f"ensembles/{identity}/historical_ohlcv.csv"
-            )
+            prepared["historical_prices"]["path"] = f"ensembles/{identity}/historical_ohlcv.csv"
 
         members: list[dict] = []
         for index in range(count):
@@ -272,7 +276,14 @@ def _execute_member(*, root: Path, member: dict, python: str) -> tuple[str, int]
         member["run_dir"],
     ]
     if member.get("_resume_from_checkpoint"):
-        command = [python, "-m", "run.simulation_main", "--continue", member["run_dir"], "--recover-checkpoint"]
+        command = [
+            python,
+            "-m",
+            "run.simulation_main",
+            "--continue",
+            member["run_dir"],
+            "--recover-checkpoint",
+        ]
     environment = os.environ.copy()
     environment["DAEDALUS_ENSEMBLE_WORKER"] = "1"
     environment["DAEDALUS_CHECKPOINT_EVERY"] = str(member.get("_checkpoint_every", 10))
@@ -285,7 +296,9 @@ def _execute_member(*, root: Path, member: dict, python: str) -> tuple[str, int]
     log_path = Path(member["run_dir"]) / "worker_console.log"
     process_started = time.monotonic()
     try:
-        with log_path.open("a" if member.get("_resume_from_checkpoint") else "w", encoding="utf-8") as log:
+        with log_path.open(
+            "a" if member.get("_resume_from_checkpoint") else "w", encoding="utf-8"
+        ) as log:
             if member.get("_resume_from_checkpoint"):
                 log.write("\n--- Ensemble recovery: resuming from last EoD checkpoint ---\n")
                 log.flush()
@@ -299,8 +312,10 @@ def _execute_member(*, root: Path, member: dict, python: str) -> tuple[str, int]
             )
         _write_json(
             Path(member["run_dir"]) / "worker_timing.json",
-            {"wall_seconds": round(time.monotonic() - process_started, 6),
-             "exit_code": result.returncode},
+            {
+                "wall_seconds": round(time.monotonic() - process_started, 6),
+                "exit_code": result.returncode,
+            },
         )
         return member["member"], result.returncode
     except OSError as exc:
@@ -327,7 +342,9 @@ def run_ensemble(
     from marketsim.market.historical_prices import load_historical_prices, load_simulation_dates
 
     if type(checkpoint_every) is not int or checkpoint_every < 0:
-        raise ValueError("checkpoint-every must be a nonnegative integer (0 disables periodic checkpoints)")
+        raise ValueError(
+            "checkpoint-every must be a nonnegative integer (0 disables periodic checkpoints)"
+        )
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
     if type(size) is not int or size < 1:
@@ -355,7 +372,9 @@ def run_ensemble(
     by_id = {member["member"]: member for member in members}
     failures: list[str] = []
     tracks = {
-        member["member"]: _WorkerProgress(Path(member["run_dir"]) / "worker_console.log", days=int(scenario["days"]))
+        member["member"]: _WorkerProgress(
+            Path(member["run_dir"]) / "worker_console.log", days=int(scenario["days"])
+        )
         for member in members
     }
     started = time.monotonic()
@@ -392,11 +411,15 @@ def run_ensemble(
                     pointer = directory / "checkpoints" / "checkpoint_latest.json"
                     try:
                         checkpoint_state = json.loads(pointer.read_text(encoding="utf-8"))
-                        if (not (directory / "daedalus.duckdb").is_file()
-                                or checkpoint_state.get("status") != "complete"):
+                        if (
+                            not (directory / "daedalus.duckdb").is_file()
+                            or checkpoint_state.get("status") != "complete"
+                        ):
                             raise ValueError("Missing completed DuckDB/checkpoint")
                     except (OSError, ValueError, json.JSONDecodeError) as exc:
-                        state["error"] = f"Worker exited successfully without a valid completed run: {exc}"
+                        state["error"] = (
+                            f"Worker exited successfully without a valid completed run: {exc}"
+                        )
                         code = 126
                 state["exit_code"] = code
                 state["status"] = "completed" if code == 0 else "failed"
@@ -421,7 +444,9 @@ def run_ensemble(
                 if sys.stdout.isatty():
                     print()  # Finish the live status line before a result message.
                 print(f"Ensemble {member_id}: {state['status']} (exit={code})", flush=True)
-        _display_progress(output=output, members=members, tracks=tracks, started=started, final=True)
+        _display_progress(
+            output=output, members=members, tracks=tracks, started=started, final=True
+        )
     if failures:
         raise RuntimeError(
             f"Ensemble {output.name}: {len(failures)}/{size} members failed. "
@@ -438,9 +463,16 @@ def _public_member(member: dict) -> dict:
 def _write_timing_summary(output: Path, members: list[dict]) -> None:
     """One comparison table for finished/in-progress members. No database writes."""
     columns = (
-        "member", "seed", "status", "days_recorded", "trading_and_eod_seconds",
-        "checkpoint_count", "checkpoint_seconds", "checkpoint_bytes",
-        "checkpoint_overhead_fraction", "worker_wall_seconds",
+        "member",
+        "seed",
+        "status",
+        "days_recorded",
+        "trading_and_eod_seconds",
+        "checkpoint_count",
+        "checkpoint_seconds",
+        "checkpoint_bytes",
+        "checkpoint_overhead_fraction",
+        "worker_wall_seconds",
     )
     summary = []
     for member in members:
@@ -448,7 +480,11 @@ def _write_timing_summary(output: Path, members: list[dict]) -> None:
         records = []
         if timing.is_file():
             try:
-                records = [json.loads(line) for line in timing.read_text(encoding="utf-8").splitlines() if line.strip()]
+                records = [
+                    json.loads(line)
+                    for line in timing.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
             except (OSError, ValueError):
                 records = []
         trade = sum(float(r.get("trading_and_eod_seconds") or 0) for r in records)
@@ -458,17 +494,27 @@ def _write_timing_summary(output: Path, members: list[dict]) -> None:
         worker_timing = None
         if worker_timing_file.is_file():
             try:
-                worker_timing = json.loads(worker_timing_file.read_text(encoding="utf-8")).get("wall_seconds")
+                worker_timing = json.loads(worker_timing_file.read_text(encoding="utf-8")).get(
+                    "wall_seconds"
+                )
             except (OSError, ValueError):
                 pass
-        summary.append({
-            "member": member["member"], "seed": member["seed"], "status": member["status"],
-            "days_recorded": len(records), "trading_and_eod_seconds": round(trade, 4),
-            "checkpoint_count": len(checkpoints), "checkpoint_seconds": round(cp_time, 4),
-            "checkpoint_bytes": sum(int(r.get("checkpoint_bytes") or 0) for r in checkpoints),
-            "checkpoint_overhead_fraction": round(cp_time / (trade + cp_time), 5) if trade + cp_time else 0,
-            "worker_wall_seconds": worker_timing,
-        })
+        summary.append(
+            {
+                "member": member["member"],
+                "seed": member["seed"],
+                "status": member["status"],
+                "days_recorded": len(records),
+                "trading_and_eod_seconds": round(trade, 4),
+                "checkpoint_count": len(checkpoints),
+                "checkpoint_seconds": round(cp_time, 4),
+                "checkpoint_bytes": sum(int(r.get("checkpoint_bytes") or 0) for r in checkpoints),
+                "checkpoint_overhead_fraction": round(cp_time / (trade + cp_time), 5)
+                if trade + cp_time
+                else 0,
+                "worker_wall_seconds": worker_timing,
+            }
+        )
     temp = output / "timing_summary.csv.tmp"
     with temp.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns)
@@ -491,7 +537,8 @@ def _checkpoint_pointer(directory: Path) -> dict | None:
 def _member_is_complete(directory: Path) -> bool:
     pointer = _checkpoint_pointer(directory)
     return bool(
-        pointer and pointer.get("status") == "complete"
+        pointer
+        and pointer.get("status") == "complete"
         and (directory / "daedalus.duckdb").is_file()
     )
 
@@ -503,7 +550,9 @@ def _validate_recovery(root: Path, output: Path, manifest: dict) -> list[dict]:
     expected_source = (root / "input" / "ensembles" / output.name).resolve()
     historical = expected_source / "historical_ohlcv.csv"
     expected_hash = manifest.get("historical_sha256")
-    if expected_hash is not None and (not historical.is_file() or _sha256(historical) != expected_hash):
+    if expected_hash is not None and (
+        not historical.is_file() or _sha256(historical) != expected_hash
+    ):
         raise ValueError("Frozen ensemble historical data changed or disappeared")
     seen: set[str] = set()
     members = manifest["members"]
@@ -527,8 +576,12 @@ def _validate_recovery(root: Path, output: Path, manifest: dict) -> list[dict]:
 
 
 def resume_ensemble(
-    *, root: Path, ensemble_dir: Path, workers: int = 2,
-    checkpoint_every: int | None = None, register_results: bool = True,
+    *,
+    root: Path,
+    ensemble_dir: Path,
+    workers: int = 2,
+    checkpoint_every: int | None = None,
+    register_results: bool = True,
 ) -> Path:
     """Recover an interrupted ensemble, preserving completed member directories.
 
@@ -550,7 +603,9 @@ def resume_ensemble(
         raise FileNotFoundError(f"No ensemble manifest at {path}")
     manifest = json.loads(path.read_text(encoding="utf-8"))
     members = _validate_recovery(root, output, manifest)
-    interval = manifest.get("checkpoint_every", 10) if checkpoint_every is None else checkpoint_every
+    interval = (
+        manifest.get("checkpoint_every", 10) if checkpoint_every is None else checkpoint_every
+    )
     if type(interval) is not int or interval < 0:
         raise ValueError("checkpoint-every must be a nonnegative integer")
     if workers > len(members):
@@ -590,16 +645,26 @@ def resume_ensemble(
         print(f"Ensemble {output.name}: all {len(members)} members already complete.", flush=True)
         return output
     tracks = {
-        m["member"]: _WorkerProgress(Path(m["run_dir"]) / "worker_console.log", days=int(
-            yaml.safe_load((root / "input" / m["config"]).read_text(encoding="utf-8"))["days"]
-        )) for m in todo
+        m["member"]: _WorkerProgress(
+            Path(m["run_dir"]) / "worker_console.log",
+            days=int(
+                yaml.safe_load((root / "input" / m["config"]).read_text(encoding="utf-8"))["days"]
+            ),
+        )
+        for m in todo
     }
     started = time.monotonic()
-    print(f"Recovering {output.name}: {len(todo)} unfinished of {len(members)} members, "
-          f"{workers} workers, periodic checkpoint interval {interval} EoDs", flush=True)
+    print(
+        f"Recovering {output.name}: {len(todo)} unfinished of {len(members)} members, "
+        f"{workers} workers, periodic checkpoint interval {interval} EoDs",
+        flush=True,
+    )
     failures = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        pending = {pool.submit(_execute_member, root=root, member=m, python=sys.executable): m for m in todo}
+        pending = {
+            pool.submit(_execute_member, root=root, member=m, python=sys.executable): m
+            for m in todo
+        }
         last_report = 0.0
         while pending:
             finished, _ = wait(pending, timeout=1.0, return_when=FIRST_COMPLETED)
@@ -624,8 +689,13 @@ def resume_ensemble(
                 elif register_results and "PYTEST_CURRENT_TEST" not in os.environ:
                     try:
                         from marketsim.database.run_registry import observe_stage
-                        observe_stage(root=root, stage_dir=Path(member["run_dir"]),
-                                      status="completed", scenario_name=Path(member["config"]).name)
+
+                        observe_stage(
+                            root=root,
+                            stage_dir=Path(member["run_dir"]),
+                            status="completed",
+                            scenario_name=Path(member["config"]).name,
+                        )
                     except Exception as exc:
                         member["registry_warning"] = str(exc)
                 manifest["members"] = [_public_member(m) for m in members]
@@ -636,5 +706,7 @@ def resume_ensemble(
                 print(f"Recovered {name}: {member['status']} (exit={code})", flush=True)
     _display_progress(output=output, members=todo, tracks=tracks, started=started, final=True)
     if failures:
-        raise RuntimeError(f"Ensemble recovery: {len(failures)} member(s) failed: {', '.join(failures)}")
+        raise RuntimeError(
+            f"Ensemble recovery: {len(failures)} member(s) failed: {', '.join(failures)}"
+        )
     return output

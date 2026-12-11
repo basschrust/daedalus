@@ -388,7 +388,7 @@ class Security(ABC):
                 "close": price,
                 "volume": volume,
             }
-        # TODO: update indices which this security is a component of
+        # TODO: update securities_indices which this security is a component of
 
     def record_trade(self, matched_order: MatchedOrder) -> None:
         self.last_traded_price = matched_order.price

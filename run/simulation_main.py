@@ -591,11 +591,14 @@ def main(argv: list[str] | None = None) -> None:
         help="First member seed (default: seed from selected YAML)",
     )
     parser.add_argument(
-        "--resume-ensemble", type=Path,
+        "--resume-ensemble",
+        type=Path,
         help="Complete unfinished members of an existing ensemble in place",
     )
     parser.add_argument(
-        "--checkpoint-every", type=int, default=None,
+        "--checkpoint-every",
+        type=int,
+        default=None,
         help="Ensemble EoD checkpoint interval (default: 10, 0 disables)",
     )
     parser.add_argument(
@@ -627,16 +630,29 @@ def main(argv: list[str] | None = None) -> None:
     if args.checkpoint_every is not None and args.checkpoint_every < 0:
         parser.error("--checkpoint-every must be 0 or a positive integer")
     if args.resume_ensemble is not None:
-        if (args.config or args.dataset or args.continue_run is not None
-            or args.ensemble_size is not None or args.ensemble_seed is not None
-            or args.run_dir is not None or args.stop_after_day is not None
-            or args.prepare_only or args.check_scenarios or args.refresh_data
-            or args.ikaros_db is not None or args.recover_checkpoint
-            or args.extend_days is not None or args.report_only or args.agent_report_only):
+        if (
+            args.config
+            or args.dataset
+            or args.continue_run is not None
+            or args.ensemble_size is not None
+            or args.ensemble_seed is not None
+            or args.run_dir is not None
+            or args.stop_after_day is not None
+            or args.prepare_only
+            or args.check_scenarios
+            or args.refresh_data
+            or args.ikaros_db is not None
+            or args.recover_checkpoint
+            or args.extend_days is not None
+            or args.report_only
+            or args.agent_report_only
+        ):
             parser.error("--resume-ensemble accepts only --workers and --checkpoint-every")
         try:
             output = resume_ensemble(
-                root=ROOT, ensemble_dir=args.resume_ensemble, workers=args.workers,
+                root=ROOT,
+                ensemble_dir=args.resume_ensemble,
+                workers=args.workers,
                 checkpoint_every=args.checkpoint_every,
             )
         except (ValueError, RuntimeError, FileNotFoundError, OSError) as exc:
@@ -792,7 +808,9 @@ def main(argv: list[str] | None = None) -> None:
                     size=args.ensemble_size,
                     workers=args.workers,
                     base_seed=args.ensemble_seed,
-                    checkpoint_every=(10 if args.checkpoint_every is None else args.checkpoint_every),
+                    checkpoint_every=(
+                        10 if args.checkpoint_every is None else args.checkpoint_every
+                    ),
                 )
             except (ValueError, RuntimeError, FileNotFoundError) as exc:
                 parser.exit(2, f"Ensemble failed: {exc}\n")

@@ -36,8 +36,8 @@ def test_calculate_group_flows_executes_transaction_and_joins_both_agents():
     assert sql[0] == "BEGIN TRANSACTION"
     assert sql[1] == "DELETE FROM L1_GROUP_FLOWS"
     assert "INSERT INTO L1_GROUP_FLOWS" in sql[2]
-    assert "JOIN AGENTS A" in sql[2]
-    assert "JOIN AGENTS CP" in sql[2]
+    assert "JOIN AGENT_DEFINITIONS A" in sql[2]
+    assert "JOIN AGENT_DEFINITIONS CP" in sql[2]
     assert "T_CP.ORDER_ID = T.MATCHED_WITH" in sql[2]
     assert sql[3] == "COMMIT"
 

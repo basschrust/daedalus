@@ -16,12 +16,12 @@ EXPECTED_TABLES = {
     "eod_agent_var_montecarlo",
     "risk_l2_instrument_statistics",
     "risk_l2_pair_statistics",
-    "securities",
-    "indices",
-    "index_components",
-    "futures",
-    "options",
-    "agents",
+    "securities_definition",
+    "securities_indices",
+    "securities_index_components",
+    "securities_futures",
+    "securities_options",
+    "agent_definitions",
     "agent_position_history",
     "agent_futures_position_history",
     "agent_futures_value_history",
@@ -32,15 +32,15 @@ EXPECTED_TABLES = {
     "eod_agent_portfolio_value",
     "agent_cash_history",
     "eod_agent_cash",
-    "traded_prices",
+    "market_prices",
     "eod_prices",
-    "index_values",
+    "market_index_values",
     "eod_index_values",
-    "future_rates",
+    "market_future_rates",
     "eod_future_rates",
-    "orders",
-    "trades",
-    "option_expiration",
+    "market_orders",
+    "market_trades",
+    "market_option_expiration",
     "l1_group_flows",
     "l1_eod_group_flows",
 }
@@ -231,7 +231,7 @@ def test_save_security(repository: Repository, stock_tnt: Security):
                                                   s.name,
                                                   s.eod_status,
                                                   s.reference_price
-                                          FROM securities s""").fetchdf()
+                                          FROM securities_definition s""").fetchdf()
 
     # TODO: duplicates?  there are currently 2 rows as Security.__init__  already saves the security
     assert ret.shape == (1, 6)
@@ -253,7 +253,7 @@ def test_save_agent(repository: Repository, agent_long_put_option_expiration_day
                                                 name,
                                                 group_name,
                                                 configuration
-                                            FROM agents""").fetchdf()
+                                            FROM agent_definitions""").fetchdf()
     row = ret.iloc[0]
 
     assert ret.shape == (1, 4)
@@ -353,7 +353,7 @@ def test_save_eod_cash_2(repository: Repository, agent_sophisticated_1: Agent):
 
 def test_save_traded_prices(repository: Repository):
     ret = repository.connection.execute("""SELECT *
-                FROM traded_prices""").fetchdf()
+                FROM market_prices""").fetchdf()
 
     assert ret.shape == (0, 9)
 
@@ -367,21 +367,21 @@ def test_save_eod_prices(repository: Repository):
 
 def test_save_orders(repository: Repository):
     ret = repository.connection.execute("""SELECT *
-                    FROM orders""").fetchdf()
+                    FROM market_orders""").fetchdf()
 
     assert ret.shape == (0, 13)
 
 
 def test_save_trades(repository: Repository):
     ret = repository.connection.execute("""SELECT *
-                    FROM trades""").fetchdf()
+                    FROM market_trades""").fetchdf()
 
     assert ret.shape == (0, 12)
 
 
 def test_save_option_expiration(repository: Repository, option_call_before_expiration_itm):
     ret = repository.connection.execute("""SELECT *
-                    FROM option_expiration""").fetchdf()
+                    FROM market_option_expiration""").fetchdf()
 
     assert ret.shape == (0, 4)
 

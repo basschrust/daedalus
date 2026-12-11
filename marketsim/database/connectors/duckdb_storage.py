@@ -98,7 +98,7 @@ class Repository:
 
         # securities
         self.connection.execute("""
-            CREATE TABLE IF NOT EXISTS securities (
+            CREATE TABLE IF NOT EXISTS securities_definition (
                     asset_id INTEGER,
                     instrument_class STRING,
                     market_type STRING,
@@ -112,7 +112,7 @@ class Repository:
 
         # indices
         self.connection.execute("""
-            CREATE TABLE IF NOT EXISTS indices (
+            CREATE TABLE IF NOT EXISTS securities_indices (
                     index_id INTEGER,
                     name STRING,
                     short_name STRING
@@ -122,7 +122,7 @@ class Repository:
         # components of each index
         # TODO: watch out, this may change through time!
         self.connection.execute("""
-            CREATE TABLE IF NOT EXISTS index_components (
+            CREATE TABLE IF NOT EXISTS securities_index_components (
                 index_id INTEGER,
                 asset_id INTEGER,
                 weight DOUBLE,
@@ -132,7 +132,7 @@ class Repository:
 
         # future contracts on indices / underlying_type stock/index
         self.connection.execute("""
-            CREATE TABLE IF NOT EXISTS futures (
+            CREATE TABLE IF NOT EXISTS securities_futures (
                     contract_id INTEGER,
                     underlying_type STRING,
                     underlying_id INTEGER,
@@ -146,7 +146,7 @@ class Repository:
 
         # derivatives
         self.connection.execute("""
-                    CREATE TABLE IF NOT EXISTS options (
+                    CREATE TABLE IF NOT EXISTS securities_options (
                             asset_id INTEGER,
                             underlying_id INTEGER,
                             configuration STRING,
@@ -157,7 +157,7 @@ class Repository:
 
         # agents - subjects of the simulation
         self.connection.execute("""
-                    CREATE TABLE IF NOT EXISTS agents (
+                    CREATE TABLE IF NOT EXISTS agent_definitions (
                             agent_id INTEGER,
                             name STRING,
                             group_name STRING,
@@ -277,7 +277,7 @@ class Repository:
         # Market situation
         # traded prices # TODO: add volume_by_value (?)
         self.connection.execute("""
-                    CREATE TABLE IF NOT EXISTS traded_prices (
+                    CREATE TABLE IF NOT EXISTS market_prices (
                         day       INTEGER,
                         time_tick INTEGER,
                         asset_id  INTEGER,
@@ -306,7 +306,7 @@ class Repository:
 
         # index values
         self.connection.execute("""
-                            CREATE TABLE IF NOT EXISTS index_values (
+                            CREATE TABLE IF NOT EXISTS market_index_values (
                                 day       INTEGER,
                                 time_tick INTEGER,
                                 index_id  INTEGER,
@@ -331,7 +331,7 @@ class Repository:
 
         # futures intraday
         self.connection.execute("""
-                    CREATE TABLE IF NOT EXISTS future_rates (
+                    CREATE TABLE IF NOT EXISTS market_future_rates (
                             contract_id INTEGER,
                             day INTEGER,
                             time_tick INTEGER,
@@ -364,7 +364,7 @@ class Repository:
 
         # orders
         self.connection.execute("""
-                    CREATE TABLE IF NOT EXISTS orders (
+                    CREATE TABLE IF NOT EXISTS market_orders (
                         day INTEGER,
                         price DOUBLE,
                         order_type INTEGER,
@@ -383,7 +383,7 @@ class Repository:
 
         # trades / matched orders
         self.connection.execute("""
-                    CREATE TABLE IF NOT EXISTS trades (
+                    CREATE TABLE IF NOT EXISTS market_trades (
                         day INTEGER,
                         asset_id INTEGER,
                         agent_id INTEGER,
@@ -400,7 +400,7 @@ class Repository:
                 """)
 
         self.connection.execute("""
-                CREATE TABLE IF NOT EXISTS option_expiration (
+                CREATE TABLE IF NOT EXISTS market_option_expiration (
                     day INTEGER,
                     asset_id INTEGER,
                     exercise_price DOUBLE,
@@ -443,7 +443,7 @@ class Repository:
     def save_security(self, security: Security) -> None:
         self.connection.execute(
             """
-            INSERT INTO securities (
+            INSERT INTO securities_definition (
                 asset_id,
                 instrument_class,
                 market_type,
@@ -468,7 +468,7 @@ class Repository:
     def save_index(self, index: Index) -> None:
         self.connection.execute(
             """
-            INSERT INTO indices (
+            INSERT INTO securities_indices (
                 index_id,
                 name,
                 short_name
@@ -481,7 +481,7 @@ class Repository:
         self.connection.register("components_df", components_df)
         try:
             self.connection.execute("""
-                INSERT INTO index_components (
+                INSERT INTO securities_index_components (
                     index_id,
                     asset_id,
                     weight,
@@ -500,7 +500,7 @@ class Repository:
     def save_future(self, future: Future) -> None:
         self.connection.execute(
             query="""
-            INSERT INTO futures (contract_id, underlying_type, underlying_id,
+            INSERT INTO securities_futures (contract_id, underlying_type, underlying_id,
                                 expiration_day, multiplier, name, short_name)
             VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
@@ -521,7 +521,7 @@ class Repository:
     def save_agent(self, agent: Agent) -> None:
         self.connection.execute(
             """
-            INSERT INTO agents (
+            INSERT INTO agent_definitions (
                 agent_id,
                 name,
                 group_name,
@@ -700,13 +700,13 @@ class Repository:
 
         if "theoretical" in traded_prices_df.columns:
             self.connection.execute("""
-                            INSERT INTO traded_prices
+                            INSERT INTO market_prices
                             SELECT day, time_tick, asset_id, open, high, low, close, volume, theoretical
                             FROM traded_prices_df      
                         """)
         else:
             self.connection.execute("""
-                INSERT INTO traded_prices
+                INSERT INTO market_prices
                 SELECT day, time_tick, asset_id, open, high, low, close, volume, NULL
                 FROM traded_prices_df      
             """)
@@ -736,7 +736,7 @@ class Repository:
         # with duckdb.connect(self.localdb) as conn:
         self.connection.register("orders_df", orders_df)
         self.connection.execute("""
-            INSERT INTO orders
+            INSERT INTO market_orders
             SELECT  day,
                     price,
                     order_type,
@@ -758,7 +758,7 @@ class Repository:
         # matched_orders aka trades
         self.connection.register("trades_df", trades_df)
         self.connection.execute("""
-            INSERT INTO trades (day, asset_id, agent_id, executed_time, matched_with, executed_mode, executed_price,
+            INSERT INTO market_trades (day, asset_id, agent_id, executed_time, matched_with, executed_mode, executed_price,
                     order_id, order_side, executed_volume, cash, phase)
             SELECT day,
                     asset_id,
@@ -780,7 +780,7 @@ class Repository:
         self.connection.register("option_expiration_df", option_expiration_df)
 
         self.connection.execute("""
-        INSERT INTO option_expiration (day, asset_id, exercise_price, premium)
+        INSERT INTO market_option_expiration (day, asset_id, exercise_price, premium)
         SELECT day, asset_id, exercise_price, premium
         FROM option_expiration_df
         """)
@@ -915,14 +915,14 @@ class Repository:
         self.connection.execute(
             query="""
                 INSERT INTO
-                    index_values (day, time_tick, index_id, open, high, low, close)
+                    market_index_values (day, time_tick, index_id, open, high, low, close)
                 SELECT tp.day, tp.time_tick, ic.index_id,
                         sum(ic.VALUATION_COEFFICIENT * tp."open" ),
                         sum(ic.VALUATION_COEFFICIENT * tp."close" ),
                         sum(ic.VALUATION_COEFFICIENT * tp."close" ),
                         sum(ic.VALUATION_COEFFICIENT * tp."close" ),
-                FROM index_components ic
-                LEFT JOIN traded_prices tp
+                FROM securities_index_components ic
+                LEFT JOIN market_prices tp
                     ON ic.asset_id = tp.asset_id
                 WHERE tp.day = ?
                 GROUP BY tp.day, tp.time_tick, ic.index_id
@@ -940,7 +940,7 @@ class Repository:
                     MAX(iv."close" ) as high,
                     MIN(iv."close" ) as low,
                     LAST(iv."close" ORDER BY iv.time_tick) AS close,
-                FROM main.index_values iv 
+                FROM main.market_index_values iv 
                 WHERE iv."day" = ?
                 GROUP BY iv.day, iv.index_id""",
             parameters=[day],

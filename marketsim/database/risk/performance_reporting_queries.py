@@ -19,7 +19,7 @@ def load_performance_data(
         raise FileNotFoundError(f"Simulation database not found: {db_path}")
     with duckdb.connect(str(db_path), read_only=True) as conn:
         tables = {str(row[0]).lower() for row in conn.execute("SHOW TABLES").fetchall()}
-        required = {"eod_agent_performance", "eod_agent_performance_metrics", "agents"}
+        required = {"eod_agent_performance", "eod_agent_performance_metrics", "agent_definitions"}
         if required - tables:
             return (
                 pd.DataFrame(columns=DAILY_COLUMNS),
@@ -36,7 +36,7 @@ def load_performance_data(
             + ", ".join(METRIC_COLUMNS)
             + " FROM eod_agent_performance_metrics ORDER BY day, agent_id, pnl_basis"
         ).fetchdf()
-        agents = conn.execute("SELECT agent_id, group_name, name FROM agents").fetchdf()
+        agents = conn.execute("SELECT agent_id, group_name, name FROM agent_definitions").fetchdf()
     if daily.duplicated(["day", "agent_id"]).any():
         raise ValueError("Duplicate daily agent performance records")
     if metrics.duplicated(["day", "agent_id", "pnl_basis"]).any():

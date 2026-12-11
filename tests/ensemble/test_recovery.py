@@ -1,4 +1,5 @@
 """Crash recovery must never overwrite completed simulations or regenerate inputs."""
+
 from __future__ import annotations
 
 import json
@@ -6,16 +7,19 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import yaml
 
 from marketsim.ensemble import runner
 
 
 def _project(root: Path, count: int = 10):
     (root / "input" / "market_data").mkdir(parents=True)
-    (root / "input" / "market_data" / "a.csv").write_text("symbol,date,open,high,low,close,volume\nA,2026-01-01,1,1,1,1,1\n")
+    (root / "input" / "market_data" / "a.csv").write_text(
+        "symbol,date,open,high,low,close,volume\nA,2026-01-01,1,1,1,1,1\n"
+    )
     scenario = {
-        "seed": 10001, "days": 30, "database": {"driver": "duckdb"},
+        "seed": 10001,
+        "days": 30,
+        "database": {"driver": "duckdb"},
         "markets": {"A": {"instrument_class": "stock"}},
         "historical_prices": {"enabled": True, "path": "market_data/a.csv"},
     }
@@ -45,12 +49,14 @@ def test_recovery_skips_six_completed_and_restarts_four(monkeypatch, tmp_path):
         return member["member"], 0
 
     monkeypatch.setattr(runner, "_execute_member", fake_worker)
-    result = runner.resume_ensemble(root=tmp_path, ensemble_dir=output, workers=2, register_results=False)
+    result = runner.resume_ensemble(
+        root=tmp_path, ensemble_dir=output, workers=2, register_results=False
+    )
     assert result == output
-    assert sorted(calls) == [
-        (f"member_{i:06d}", 10000 + i, 10) for i in range(7, 11)
-    ]
-    assert all((Path(m["run_dir"]) / "daedalus.duckdb").read_bytes() == b"complete-db" for m in members)
+    assert sorted(calls) == [(f"member_{i:06d}", 10000 + i, 10) for i in range(7, 11)]
+    assert all(
+        (Path(m["run_dir"]) / "daedalus.duckdb").read_bytes() == b"complete-db" for m in members
+    )
     assert len(list((output / "recovery_archive").iterdir())) == 2
     manifest = json.loads((output / "manifest.json").read_text())
     assert all(m["status"] == "completed" for m in manifest["members"])
@@ -70,13 +76,17 @@ def test_paused_checkpoint_continues_in_place(monkeypatch, tmp_path):
         '{"checkpoint":"day_0010","status":"paused"}', encoding="utf-8"
     )
     seen = []
+
     def fake_worker(*, root, member, python):
         seen.append((bool(member.get("_resume_from_checkpoint")), member["_checkpoint_every"]))
         _complete_pointer = folder / "checkpoints" / "checkpoint_latest.json"
         _complete_pointer.write_text('{"status":"complete"}')
         return member["member"], 0
+
     monkeypatch.setattr(runner, "_execute_member", fake_worker)
-    runner.resume_ensemble(root=tmp_path, ensemble_dir=output, workers=1, checkpoint_every=5, register_results=False)
+    runner.resume_ensemble(
+        root=tmp_path, ensemble_dir=output, workers=1, checkpoint_every=5, register_results=False
+    )
     assert seen == [(True, 5)]
     assert not (output / "recovery_archive").exists()
 
@@ -102,10 +112,12 @@ def test_resume_worker_uses_existing_checkpoint_cli(monkeypatch, tmp_path):
     member["_resume_from_checkpoint"] = True
     member["_checkpoint_every"] = 10
     observed = {}
+
     def fake_run(command, **kwargs):
         observed["command"] = command
         observed["env"] = kwargs["env"]
         return SimpleNamespace(returncode=0)
+
     monkeypatch.setattr(runner.subprocess, "run", fake_run)
     runner._execute_member(root=tmp_path, member=member, python="python")
     assert observed["command"][-3:] == ["--continue", member["run_dir"], "--recover-checkpoint"]
@@ -122,10 +134,12 @@ def test_terminal_checkpoint_finishes_reports_in_place(monkeypatch, tmp_path):
         '{"checkpoint":"day_0030","status":"terminal"}', encoding="utf-8"
     )
     seen = []
+
     def fake_worker(*, root, member, python):
         seen.append(member.get("_resume_from_checkpoint"))
         (folder / "checkpoints" / "checkpoint_latest.json").write_text('{"status":"complete"}')
         return member["member"], 0
+
     monkeypatch.setattr(runner, "_execute_member", fake_worker)
     runner.resume_ensemble(root=tmp_path, ensemble_dir=output, workers=1, register_results=False)
     assert seen == [True]

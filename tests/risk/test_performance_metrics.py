@@ -65,9 +65,9 @@ def _database():
         CREATE TABLE eod_agent_cash (day INTEGER, agent_id INTEGER, cash DOUBLE, currency VARCHAR);
         CREATE TABLE eod_agent_futures_value (day INTEGER, agent_id INTEGER, asset_id INTEGER, collateral DOUBLE);
         CREATE TABLE eod_prices (day INTEGER, asset_id INTEGER, close DOUBLE);
-        CREATE TABLE indices (index_id INTEGER, name VARCHAR, short_name VARCHAR);
+        CREATE TABLE securities_indices (index_id INTEGER, name VARCHAR, short_name VARCHAR);
         CREATE TABLE eod_index_values (day INTEGER, index_id INTEGER, close DOUBLE);
-        INSERT INTO indices VALUES (10,'WIG20','WIG20');
+        INSERT INTO securities_indices VALUES (10,'WIG20','WIG20');
         INSERT INTO eod_index_values VALUES (0,10,2500),(1,10,2550);
         INSERT INTO eod_prices VALUES (0,1,100),(1,1,105),(0,2,3000),(1,2,3010);
         INSERT INTO eod_agent_positions VALUES (0,7,1,2);

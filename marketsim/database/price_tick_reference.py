@@ -164,7 +164,7 @@ def ensure_price_rule_tables(repository: Any, *, reference_dir: Path | None = No
     connection, marker = _connection(repository)
     _run(
         connection,
-        """CREATE TABLE IF NOT EXISTS price_rule_ranges (
+        """CREATE TABLE IF NOT EXISTS market_price_rule_ranges (
         schedule_id VARCHAR(100) NOT NULL,
         rule_set VARCHAR(100) NOT NULL,
         valid_from DATE NOT NULL,
@@ -177,7 +177,7 @@ def ensure_price_rule_tables(repository: Any, *, reference_dir: Path | None = No
     )
     _run(
         connection,
-        """CREATE TABLE IF NOT EXISTS price_rule_ticks (
+        """CREATE TABLE IF NOT EXISTS market_price_rule_ticks (
         schedule_id VARCHAR(100) NOT NULL,
         range_id INTEGER NOT NULL,
         band VARCHAR(100) NOT NULL,
@@ -187,18 +187,18 @@ def ensure_price_rule_tables(repository: Any, *, reference_dir: Path | None = No
     )
     counts = _fetch(
         connection,
-        "SELECT (SELECT COUNT(*) FROM price_rule_ranges), (SELECT COUNT(*) FROM price_rule_ticks)",
+        "SELECT (SELECT COUNT(*) FROM market_price_rule_ranges), (SELECT COUNT(*) FROM market_price_rule_ticks)",
     )[0]
     if tuple(int(x) for x in counts) == (0, 0):
         ranges, ticks = _seed_rows(reference_dir or REFERENCE_DIR)
 
         insert_ranges = (
-            "INSERT INTO price_rule_ranges "
+            "INSERT INTO market_price_rule_ranges "
             "(schedule_id,rule_set,valid_from,valid_to,range_id,price_from,price_to) "
             f"VALUES ({','.join([marker] * 7)})"
         )
         insert_ticks = (
-            "INSERT INTO price_rule_ticks "
+            "INSERT INTO market_price_rule_ticks "
             "(schedule_id,range_id,band,tick_size) "
             f"VALUES ({','.join([marker] * 4)})"
         )
@@ -261,7 +261,7 @@ def load_price_rule_schedule_from_db(
     conn, marker = _connection(repository)
     versions = _fetch(
         conn,
-        "SELECT schedule_id FROM price_rule_ranges "
+        "SELECT schedule_id FROM market_price_rule_ranges "
         f"WHERE rule_set={marker} AND valid_from<={marker} "
         f"AND (valid_to IS NULL OR valid_to>{marker}) "
         "GROUP BY schedule_id ORDER BY schedule_id",
@@ -275,12 +275,12 @@ def load_price_rule_schedule_from_db(
     all_ranges = _fetch(
         conn,
         "SELECT range_id, price_from, price_to, valid_from, valid_to, rule_set "
-        f"FROM price_rule_ranges WHERE schedule_id={marker} ORDER BY range_id",
+        f"FROM market_price_rule_ranges WHERE schedule_id={marker} ORDER BY range_id",
         (schedule_id,),
     )
     all_ticks = _fetch(
         conn,
-        "SELECT range_id, band, tick_size FROM price_rule_ticks "
+        "SELECT range_id, band, tick_size FROM market_price_rule_ticks "
         f"WHERE schedule_id={marker} ORDER BY range_id, band",
         (schedule_id,),
     )

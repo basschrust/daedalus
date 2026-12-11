@@ -263,12 +263,16 @@ def test_agent_ranking_uses_full_period_median_not_last_day():
 def test_derivative_exposure_reads_option_and_futures_eod_positions(tmp_path):
     db = tmp_path / "daedalus.duckdb"
     with duckdb.connect(str(db)) as conn:
-        conn.execute("CREATE TABLE agents (agent_id INTEGER)")
-        conn.execute("INSERT INTO agents VALUES (10), (11), (12), (13)")
-        conn.execute("CREATE TABLE securities (asset_id INTEGER, instrument_class VARCHAR)")
-        conn.execute("INSERT INTO securities VALUES (1, 'stock'), (2, 'option'), (3, 'option')")
-        conn.execute("CREATE TABLE futures (contract_id INTEGER)")
-        conn.execute("INSERT INTO futures VALUES (9)")
+        conn.execute("CREATE TABLE agent_definitions (agent_id INTEGER)")
+        conn.execute("INSERT INTO agent_definitions VALUES (10), (11), (12), (13)")
+        conn.execute(
+            "CREATE TABLE securities_definition (asset_id INTEGER, instrument_class VARCHAR)"
+        )
+        conn.execute(
+            "INSERT INTO securities_definition VALUES (1, 'stock'), (2, 'option'), (3, 'option')"
+        )
+        conn.execute("CREATE TABLE securities_futures (contract_id INTEGER)")
+        conn.execute("INSERT INTO securities_futures VALUES (9)")
         conn.execute(
             "CREATE TABLE eod_agent_positions "
             "(day INTEGER, agent_id INTEGER, asset_id INTEGER, position INTEGER)"
@@ -310,7 +314,7 @@ def test_derivative_exposure_reads_option_and_futures_eod_positions(tmp_path):
 def test_derivative_exposure_errors_on_missing_tables(tmp_path):
     db = tmp_path / "daedalus.duckdb"
     with duckdb.connect(str(db)) as conn:
-        conn.execute("CREATE TABLE agents(agent_id INTEGER)")
+        conn.execute("CREATE TABLE agent_definitions(agent_id INTEGER)")
     with pytest.raises(ValueError, match="derivative-position tables"):
         load_derivative_exposure(db)
 
@@ -346,11 +350,17 @@ def test_missing_derivative_inventory_is_not_silently_labelled_flat(tmp_path, mo
 def test_wig20_greeks_uses_actual_agent_option_tables(tmp_path):
     db = tmp_path / "daedalus.duckdb"
     with duckdb.connect(str(db)) as conn:
-        conn.execute("CREATE TABLE agents (agent_id INTEGER, group_name VARCHAR, name VARCHAR)")
-        conn.execute("INSERT INTO agents VALUES (10, 'MM', 'Agent 10'), (11, 'Noise', 'Agent 11')")
-        conn.execute("CREATE TABLE indices (index_id INTEGER, name VARCHAR, short_name VARCHAR)")
         conn.execute(
-            "INSERT INTO indices VALUES (7, 'WIG Twenty', 'WIG20'), (8, 'Other', 'mWIG40')"
+            "CREATE TABLE agent_definitions (agent_id INTEGER, group_name VARCHAR, name VARCHAR)"
+        )
+        conn.execute(
+            "INSERT INTO agent_definitions VALUES (10, 'MM', 'Agent 10'), (11, 'Noise', 'Agent 11')"
+        )
+        conn.execute(
+            "CREATE TABLE securities_indices (index_id INTEGER, name VARCHAR, short_name VARCHAR)"
+        )
+        conn.execute(
+            "INSERT INTO securities_indices VALUES (7, 'WIG Twenty', 'WIG20'), (8, 'Other', 'mWIG40')"
         )
         conn.execute(
             "CREATE TABLE eod_agent_option_greeks ("
@@ -402,10 +412,14 @@ def test_wig20_greeks_uses_actual_agent_option_tables(tmp_path):
 def test_older_schema_can_recover_gamma_from_per_option_table(tmp_path):
     db = tmp_path / "daedalus.duckdb"
     with duckdb.connect(str(db)) as conn:
-        conn.execute("CREATE TABLE agents (agent_id INTEGER, group_name VARCHAR, name VARCHAR)")
-        conn.execute("INSERT INTO agents VALUES (10, 'MM', 'A10')")
-        conn.execute("CREATE TABLE indices (index_id INTEGER, name VARCHAR, short_name VARCHAR)")
-        conn.execute("INSERT INTO indices VALUES (7, 'WIG20', 'WIG20')")
+        conn.execute(
+            "CREATE TABLE agent_definitions (agent_id INTEGER, group_name VARCHAR, name VARCHAR)"
+        )
+        conn.execute("INSERT INTO agent_definitions VALUES (10, 'MM', 'A10')")
+        conn.execute(
+            "CREATE TABLE securities_indices (index_id INTEGER, name VARCHAR, short_name VARCHAR)"
+        )
+        conn.execute("INSERT INTO securities_indices VALUES (7, 'WIG20', 'WIG20')")
         conn.execute(
             "CREATE TABLE eod_agent_option_greeks ("
             "day INTEGER, agent_id INTEGER, asset_id INTEGER, underlying_id INTEGER, "
@@ -426,7 +440,7 @@ def test_older_schema_can_recover_gamma_from_per_option_table(tmp_path):
 def test_missing_greeks_table_does_not_block_var_reporting(tmp_path):
     db = tmp_path / "daedalus.duckdb"
     with duckdb.connect(str(db)) as conn:
-        conn.execute("CREATE TABLE agents(agent_id INTEGER)")
+        conn.execute("CREATE TABLE agent_definitions(agent_id INTEGER)")
     result = load_wig20_greeks(db)
     assert result.empty
     assert "eod_agent_option_greeks" in result.attrs["diagnostic"]
