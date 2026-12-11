@@ -370,12 +370,44 @@ def test_save_orders(repository: Repository):
     ret = repository.connection.execute("""SELECT *
                     FROM market_orders""").fetchdf()
 
-    assert ret.shape == (0, 17)
+    assert ret.shape == (0, 18)
+
+
+def test_save_orders_preserves_root_and_parent_ids(repository: Repository):
+    row = pd.DataFrame(
+        [
+            {
+                "day": 0,
+                "price": 100.0,
+                "order_type": 1,
+                "quantity": 6,
+                "agent_id": 11,
+                "time": 4,
+                "order_id": 102,
+                "asset_id": 7,
+                "executed_price": None,
+                "executed_mode": None,
+                "parent_id": 101,
+                "root_order_id": 100,
+                "matched_with": None,
+                "valid_until": None,
+                "status": "UNMATCHED",
+                "cancel_reason": None,
+                "cancel_time": None,
+                "executed_quantity": 0,
+            }
+        ]
+    )
+    repository.save_orders(orders_df=row)
+    actual = repository.connection.execute(
+        "SELECT order_id, parent_id, root_order_id FROM market_orders"
+    ).fetchone()
+    assert actual == (102, 101, 100)
 
 
 def test_save_executions(repository: Repository):
     ret = repository.connection.execute("SELECT * FROM market_executions").fetchdf()
-    assert ret.shape == (0, 15)
+    assert ret.shape == (0, 14)
 
 
 def test_save_executions_roundtrip_and_primary_key(repository: Repository):
@@ -384,7 +416,6 @@ def test_save_executions_roundtrip_and_primary_key(repository: Repository):
     row = pd.DataFrame(
         [
             {
-                "execution_id": "7:0:1",
                 "day": 0,
                 "time_tick": 4,
                 "event_seq": 3,
@@ -396,8 +427,7 @@ def test_save_executions_roundtrip_and_primary_key(repository: Repository):
                 "sell_order_id": 102,
                 "buy_agent_id": 11,
                 "sell_agent_id": 12,
-                "aggressor_order_id": 102,
-                "passive_order_id": 101,
+                "aggressor_side": "SELL",
                 "trading_phase": "continuous",
             }
         ]
@@ -405,11 +435,39 @@ def test_save_executions_roundtrip_and_primary_key(repository: Repository):
     repository.save_executions(executions_df=row)
     frame = repository.connection.execute("SELECT * FROM market_executions").fetchdf()
     assert len(frame) == 1
-    assert frame.iloc[0]["execution_id"] == "7:0:1"
+    assert int(frame.iloc[0]["execution_id"]) == 1
+    assert frame.iloc[0]["aggressor_side"] == "SELL"
     assert frame.iloc[0]["quantity"] == 6
     assert frame.iloc[0]["event_seq"] == 3
+    # Idempotency is enforced by the unique exchange-event identity, not
+    # by a caller-provided execution ID.
     with raises(Exception):
         repository.save_executions(executions_df=row)
+
+
+def test_execution_id_increments_across_assets(repository: Repository):
+    def execution(asset_id, day, seq):
+        return {
+            "day": day,
+            "time_tick": 4,
+            "event_seq": seq,
+            "arrival_seq": 2,
+            "asset_id": asset_id,
+            "price": 100.0,
+            "quantity": 5,
+            "buy_order_id": asset_id * 100 + 1,
+            "sell_order_id": asset_id * 100 + 2,
+            "buy_agent_id": 11,
+            "sell_agent_id": 12,
+            "aggressor_side": "BUY",
+            "trading_phase": "continuous",
+        }
+
+    repository.save_executions(executions_df=pd.DataFrame([execution(7, 0, 3), execution(8, 0, 3)]))
+    ids = repository.connection.execute(
+        "SELECT execution_id FROM market_executions ORDER BY execution_id"
+    ).fetchall()
+    assert ids == [(1,), (2,)]
 
 
 def test_save_trades(repository: Repository):

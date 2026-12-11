@@ -294,6 +294,7 @@ TABLES: dict[str, dict[str, str]] = {
         executed_price="FLOAT",
         executed_mode="VARCHAR",
         parent_id="NUMBER(38,0)",
+        root_order_id="NUMBER(38,0)",
         matched_with="NUMBER(38,0)",
         valid_until="NUMBER(38,0)",
         status="VARCHAR",
@@ -302,7 +303,7 @@ TABLES: dict[str, dict[str, str]] = {
         executed_quantity="NUMBER(38,0)",
     ),
     "market_executions": dict(
-        execution_id="VARCHAR",
+        execution_id="NUMBER(38,0) IDENTITY(1,1)",
         day="NUMBER(38,0)",
         time_tick="NUMBER(38,0)",
         event_seq="NUMBER(38,0)",
@@ -314,8 +315,7 @@ TABLES: dict[str, dict[str, str]] = {
         sell_order_id="NUMBER(38,0)",
         buy_agent_id="NUMBER(38,0)",
         sell_agent_id="NUMBER(38,0)",
-        aggressor_order_id="NUMBER(38,0)",
-        passive_order_id="NUMBER(38,0)",
+        aggressor_side="VARCHAR",
         trading_phase="VARCHAR",
     ),
     "market_trades": dict(
@@ -467,6 +467,10 @@ class SnowflakeRepository:
         if df.empty:
             return
         expected = list(TABLES[table])
+        # Snowflake generates the integer primary key. Excluding the identity
+        # column from COPY preserves its default; filling it with NULL would not.
+        if table == "market_executions":
+            expected.remove("execution_id")
         # normalized = df.copy()
         normalized = df.reset_index(drop=True).copy()
         normalized.columns = [str(c).lower() for c in normalized.columns]
@@ -480,6 +484,8 @@ class SnowflakeRepository:
 
         # Convert DataFrame columns to Snowflake-compatible types.
         for column, sql_type in TABLES[table].items():
+            if column not in normalized.columns:
+                continue
             if sql_type == "FLOAT":
                 normalized[column] = pd.to_numeric(
                     normalized[column],

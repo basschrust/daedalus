@@ -270,9 +270,6 @@ class Security(ABC):
         selling = arriving if arriving.order_type == -1 else resting
         self._executions.append(
             {
-                # Text PK is collision-free within one simulation, unlike a hash
-                # or a counter that would consume the existing order ID stream.
-                "execution_id": (f"{self.asset_id}:{self.current_day}:{self._execution_seq}"),
                 "day": self.current_day,
                 "time_tick": self._order_audit_tick,
                 "event_seq": self._exchange_event_seq,
@@ -284,8 +281,7 @@ class Security(ABC):
                 "sell_order_id": selling.order_id,
                 "buy_agent_id": buying.agent_id,
                 "sell_agent_id": selling.agent_id,
-                "aggressor_order_id": arriving.order_id,
-                "passive_order_id": resting.order_id,
+                "aggressor_side": "BUY" if arriving.order_type == 1 else "SELL",
                 "trading_phase": trading_phase,
             }
         )
@@ -314,6 +310,41 @@ class Security(ABC):
         rows = [dict(record) for record in self.submitted_orders]
         rows.extend(dict(record) for record in self._order_remainders.values())
         indexed = {record["order_id"]: record for record in rows}
+
+        # All original submissions and internally generated remainders share
+        # the same root. Derive it from the *complete* day ledger rather than
+        # mutating or adding fields to orders in the matching engine.
+        roots: dict[int, int] = {}
+
+        def find_root(order_id: int) -> int:
+            if order_id in roots:
+                return roots[order_id]
+            chain: list[int] = []
+            seen: set[int] = set()
+            current = order_id
+            while current in indexed and current not in seen:
+                if current in roots:
+                    current = roots[current]
+                    break
+                seen.add(current)
+                chain.append(current)
+                parent_id = indexed[current]["parent_id"]
+                if parent_id is None or parent_id not in indexed:
+                    break
+                current = parent_id
+            else:
+                # A cycle would mean corrupted lineage. Avoid an infinite
+                # loop while retaining a deterministic identifier.
+                if current in seen:
+                    raise ValueError(f"Cycle in order parent_id chain: {order_id}")
+            root_id = current
+            for child_id in chain:
+                roots[child_id] = root_id
+            return root_id
+
+        for record in rows:
+            record["root_order_id"] = find_root(record["order_id"])
+
         fills: dict[int, int] = {}
         for matched in self.matched_orders:
             order_id = matched.order.order_id
@@ -1030,6 +1061,7 @@ class Security(ABC):
                     "executed_price",
                     "executed_mode",
                     "parent_id",
+                    "root_order_id",
                     "matched_with",
                     "valid_until",
                     "status",
@@ -1102,7 +1134,6 @@ class Security(ABC):
                     executions_df=pd.DataFrame(
                         self._executions,
                         columns=[
-                            "execution_id",
                             "day",
                             "time_tick",
                             "event_seq",
@@ -1114,8 +1145,7 @@ class Security(ABC):
                             "sell_order_id",
                             "buy_agent_id",
                             "sell_agent_id",
-                            "aggressor_order_id",
-                            "passive_order_id",
+                            "aggressor_side",
                             "trading_phase",
                         ],
                     )

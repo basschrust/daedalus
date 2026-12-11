@@ -376,6 +376,7 @@ class Repository:
                         executed_price DOUBLE,
                         executed_mode STRING,
                         parent_id INTEGER,
+                        root_order_id BIGINT,
                         matched_with INTEGER,
                         valid_until INTEGER,
                         status STRING,
@@ -388,8 +389,11 @@ class Repository:
         # Canonical match: exactly one row per execution, independent of
         # the two participant legs still stored in market_trades.
         self.connection.execute("""
+                    CREATE SEQUENCE IF NOT EXISTS market_execution_id_seq START 1
+                """)
+        self.connection.execute("""
                     CREATE TABLE IF NOT EXISTS market_executions (
-                        execution_id VARCHAR PRIMARY KEY,
+                        execution_id BIGINT PRIMARY KEY DEFAULT nextval('market_execution_id_seq'),
                         day INTEGER NOT NULL,
                         time_tick INTEGER NOT NULL,
                         event_seq BIGINT NOT NULL,
@@ -401,8 +405,7 @@ class Repository:
                         sell_order_id BIGINT NOT NULL,
                         buy_agent_id BIGINT NOT NULL,
                         sell_agent_id BIGINT NOT NULL,
-                        aggressor_order_id BIGINT NOT NULL,
-                        passive_order_id BIGINT NOT NULL,
+                        aggressor_side VARCHAR NOT NULL CHECK (aggressor_side IN ('BUY', 'SELL')),
                         trading_phase VARCHAR NOT NULL,
                         UNIQUE (asset_id, day, event_seq)
                     )
@@ -775,6 +778,7 @@ class Repository:
                     executed_price,
                     executed_mode,
                     parent_id,
+                    root_order_id,
                     matched_with,
                     valid_until,
                     status,
@@ -793,16 +797,14 @@ class Repository:
         try:
             self.connection.execute("""
                 INSERT INTO market_executions (
-                    execution_id, day, time_tick, event_seq, arrival_seq,
+                    day, time_tick, event_seq, arrival_seq,
                     asset_id, price, quantity, buy_order_id, sell_order_id,
-                    buy_agent_id, sell_agent_id, aggressor_order_id,
-                    passive_order_id, trading_phase
+                    buy_agent_id, sell_agent_id, aggressor_side, trading_phase
                 )
                 SELECT
-                    execution_id, day, time_tick, event_seq, arrival_seq,
+                    day, time_tick, event_seq, arrival_seq,
                     asset_id, price, quantity, buy_order_id, sell_order_id,
-                    buy_agent_id, sell_agent_id, aggressor_order_id,
-                    passive_order_id, trading_phase
+                    buy_agent_id, sell_agent_id, aggressor_side, trading_phase
                 FROM executions_df
             """)
         finally:

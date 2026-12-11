@@ -48,15 +48,14 @@ def test_one_canonical_execution_for_two_legacy_legs():
     assert len(legs) == 2  # existing account-level ledger remains unchanged
     assert len(market._executions) == 1
     execution = market._executions[0]
-    assert execution["execution_id"] == "7:0:1"
+    assert "execution_id" not in execution  # assigned by DB at insert
     assert (execution["day"], execution["time_tick"], execution["event_seq"]) == (0, 4, 1)
     assert execution["arrival_seq"] == 1
     assert execution["buy_order_id"] == buy.order_id
     assert execution["sell_order_id"] == sell.order_id
     assert execution["buy_agent_id"] == 11
     assert execution["sell_agent_id"] == 12
-    assert execution["aggressor_order_id"] == sell.order_id
-    assert execution["passive_order_id"] == buy.order_id
+    assert execution["aggressor_side"] == "SELL"
     assert execution["quantity"] == 6
     assert float(execution["price"]) == 100
     assert execution["trading_phase"] == "continuous"
@@ -80,7 +79,7 @@ def test_one_arrival_can_generate_multiple_price_distinct_executions():
     assert [row["quantity"] for row in market._executions] == [3, 2]
     assert [row["event_seq"] for row in market._executions] == [1, 2]
     assert [row["arrival_seq"] for row in market._executions] == [7, 7]
-    assert {row["execution_id"] for row in market._executions} == {"7:0:1", "7:0:2"}
+    assert all("execution_id" not in row for row in market._executions)
     assert sum(row["quantity"] for row in market._executions) == 5
 
 
@@ -94,8 +93,7 @@ def test_buy_arrival_is_recorded_as_aggressor():
     market.order_book.insert(buy)
 
     row = market._executions[0]
-    assert row["aggressor_order_id"] == buy.order_id
-    assert row["passive_order_id"] == sell.order_id
+    assert row["aggressor_side"] == "BUY"
     assert row["buy_order_id"] == buy.order_id
     assert row["sell_order_id"] == sell.order_id
     assert row["buy_agent_id"] == 11
