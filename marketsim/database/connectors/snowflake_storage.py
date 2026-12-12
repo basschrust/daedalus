@@ -67,6 +67,13 @@ TABLES: dict[str, dict[str, str]] = {
         long_contracts="NUMBER(38,0)",
         short_contracts="NUMBER(38,0)",
     ),
+    "eod_order_flow_reconciliation": dict(
+        day="NUMBER(38,0)",
+        asset_id="NUMBER(38,0)",
+        check_name="VARCHAR",
+        passed="BOOLEAN",
+        details="VARCHAR",
+    ),
     "eod_instrument_liquidity": dict(
         day="NUMBER(38,0)",
         asset_id="NUMBER(38,0)",
@@ -294,12 +301,29 @@ TABLES: dict[str, dict[str, str]] = {
         executed_price="FLOAT",
         executed_mode="VARCHAR",
         parent_id="NUMBER(38,0)",
+        root_order_id="NUMBER(38,0)",
         matched_with="NUMBER(38,0)",
         valid_until="NUMBER(38,0)",
         status="VARCHAR",
         cancel_reason="VARCHAR",
         cancel_time="NUMBER(38,0)",
         executed_quantity="NUMBER(38,0)",
+    ),
+    "market_executions": dict(
+        execution_id="NUMBER(38,0) IDENTITY(1,1)",
+        day="NUMBER(38,0)",
+        time_tick="NUMBER(38,0)",
+        event_seq="NUMBER(38,0)",
+        arrival_seq="NUMBER(38,0)",
+        asset_id="NUMBER(38,0)",
+        price="FLOAT",
+        quantity="NUMBER(38,0)",
+        buy_order_id="NUMBER(38,0)",
+        sell_order_id="NUMBER(38,0)",
+        buy_agent_id="NUMBER(38,0)",
+        sell_agent_id="NUMBER(38,0)",
+        aggressor_side="VARCHAR",
+        trading_phase="VARCHAR",
     ),
     "market_trades": dict(
         day="NUMBER(38,0)",
@@ -427,6 +451,8 @@ class SnowflakeRepository:
     def prepare_tables(self) -> None:
         for table, columns in TABLES.items():
             ddl = ", ".join(f'"{name.upper()}" {sql_type}' for name, sql_type in columns.items())
+            if table == "market_executions":
+                ddl += ', PRIMARY KEY ("EXECUTION_ID")'
             self._execute(f'CREATE TABLE IF NOT EXISTS "{_identifier(table)}" ({ddl})')
 
     def _insert_one(self, table: str, values: dict[str, Any]) -> None:
@@ -448,6 +474,10 @@ class SnowflakeRepository:
         if df.empty:
             return
         expected = list(TABLES[table])
+        # Snowflake generates the integer primary key. Excluding the identity
+        # column from COPY preserves its default; filling it with NULL would not.
+        if table == "market_executions":
+            expected.remove("execution_id")
         # normalized = df.copy()
         normalized = df.reset_index(drop=True).copy()
         normalized.columns = [str(c).lower() for c in normalized.columns]
@@ -461,6 +491,8 @@ class SnowflakeRepository:
 
         # Convert DataFrame columns to Snowflake-compatible types.
         for column, sql_type in TABLES[table].items():
+            if column not in normalized.columns:
+                continue
             if sql_type == "FLOAT":
                 normalized[column] = pd.to_numeric(
                     normalized[column],
@@ -594,6 +626,33 @@ class SnowflakeRepository:
 
     def save_orders(self, orders_df: pd.DataFrame) -> None:
         self._insert_frame("market_orders", orders_df)
+
+    def save_order_flow_reconciliation(self, checks_df: pd.DataFrame) -> None:
+        self._insert_frame("eod_order_flow_reconciliation", checks_df)
+
+    def verify_execution_ids(
+        self, *, day: int, asset_id: int, expected_count: int
+    ) -> tuple[bool, str]:
+        # Snowflake primary-key constraints are informational: verify explicitly.
+        with self.connection.cursor() as cur:
+            cur.execute(
+                """
+                SELECT COUNT(*), COUNT(DISTINCT execution_id),
+                       COUNT_IF(execution_id IS NULL)
+                FROM market_executions WHERE day = %s AND asset_id = %s
+            """,
+                (day, asset_id),
+            )
+            count, distinct_ids, null_ids = cur.fetchone()
+        null_ids = null_ids or 0
+        good = count == distinct_ids == expected_count and null_ids == 0
+        return good, (
+            f"stored={count}, distinct_ids={distinct_ids}, "
+            f"expected={expected_count}, null_ids={null_ids}"
+        )
+
+    def save_executions(self, executions_df: pd.DataFrame) -> None:
+        self._insert_frame("market_executions", executions_df)
 
     def save_trades(self, trades_df: pd.DataFrame) -> None:
         self._insert_frame("market_trades", trades_df)

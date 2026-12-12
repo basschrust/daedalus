@@ -38,6 +38,9 @@ class FourHeap:
         self.heaps = [self.buy_matched, self.buy_unmatched, self.sell_matched, self.sell_unmatched]
         self.agent_id_map = defaultdict(list)
         self.order_audit_callback = None
+        self.execution_audit_callback = None
+        self.current_arrival_seq: int | None = None
+        self.current_trading_phase = "continuous"
 
         self.midprices = defaultdict(Price)  # [] # AK: well, it should be tied to the time slots
 
@@ -46,6 +49,19 @@ class FourHeap:
     ) -> None:
         if self.order_audit_callback is not None:
             self.order_audit_callback(event, order, reason, tick)
+
+    def _notify_execution_audit(
+        self, arriving: Order, resting: Order, price, quantity: int
+    ) -> None:
+        if self.execution_audit_callback is not None:
+            self.execution_audit_callback(
+                arriving,
+                resting,
+                price,
+                quantity,
+                self.current_arrival_seq,
+                self.current_trading_phase,
+            )
 
     def handle_new_order(self, order: Order) -> None:
         self.logger.debug("handle_new_order order_id={}", order.order_id)
@@ -108,6 +124,9 @@ class FourHeap:
                 executed_mode="waited",
                 matched_with=order.order_id,
             )
+            # One immutable exchange execution, not two participant-side records.
+            # The legacy two-leg market_trades persistence is unchanged.
+            self._notify_execution_audit(order, to_match, executed_price, executed_quantity)
 
             if remaining_order is None:
                 break
@@ -149,6 +168,7 @@ class FourHeap:
                 f"market_id={self.market_id}"
             )
         self.logger.debug(f"fourheap.insert {order}, trading_phase: {trading_phase}")
+        self.current_trading_phase = trading_phase
         if trading_phase == "continuous":
             self.agent_id_map[order.agent_id].append(order.order_id)
             if order.order_type == constants.SELL:

@@ -10,6 +10,7 @@ EXPECTED_TABLES = {
     "eod_option_greeks",
     "eod_agent_option_greeks",
     "eod_instrument_liquidity",
+    "eod_order_flow_reconciliation",
     "eod_derivative_open_interest",
     "eod_agent_var_parametric",
     "eod_agent_var_historical",
@@ -40,6 +41,7 @@ EXPECTED_TABLES = {
     "eod_future_rates",
     "market_orders",
     "market_trades",
+    "market_executions",
     "market_option_expiration",
     "l1_group_flows",
     "l1_eod_group_flows",
@@ -369,7 +371,104 @@ def test_save_orders(repository: Repository):
     ret = repository.connection.execute("""SELECT *
                     FROM market_orders""").fetchdf()
 
-    assert ret.shape == (0, 17)
+    assert ret.shape == (0, 18)
+
+
+def test_save_orders_preserves_root_and_parent_ids(repository: Repository):
+    row = pd.DataFrame(
+        [
+            {
+                "day": 0,
+                "price": 100.0,
+                "order_type": 1,
+                "quantity": 6,
+                "agent_id": 11,
+                "time": 4,
+                "order_id": 102,
+                "asset_id": 7,
+                "executed_price": None,
+                "executed_mode": None,
+                "parent_id": 101,
+                "root_order_id": 100,
+                "matched_with": None,
+                "valid_until": None,
+                "status": "UNMATCHED",
+                "cancel_reason": None,
+                "cancel_time": None,
+                "executed_quantity": 0,
+            }
+        ]
+    )
+    repository.save_orders(orders_df=row)
+    actual = repository.connection.execute(
+        "SELECT order_id, parent_id, root_order_id FROM market_orders"
+    ).fetchone()
+    assert actual == (102, 101, 100)
+
+
+def test_save_executions(repository: Repository):
+    ret = repository.connection.execute("SELECT * FROM market_executions").fetchdf()
+    assert ret.shape == (0, 14)
+
+
+def test_save_executions_roundtrip_and_primary_key(repository: Repository):
+    from pytest import raises
+
+    row = pd.DataFrame(
+        [
+            {
+                "day": 0,
+                "time_tick": 4,
+                "event_seq": 3,
+                "arrival_seq": 2,
+                "asset_id": 7,
+                "price": 102.5,
+                "quantity": 6,
+                "buy_order_id": 101,
+                "sell_order_id": 102,
+                "buy_agent_id": 11,
+                "sell_agent_id": 12,
+                "aggressor_side": "SELL",
+                "trading_phase": "continuous",
+            }
+        ]
+    )
+    repository.save_executions(executions_df=row)
+    frame = repository.connection.execute("SELECT * FROM market_executions").fetchdf()
+    assert len(frame) == 1
+    assert int(frame.iloc[0]["execution_id"]) == 1
+    assert frame.iloc[0]["aggressor_side"] == "SELL"
+    assert frame.iloc[0]["quantity"] == 6
+    assert frame.iloc[0]["event_seq"] == 3
+    # Idempotency is enforced by the unique exchange-event identity, not
+    # by a caller-provided execution ID.
+    with raises(Exception):
+        repository.save_executions(executions_df=row)
+
+
+def test_execution_id_increments_across_assets(repository: Repository):
+    def execution(asset_id, day, seq):
+        return {
+            "day": day,
+            "time_tick": 4,
+            "event_seq": seq,
+            "arrival_seq": 2,
+            "asset_id": asset_id,
+            "price": 100.0,
+            "quantity": 5,
+            "buy_order_id": asset_id * 100 + 1,
+            "sell_order_id": asset_id * 100 + 2,
+            "buy_agent_id": 11,
+            "sell_agent_id": 12,
+            "aggressor_side": "BUY",
+            "trading_phase": "continuous",
+        }
+
+    repository.save_executions(executions_df=pd.DataFrame([execution(7, 0, 3), execution(8, 0, 3)]))
+    ids = repository.connection.execute(
+        "SELECT execution_id FROM market_executions ORDER BY execution_id"
+    ).fetchall()
+    assert ids == [(1,), (2,)]
 
 
 def test_save_trades(repository: Repository):
@@ -413,3 +512,69 @@ def test_save_portfolio_value_history_large_negative(repository):
         1234567.89,
         -987654.32,
     ]
+
+
+def test_order_flow_reconciliation_persisted_and_execution_ids(repository: Repository):
+    checks = pd.DataFrame(
+        [
+            {
+                "day": 0,
+                "asset_id": 7,
+                "check_name": "market_volume",
+                "passed": True,
+                "details": "total=0",
+            }
+        ]
+    )
+    repository.save_order_flow_reconciliation(checks)
+    result = repository.connection.execute(
+        "SELECT day, asset_id, check_name, passed, details FROM eod_order_flow_reconciliation"
+    ).fetchone()
+    assert result == (0, 7, "market_volume", True, "total=0")
+    assert repository.verify_execution_ids(day=0, asset_id=7, expected_count=0)[0]
+    assert not repository.verify_execution_ids(day=0, asset_id=7, expected_count=1)[0]
+
+
+def test_reconciliation_write_after_unfinished_shared_connection_result(repository: Repository):
+    """The reconciliation writer must not register data on a busy DuckDB connection."""
+    # Intentionally leave the SELECT cursor unfinished, as in the EoD failures
+    # seen in the option/Security fixtures.
+    repository.connection.execute("SELECT i FROM range(1000) AS r(i)")
+    assert repository.connection.fetchone() == (0,)
+
+    checks = pd.DataFrame(
+        [
+            {
+                "day": 5,
+                "asset_id": 7,
+                "check_name": "market_volume",
+                "passed": True,
+                "details": "total=0",
+            }
+        ]
+    )
+    repository.save_order_flow_reconciliation(checks)
+    record = repository.connection.execute(
+        "SELECT day, asset_id, check_name, passed FROM eod_order_flow_reconciliation WHERE day = 5"
+    ).fetchall()
+    assert record == [(5, 7, "market_volume", True)]
+
+
+def test_reconciliation_write_after_execution_id_verification(repository: Repository):
+    """An aggregate verification SELECT must be fully consumed before writing."""
+    assert repository.verify_execution_ids(day=6, asset_id=7, expected_count=0)[0]
+    checks = pd.DataFrame(
+        [
+            {
+                "day": 6,
+                "asset_id": 7,
+                "check_name": "unique_execution_ids",
+                "passed": True,
+                "details": "stored=0",
+            }
+        ]
+    )
+    repository.save_order_flow_reconciliation(checks)
+    assert repository.connection.execute(
+        "SELECT COUNT(*) FROM eod_order_flow_reconciliation WHERE day = 6"
+    ).fetchall() == [(1,)]
