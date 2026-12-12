@@ -1027,19 +1027,47 @@ class Security(ABC):
             self.traded_prices_df["asset_id"] = self.asset_id
             self.traded_prices_df["day"] = self.current_day - 1  #
 
-            from marketsim.market.order_flow_reconciliation import reconcile_order_flow
+            # Full audit is an explicit opt-in. The normal simulation still
+            # persists orders, executions, trades and market data unchanged.
+            # Environment inheritance also works for ensemble worker processes.
+            import os
 
-            reconciliation_rows = reconcile_order_flow(self, day=self.current_day - 1)
-            failures = [row for row in reconciliation_rows if not row["passed"]]
-            if failures:
-                # Persist failures before aborting: analysis should survive a
-                # failed run rather than relying solely on console output.
-                self.repository.save_order_flow_reconciliation(pd.DataFrame(reconciliation_rows))
+            reconcile_setting = os.environ.get("DAEDALUS_RECONCILE_ORDER_FLOW", "0").lower()
+            reconcile_setting = reconcile_setting.strip()
+            if reconcile_setting not in {"0", "1", "false", "true", "no", "yes", "off", "on"}:
                 raise ValueError(
-                    f"Order-flow reconciliation failed for asset={self.asset_id}, "
-                    f"day={self.current_day - 1}: "
-                    + "; ".join(f"{item['check_name']}: {item['details']}" for item in failures)
+                    "DAEDALUS_RECONCILE_ORDER_FLOW must be 0/1, true/false, on/off or yes/no"
                 )
+            reconcile_enabled = reconcile_setting in {"1", "true", "on", "yes"}
+            reconciliation_checks = None
+            order_audit_rows = None
+            if reconcile_enabled:
+                from time import perf_counter
+
+                from marketsim.market.order_flow_reconciliation import (
+                    reconcile_order_flow,
+                    summarize_failures,
+                )
+
+                check_started = perf_counter()
+                order_audit_rows = self._build_order_audit_rows()
+                reconciliation_checks = reconcile_order_flow(
+                    self, day=self.current_day - 1, order_rows=order_audit_rows
+                )
+                failures = summarize_failures(reconciliation_checks)
+                self.logger.info(
+                    "Order flow reconciliation asset={} day={} compute_s={:.3f}",
+                    self.asset_id,
+                    self.current_day - 1,
+                    perf_counter() - check_started,
+                )
+                if failures:
+                    # Persist the typed failing facts before aborting EoD.
+                    self.repository.save_order_flow_checks(reconciliation_checks)
+                    raise ValueError(
+                        f"Order-flow reconciliation failed for asset={self.asset_id}, "
+                        f"day={self.current_day - 1}: " + "; ".join(failures)
+                    )
 
             if self.instrument_class == "stock":
                 self.logger.info(f"Traded_prices_df: {self.traded_prices_df.head()}")
@@ -1073,7 +1101,9 @@ class Security(ABC):
             # All submitted orders are persisted, including fully executed and
             # expired/cancelled orders. Trades are persisted separately below.
             orders_df = pd.DataFrame(
-                self._build_order_audit_rows(),
+                order_audit_rows
+                if order_audit_rows is not None
+                else self._build_order_audit_rows(),
                 columns=[
                     "day",
                     "price",
@@ -1176,28 +1206,33 @@ class Security(ABC):
                     )
                 )
 
-            # Verify real DB-generated execution IDs after the insert, before
-            # marking the EoD reconciliation successful.
-            id_check = self.repository.verify_execution_ids(
-                day=self.current_day - 1,
-                asset_id=self.asset_id,
-                expected_count=len(self._executions),
-            )
-            reconciliation_rows.append(
-                {
-                    "day": self.current_day - 1,
-                    "asset_id": self.asset_id,
-                    "check_name": "unique_execution_ids",
-                    "passed": bool(id_check[0]),
-                    "details": str(id_check[1]),
-                }
-            )
-            self.repository.save_order_flow_reconciliation(pd.DataFrame(reconciliation_rows))
-            if not id_check[0]:
-                raise ValueError(
-                    f"Execution ID reconciliation failed for asset={self.asset_id}, "
-                    f"day={self.current_day - 1}: {id_check[1]}"
+            # The eighth check verifies database-generated IDs only when
+            # reconciliation is enabled. Skip both its query and all fact writes
+            # during regular fast simulation runs.
+            if reconciliation_checks is not None:
+                from time import perf_counter
+
+                write_started = perf_counter()
+                id_metrics = self.repository.execution_id_metrics(
+                    day=self.current_day - 1,
+                    asset_id=self.asset_id,
+                    expected_count=len(self._executions),
                 )
+                reconciliation_checks["eod_chk_ids"].append(id_metrics)
+                self.repository.save_order_flow_checks(reconciliation_checks)
+                self.logger.info(
+                    "Order flow reconciliation asset={} day={} persist_s={:.3f}",
+                    self.asset_id,
+                    self.current_day - 1,
+                    perf_counter() - write_started,
+                )
+                if not id_metrics["passed"]:
+                    raise ValueError(
+                        f"Execution ID reconciliation failed for asset={self.asset_id}, "
+                        f"day={self.current_day - 1}: "
+                        f"stored={id_metrics['stored']}, expected={id_metrics['expected']}, "
+                        f"distinct={id_metrics['distinct_ids']}, null={id_metrics['null_ids']}"
+                    )
 
             # EOD liquidity diagnostics: all submitted orders (not just unmatched),
             # actual executions, and per-market-maker limits.

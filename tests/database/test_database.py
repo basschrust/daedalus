@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 import pandas as pd
+import pytest
 
 from marketsim.agent import Agent
 from marketsim.database.connectors.duckdb_storage import Repository
@@ -10,7 +11,15 @@ EXPECTED_TABLES = {
     "eod_option_greeks",
     "eod_agent_option_greeks",
     "eod_instrument_liquidity",
-    "eod_order_flow_reconciliation",
+    "eod_chk_legs",
+    "eod_chk_vol",
+    "eod_chk_ids",
+    "eod_chk_qty",
+    "eod_chk_balance",
+    "eod_chk_vwap",
+    "eod_chk_seq",
+    "eod_chk_ticks",
+    "v_eod_chk_status",
     "eod_derivative_open_interest",
     "eod_agent_var_parametric",
     "eod_agent_var_historical",
@@ -514,67 +523,105 @@ def test_save_portfolio_value_history_large_negative(repository):
     ]
 
 
-def test_order_flow_reconciliation_persisted_and_execution_ids(repository: Repository):
-    checks = pd.DataFrame(
-        [
-            {
-                "day": 0,
-                "asset_id": 7,
-                "check_name": "market_volume",
-                "passed": True,
-                "details": "total=0",
-            }
-        ]
+def _check_data(day=0, asset_id=7):
+    from marketsim.database.order_flow_check_schema import CHECK_SPECS, columns
+
+    data = {name: [] for name in CHECK_SPECS}
+    for table in CHECK_SPECS:
+        row = dict.fromkeys(columns(table), 0)
+        row.update(day=day, asset_id=asset_id, passed=True)
+        if "lineage_ok" in row:
+            row["lineage_ok"] = True
+        if "parent_id" in row:
+            row["parent_id"] = None
+        if "stored_vwap" in row:
+            row.update(stored_vwap=100.25, calc_vwap=100.25, price_diff=0.0, abs_diff=0.0)
+        if "order_id" in row:
+            row["order_id"] = 101
+        if "root_order_id" in row:
+            row["root_order_id"] = 101
+        if "time_tick" in row:
+            row["time_tick"] = 4
+        data[table].append(row)
+    return data
+
+
+def test_eod_check_tables_have_integer_pk_and_natural_unique_keys(repository: Repository):
+    from marketsim.database.order_flow_check_schema import CHECK_SPECS
+
+    checks = _check_data()
+    repository.save_order_flow_checks(checks)
+    for table, spec in CHECK_SPECS.items():
+        rows = repository.connection.execute(f"SELECT id, day, asset_id FROM {table}").fetchall()
+        assert len(rows) == 1
+        assert isinstance(rows[0][0], int) and rows[0][0] > 0
+        assert rows[0][1:] == (0, 7)
+        # Natural uniqueness must be enforced independently of the generated PK.
+        with pytest.raises(Exception):
+            repository.save_order_flow_checks({table: checks[table]})
+
+
+def test_dashboard_view_reports_all_eight_checks(repository: Repository):
+    repository.save_order_flow_checks(_check_data())
+    rows = repository.connection.execute(
+        "SELECT check_name, status, checked_rows, failed_rows "
+        "FROM v_eod_chk_status WHERE day = 0 AND asset_id = 7 ORDER BY check_name"
+    ).fetchall()
+    assert len(rows) == 8
+    assert all(
+        status == "PASS" and checked == 1 and failed == 0 for _, status, checked, failed in rows
     )
-    repository.save_order_flow_reconciliation(checks)
-    result = repository.connection.execute(
-        "SELECT day, asset_id, check_name, passed, details FROM eod_order_flow_reconciliation"
-    ).fetchone()
-    assert result == (0, 7, "market_volume", True, "total=0")
-    assert repository.verify_execution_ids(day=0, asset_id=7, expected_count=0)[0]
-    assert not repository.verify_execution_ids(day=0, asset_id=7, expected_count=1)[0]
+    assert {name for name, *_ in rows} == {
+        "legs",
+        "vol",
+        "ids",
+        "qty",
+        "balance",
+        "vwap",
+        "seq",
+        "ticks",
+    }
 
 
-def test_reconciliation_write_after_unfinished_shared_connection_result(repository: Repository):
-    """The reconciliation writer must not register data on a busy DuckDB connection."""
-    # Intentionally leave the SELECT cursor unfinished, as in the EoD failures
-    # seen in the option/Security fixtures.
+def test_dashboard_reports_failures_and_not_applicable_checks(repository: Repository):
+    checks = _check_data(day=5)
+    checks["eod_chk_balance"][0].update(passed=False, difference=3)
+    checks["eod_chk_qty"] = []
+    repository.save_order_flow_checks(checks)
+    values = repository.connection.execute(
+        "SELECT check_name, status, max_abs_diff FROM v_eod_chk_status "
+        "WHERE day = 5 AND asset_id = 7"
+    ).fetchall()
+    by_name = {name: (status, error) for name, status, error in values}
+    assert by_name["balance"] == ("FAIL", 3.0)
+    assert by_name["qty"][0] == "N/A"
+
+
+def test_missing_id_check_is_not_reported_as_pass(repository: Repository):
+    checks = _check_data(day=6)
+    checks["eod_chk_ids"] = []
+    repository.save_order_flow_checks(checks)
+    status = repository.connection.execute(
+        "SELECT status FROM v_eod_chk_status WHERE day = 6 AND asset_id = 7 AND check_name = 'ids'"
+    ).fetchone()[0]
+    assert status == "MISSING"
+
+
+def test_reconciliation_writes_with_unfinished_shared_connection_result(repository: Repository):
     repository.connection.execute("SELECT i FROM range(1000) AS r(i)")
     assert repository.connection.fetchone() == (0,)
-
-    checks = pd.DataFrame(
-        [
-            {
-                "day": 5,
-                "asset_id": 7,
-                "check_name": "market_volume",
-                "passed": True,
-                "details": "total=0",
-            }
-        ]
-    )
-    repository.save_order_flow_reconciliation(checks)
-    record = repository.connection.execute(
-        "SELECT day, asset_id, check_name, passed FROM eod_order_flow_reconciliation WHERE day = 5"
-    ).fetchall()
-    assert record == [(5, 7, "market_volume", True)]
-
-
-def test_reconciliation_write_after_execution_id_verification(repository: Repository):
-    """An aggregate verification SELECT must be fully consumed before writing."""
-    assert repository.verify_execution_ids(day=6, asset_id=7, expected_count=0)[0]
-    checks = pd.DataFrame(
-        [
-            {
-                "day": 6,
-                "asset_id": 7,
-                "check_name": "unique_execution_ids",
-                "passed": True,
-                "details": "stored=0",
-            }
-        ]
-    )
-    repository.save_order_flow_reconciliation(checks)
+    repository.save_order_flow_checks(_check_data(day=7))
     assert repository.connection.execute(
-        "SELECT COUNT(*) FROM eod_order_flow_reconciliation WHERE day = 6"
+        "SELECT COUNT(*) FROM eod_chk_legs WHERE day = 7"
     ).fetchall() == [(1,)]
+
+
+def test_execution_id_metrics_after_verification(repository: Repository):
+    assert repository.verify_execution_ids(day=8, asset_id=7, expected_count=0)[0]
+    metrics = repository.execution_id_metrics(day=8, asset_id=7, expected_count=0)
+    assert metrics["passed"]
+    assert metrics["distinct_ids"] == 0
+    repository.save_order_flow_checks({"eod_chk_ids": [metrics]})
+    assert repository.connection.execute(
+        "SELECT count_diff FROM eod_chk_ids WHERE day = 8"
+    ).fetchone() == (0,)

@@ -6,6 +6,12 @@ from typing import TYPE_CHECKING
 import duckdb
 import pandas as pd
 
+from marketsim.database.order_flow_check_schema import (
+    CHECK_SPECS,
+    columns as check_columns,
+    status_view_sql,
+    validate_checks,
+)
 from marketsim.database.queries.execution_volumes import EXECUTION_VOLUME_SQL
 from marketsim.database.queries.group_flows import (
     EOD_GROUP_FLOW_INSERT_SQL,
@@ -80,12 +86,21 @@ class Repository:
             multiplier DOUBLE
         )""")
 
-        self.connection.execute("""CREATE TABLE IF NOT EXISTS eod_order_flow_reconciliation (
-            day INTEGER NOT NULL, asset_id INTEGER NOT NULL,
-            check_name VARCHAR NOT NULL, passed BOOLEAN NOT NULL,
-            details VARCHAR,
-            PRIMARY KEY (day, asset_id, check_name)
-        )""")
+        # Typed reconciliation facts, grouped by the check they represent.
+        # Each table has both a fast surrogate PK and a natural uniqueness key.
+        for table, spec in CHECK_SPECS.items():
+            sequence = f"seq_{table}"
+            self.connection.execute(f"CREATE SEQUENCE IF NOT EXISTS {sequence} START 1")
+            typed = ", ".join(
+                f"{name} {sql_type}" for name, sql_type in check_columns(table).items()
+            )
+            unique = ", ".join(spec["key"])
+            self.connection.execute(
+                f"CREATE TABLE IF NOT EXISTS {table} ("
+                f"id BIGINT PRIMARY KEY DEFAULT nextval('{sequence}'), "
+                f"{typed}, UNIQUE ({unique}))"
+            )
+        self.connection.execute(f"CREATE OR REPLACE VIEW v_eod_chk_status AS {status_view_sql()}")
 
         self.connection.execute("""CREATE TABLE IF NOT EXISTS eod_instrument_liquidity (
             day INTEGER, asset_id INTEGER, instrument_class VARCHAR,
@@ -796,50 +811,73 @@ class Repository:
         """)
         self.connection.unregister("orders_df")
 
-    def save_order_flow_reconciliation(self, checks_df: pd.DataFrame) -> None:
-        if checks_df.empty:
-            return
-        # A previous SELECT may still have an unfinished result on the shared
-        # connection (in particular, verify_execution_ids). Registering a
-        # Pandas frame on that connection raises DuckDB ResourceInUseException.
-        # The reconciliation batch is tiny: bind rows on an independent cursor
-        # instead, without registering temporary views or touching the result.
-        rows = list(
-            checks_df[["day", "asset_id", "check_name", "passed", "details"]].itertuples(
-                index=False, name=None
-            )
-        )
+    def save_order_flow_checks(self, checks: dict[str, list[dict]]) -> None:
+        """Insert typed facts without registering frames on a busy DuckDB connection."""
+        validate_checks(checks)
         cursor = self.connection.cursor()
         try:
-            cursor.executemany(
-                """INSERT INTO eod_order_flow_reconciliation
-                       (day, asset_id, check_name, passed, details)
-                   VALUES (?, ?, ?, ?, ?)""",
-                rows,
-            )
+            for table, records in checks.items():
+                if not records:
+                    continue
+                names = tuple(check_columns(table))
+                fields = ", ".join(names)
+                if len(records) < 50:
+                    placeholders = ", ".join("?" for _ in names)
+                    sql = f"INSERT INTO {table} ({fields}) VALUES ({placeholders})"
+                    cursor.executemany(sql, [tuple(row[c] for c in names) for row in records])
+                    continue
+
+                # The order/tick facts can contain thousands of records. A
+                # DataFrame + INSERT SELECT executes as a bulk DuckDB operation
+                # instead of one INSERT per row. Use this *cursor* rather than
+                # the shared connection: other EoD queries may leave results
+                # pending on the shared connection.
+                frame = pd.DataFrame.from_records(records, columns=names)
+                temporary_name = "_eod_check_batch"
+                cursor.register(temporary_name, frame)
+                try:
+                    cursor.execute(
+                        f"INSERT INTO {table} ({fields}) SELECT {fields} FROM {temporary_name}"
+                    )
+                    # Consume the command result before unregistering the frame.
+                    cursor.fetchall()
+                finally:
+                    cursor.unregister(temporary_name)
         finally:
             cursor.close()
 
-    def verify_execution_ids(
-        self, *, day: int, asset_id: int, expected_count: int
-    ) -> tuple[bool, str]:
-        # Do not leave a pending SELECT on the shared repository connection.
+    def execution_id_metrics(self, *, day: int, asset_id: int, expected_count: int) -> dict:
+        """Return independently verified database-generated ID metrics."""
         cursor = self.connection.cursor()
         try:
-            count, distinct_ids, null_ids = cursor.execute(
-                """
-                SELECT COUNT(*), COUNT(DISTINCT execution_id),
-                       COUNT(*) FILTER (WHERE execution_id IS NULL)
-                FROM market_executions WHERE day = ? AND asset_id = ?
-            """,
+            stored, distinct_ids, null_ids = cursor.execute(
+                """SELECT COUNT(*), COUNT(DISTINCT execution_id),
+                          COUNT(*) FILTER (WHERE execution_id IS NULL)
+                   FROM market_executions WHERE day = ? AND asset_id = ?""",
                 [day, asset_id],
             ).fetchall()[0]
         finally:
             cursor.close()
-        good = count == distinct_ids == expected_count and null_ids == 0
-        return good, (
-            f"stored={count}, distinct_ids={distinct_ids}, "
-            f"expected={expected_count}, null_ids={null_ids}"
+        return {
+            "day": day,
+            "asset_id": asset_id,
+            "expected": expected_count,
+            "stored": stored,
+            "distinct_ids": distinct_ids,
+            "null_ids": null_ids,
+            "duplicate_ids": stored - distinct_ids - null_ids,
+            "count_diff": stored - expected_count,
+            "passed": stored == distinct_ids == expected_count and null_ids == 0,
+        }
+
+    def verify_execution_ids(
+        self, *, day: int, asset_id: int, expected_count: int
+    ) -> tuple[bool, str]:
+        # Retained for compatibility with the earlier repository tests.
+        row = self.execution_id_metrics(day=day, asset_id=asset_id, expected_count=expected_count)
+        return row["passed"], (
+            f"stored={row['stored']}, distinct_ids={row['distinct_ids']}, "
+            f"expected={row['expected']}, null_ids={row['null_ids']}"
         )
 
     def save_executions(self, executions_df: pd.DataFrame) -> None:

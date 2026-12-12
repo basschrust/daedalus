@@ -1,8 +1,8 @@
-"""Read-only end-of-day order-flow reconciliation.
+"""Read-only structured order-flow reconciliation performed at end of day.
 
-Canonical matches, legacy participant legs, order lineage, the active book,
-and tick candles are independent accounting perspectives. This module checks
-that they agree; it never inserts, cancels, or otherwise changes an order.
+Each check emits typed facts, never measurements encoded in a text message.
+The canonical matches, legacy participant legs, order snapshots, live book and
+candles are checked independently without changing matching behavior.
 """
 
 from __future__ import annotations
@@ -11,6 +11,8 @@ from collections import Counter, defaultdict
 from decimal import Decimal
 from math import isclose
 from typing import Any
+
+from marketsim.database.order_flow_check_schema import CHECK_SPECS, columns
 
 
 def _price(value: Any) -> Decimal:
@@ -21,7 +23,7 @@ def _counterparty_key(
     *,
     side: int,
     order_id: int,
-    counterparty_id: int,
+    counterparty_id: int | None,
     agent_id: int,
     tick: int,
     quantity: int,
@@ -38,51 +40,50 @@ def _counterparty_key(
     )
 
 
-def reconcile_order_flow(market: Any, *, day: int) -> list[dict]:
-    """Return seven pre-persistence check rows (the eighth checks DB IDs).
+def reconcile_order_flow(
+    market: Any, *, day: int, order_rows: list[dict] | None = None
+) -> dict[str, list[dict]]:
+    """Compute seven independent EoD checks; ID check follows DB persistence.
 
-    Each failure includes a short diagnostic, for durable EoD storage. Missing
-    or inconsistent data is a FAILED check, not an implicitly successful one.
+    Facts are grouped by physical check table. The status dashboard is derived
+    in SQL, avoiding a second or potentially inconsistent summary table.
     """
-    rows = market._build_order_audit_rows()
-    by_id = {int(r["order_id"]): r for r in rows}
+    results: dict[str, list[dict]] = {name: [] for name in CHECK_SPECS}
+    # The caller can reuse this snapshot for market_orders persistence,
+    # avoiding a second traversal of parent chains and matched trade legs.
+    rows = order_rows if order_rows is not None else market._build_order_audit_rows()
+    by_id = {int(row["order_id"]): row for row in rows}
+    order_counts = Counter(int(row["order_id"]) for row in rows)
     executions = list(market._executions)
     legs = list(market.matched_orders)
-    results: list[dict] = []
 
-    def record(name: str, issues: list[str], ok_detail: str = "OK") -> None:
-        details = "; ".join(issues[:5]) if issues else ok_detail
-        if len(issues) > 5:
-            details += f"; +{len(issues) - 5} more"
-        results.append(
-            {
-                "day": day,
-                "asset_id": market.asset_id,
-                "check_name": name,
-                "passed": not issues,
-                "details": details[:1900],
-            }
-        )
+    def emit(table: str, *, passed: bool, **metrics) -> None:
+        row = {"day": day, "asset_id": market.asset_id, "passed": bool(passed), **metrics}
+        required = set(columns(table))
+        if set(row) != required:
+            raise ValueError(f"Invalid reconciliation fields for {table}: {set(row) ^ required}")
+        results[table].append(row)
 
-    # 1. Both participants of each canonical match are present exactly once
-    # in the legacy two-leg ledger, with correct side/agent/price/volume.
-    issues: list[str] = []
+    # 1. Exact two-leg reconciliation using each order's identity, side,
+    # counterparty, agent, quantity, tick and execution price.
     expected: Counter[tuple] = Counter()
     actual: Counter[tuple] = Counter()
+    invalid_sides = 0
+    first_bad_seq = None
     for e in executions:
-        b, s = int(e["buy_order_id"]), int(e["sell_order_id"])
-        q = int(e["quantity"])
-        if b == s or q <= 0 or e["aggressor_side"] not in {"BUY", "SELL"}:
-            issues.append(f"event_seq={e['event_seq']}: invalid sides/quantity")
+        b, s, q = int(e["buy_order_id"]), int(e["sell_order_id"]), int(e["quantity"])
+        invalid = b == s or q <= 0 or e["aggressor_side"] not in {"BUY", "SELL"}
         for side, oid, cp, agent in (
             (1, b, s, e["buy_agent_id"]),
             (-1, s, b, e["sell_agent_id"]),
         ):
             order = by_id.get(oid)
-            if order is None:
-                issues.append(f"event_seq={e['event_seq']}: unknown order_id={oid}")
-            elif int(order["order_type"]) != side or int(order["agent_id"]) != int(agent):
-                issues.append(f"event_seq={e['event_seq']}: wrong side/agent order_id={oid}")
+            if (
+                order is None
+                or int(order["order_type"]) != side
+                or int(order["agent_id"]) != int(agent)
+            ):
+                invalid = True
             expected[
                 _counterparty_key(
                     side=side,
@@ -94,6 +95,10 @@ def reconcile_order_flow(market: Any, *, day: int) -> list[dict]:
                     price=e["price"],
                 )
             ] += 1
+        if invalid:
+            invalid_sides += 1
+            if first_bad_seq is None:
+                first_bad_seq = int(e["event_seq"])
     for leg in legs:
         o = leg.order
         actual[
@@ -107,191 +112,276 @@ def reconcile_order_flow(market: Any, *, day: int) -> list[dict]:
                 price=leg.price,
             )
         ] += 1
-    missing, extra = expected - actual, actual - expected
-    if missing:
-        issues.append(
-            f"missing participant legs={sum(missing.values())}, sample={next(iter(missing))}"
-        )
-    if extra:
-        issues.append(
-            f"unexpected participant legs={sum(extra.values())}, sample={next(iter(extra))}"
-        )
-    record("execution_counterparties", issues, f"{len(executions)} matches, {len(legs)} legs")
-
-    # 2. Buy/sell leg volumes each reconcile to canonical market volume.
-    buy_volume = sum(int(leg.volume) for leg in legs if leg.order.order_type == 1)
-    sell_volume = sum(int(leg.volume) for leg in legs if leg.order.order_type == -1)
-    canonical_volume = sum(int(e["quantity"]) for e in executions)
-    record(
-        "volume_conservation",
-        []
-        if buy_volume == sell_volume == canonical_volume
-        else [f"buy={buy_volume}, sell={sell_volume}, canonical={canonical_volume}"],
-        f"buy=sell=canonical={canonical_volume}",
+    missing = sum((expected - actual).values())
+    extra = sum((actual - expected).values())
+    emit(
+        "eod_chk_legs",
+        passed=not (invalid_sides or missing or extra),
+        executions=len(executions),
+        expected_legs=2 * len(executions),
+        actual_legs=len(legs),
+        missing_legs=missing,
+        extra_legs=extra,
+        invalid_sides=invalid_sides,
+        bad_event_seq=first_bad_seq,
     )
 
-    # 3. No order (including a remainder subtree) can execute beyond the
-    # quantity submitted for that order. Also ensure lineage consistency.
-    issues = []
-    if len(by_id) != len(rows):
-        issues.append("duplicate order_id in market_orders snapshots")
-    for r in rows:
-        oid = int(r["order_id"])
-        qty = int(r["quantity"])
-        filled = int(r["executed_quantity"])
-        root = int(r["root_order_id"])
-        if qty <= 0 or filled < 0 or filled > qty:
-            issues.append(f"order={oid} quantity={qty} executed={filled}")
-        if root not in by_id:
-            issues.append(f"order={oid} missing root={root}")
-        elif by_id[root]["parent_id"] is not None:
-            issues.append(f"order={oid} root={root} is not an original order")
-        parent = r["parent_id"]
-        if parent is not None:
-            if parent not in by_id:
-                issues.append(f"order={oid} missing parent={parent}")
-            elif int(by_id[parent]["root_order_id"]) != root:
-                issues.append(f"order={oid} parent/root mismatch")
-    record("order_quantity_bounds", issues, f"{len(rows)} order/remainder records")
+    # 2. Compare independently recorded participant and canonical volumes.
+    buy_volume = sum(int(leg.volume) for leg in legs if leg.order.order_type == 1)
+    sell_volume = sum(int(leg.volume) for leg in legs if leg.order.order_type == -1)
+    exec_volume = sum(int(e["quantity"]) for e in executions)
+    emit(
+        "eod_chk_vol",
+        passed=buy_volume == sell_volume == exec_volume,
+        buy_vol=buy_volume,
+        sell_vol=sell_volume,
+        exec_vol=exec_volume,
+        buy_diff=buy_volume - exec_volume,
+        sell_diff=sell_volume - exec_volume,
+        imbalance=buy_volume - sell_volume,
+    )
 
-    # 4. Independent quantity sources: root submissions, canonical fills,
-    # actual cancellation quantities, active LOB orders, pending arrivals.
+    # 3. Check every original and internally generated remainder. A parent
+    # subtotal must include fills from descendants, as in market_orders.
+    for oid, row in by_id.items():
+        qty, filled = int(row["quantity"]), int(row["executed_quantity"])
+        root, parent = int(row["root_order_id"]), row["parent_id"]
+        lineage_ok = root in by_id and by_id[root]["parent_id"] is None
+        if parent is not None:
+            lineage_ok = (
+                lineage_ok and parent in by_id and int(by_id[parent]["root_order_id"]) == root
+            )
+        lineage_ok = lineage_ok and order_counts[oid] == 1
+        emit(
+            "eod_chk_qty",
+            passed=qty > 0 and 0 <= filled <= qty and lineage_ok,
+            order_id=oid,
+            root_order_id=root,
+            parent_id=parent,
+            order_qty=qty,
+            executed_qty=filled,
+            excess_qty=max(0, filled - qty),
+            lineage_ok=lineage_ok,
+        )
+
+    # 4. Root conservation from four independent sources. Observe live book
+    # and future queue rather than inventing the outstanding quantity.
     filled_by_root: dict[int, int] = defaultdict(int)
     for e in executions:
         for oid in (int(e["buy_order_id"]), int(e["sell_order_id"])):
             if oid in by_id:
                 filled_by_root[int(by_id[oid]["root_order_id"])] += int(e["quantity"])
     cancelled_by_root: dict[int, int] = defaultdict(int)
-    issues = []
+    invalid_cancel_by_root: dict[int, int] = defaultdict(int)
+    unknown_cancellation = 0
     for oid, cancellation in getattr(market, "_order_cancellations", {}).items():
         if oid not in by_id:
-            issues.append(f"cancelled unknown order={oid}")
+            unknown_cancellation += 1
             continue
-        if len(cancellation) < 3:
-            issues.append(f"order={oid} cancellation quantity was not captured")
+        root = int(by_id[oid]["root_order_id"])
+        if len(cancellation) < 3 or int(cancellation[2]) <= 0:
+            invalid_cancel_by_root[root] += 1
             continue
-        q = int(cancellation[2])
-        if q <= 0:
-            issues.append(f"order={oid} cancelled nonpositive quantity={q}")
-        cancelled_by_root[int(by_id[oid]["root_order_id"])] += q
+        cancelled_by_root[root] += int(cancellation[2])
     outstanding_by_root: dict[int, int] = defaultdict(int)
     seen_active: set[int] = set()
+    invalid_book_by_root: dict[int, int] = defaultdict(int)
+    unknown_outstanding = 0
+
+    def account(order: Any) -> None:
+        nonlocal unknown_outstanding
+        oid = int(order.order_id)
+        if oid not in by_id:
+            unknown_outstanding += 1
+        elif oid in seen_active:
+            invalid_book_by_root[int(by_id[oid]["root_order_id"])] += 1
+        seen_active.add(oid)
+        if oid in by_id:
+            outstanding_by_root[int(by_id[oid]["root_order_id"])] += int(order.quantity)
+
     for heap in (market.order_book.buy_unmatched, market.order_book.sell_unmatched):
-        for oid, order in heap.order_dict.items():
-            if oid in seen_active:
-                issues.append(f"order={oid} appears twice in live LOB")
-            seen_active.add(oid)
-            if oid not in by_id:
-                issues.append(f"LOB has unknown order={oid}")
-            else:
-                outstanding_by_root[int(by_id[oid]["root_order_id"])] += int(order.quantity)
-    for pending in market.event_queue.scheduled_activities.values():
-        for order in pending:
-            oid = order.order_id
-            if oid in seen_active:
-                issues.append(f"order={oid} is both queued and booked")
-            seen_active.add(oid)
-            if oid not in by_id:
-                issues.append(f"pending unknown order={oid}")
-            else:
-                outstanding_by_root[int(by_id[oid]["root_order_id"])] += int(order.quantity)
-    for r in rows:
-        if r["parent_id"] is not None:
-            continue
+        for order in heap.order_dict.values():
+            account(order)
+    for scheduled in market.event_queue.scheduled_activities.values():
+        for order in scheduled:
+            account(order)
+    original_orders = [r for r in by_id.values() if r["parent_id"] is None]
+    for r in original_orders:
         root = int(r["order_id"])
         submitted = int(r["quantity"])
-        fills = filled_by_root[root]
+        filled = filled_by_root[root]
         cancelled = cancelled_by_root[root]
         live = outstanding_by_root[root]
-        if submitted != fills + cancelled + live:
-            issues.append(
-                f"root={root}: submitted={submitted}, executed={fills}, "
-                f"cancelled={cancelled}, outstanding={live}"
-            )
-    record("root_quantity_conservation", issues, f"{len(market.submitted_orders)} submissions")
+        diff = submitted - filled - cancelled - live
+        emit(
+            "eod_chk_balance",
+            passed=(
+                diff == 0
+                and not invalid_cancel_by_root[root]
+                and not invalid_book_by_root[root]
+                and all(v >= 0 for v in (filled, cancelled, live))
+            ),
+            root_order_id=root,
+            submitted_qty=submitted,
+            executed_qty=filled,
+            cancelled_qty=cancelled,
+            outstanding_qty=live,
+            difference=diff,
+            invalid_cancel_events=invalid_cancel_by_root[root],
+            invalid_book_orders=invalid_book_by_root[root],
+        )
+    if unknown_cancellation or unknown_outstanding:
+        # Orphan cancellations/book orders must never disappear into a PASS.
+        # -1 is a sentinel root ID for events with no resolvable root.
+        emit(
+            "eod_chk_balance",
+            passed=False,
+            root_order_id=-1,
+            submitted_qty=0,
+            executed_qty=0,
+            cancelled_qty=0,
+            outstanding_qty=0,
+            difference=0,
+            invalid_cancel_events=unknown_cancellation,
+            invalid_book_orders=unknown_outstanding,
+        )
 
-    # 5. VWAP in order summary comes from the LEGACY participant legs; check
-    # against canonical matches independently, including descendant fills.
-    issues = []
+    # 5. Derive canonical VWAP independently of stored order-level VWAP.
     fill_qty: dict[int, int] = defaultdict(int)
     notionals: dict[int, Decimal] = defaultdict(Decimal)
     for e in executions:
-        for oid in (int(e["buy_order_id"]), int(e["sell_order_id"])):
+        for order_id in (int(e["buy_order_id"]), int(e["sell_order_id"])):
             seen: set[int] = set()
-            while oid in by_id and oid not in seen:
-                seen.add(oid)
-                fill_qty[oid] += int(e["quantity"])
-                notionals[oid] += _price(e["price"]) * int(e["quantity"])
-                oid = by_id[oid]["parent_id"]
-    for r in rows:
-        oid = int(r["order_id"])
+            while order_id in by_id and order_id not in seen:
+                seen.add(order_id)
+                q = int(e["quantity"])
+                fill_qty[order_id] += q
+                notionals[order_id] += _price(e["price"]) * q
+                order_id = by_id[order_id]["parent_id"]
+    for oid, row in by_id.items():
         q = fill_qty[oid]
-        actual_q = int(r["executed_quantity"])
-        avg = r.get("executed_price")
-        if q != actual_q:
-            issues.append(f"order={oid} canonical fills={q}, order fills={actual_q}")
-        if q:
-            calculated = float(notionals[oid] / q)
-            if avg is None or not isclose(float(avg), calculated, rel_tol=1e-10, abs_tol=1e-8):
-                issues.append(f"order={oid} VWAP stored={avg} computed={calculated}")
-        elif avg is not None:
-            issues.append(f"order={oid} has VWAP without fills: {avg}")
-    record(
-        "order_vwap",
-        issues,
-        f"{sum(bool(fill_qty[int(r['order_id'])]) for r in rows)} priced orders",
-    )
+        recorded = row.get("executed_price")
+        stored = float(recorded) if recorded is not None else None
+        calc = float(notionals[oid] / q) if q else None
+        diff = stored - calc if stored is not None and calc is not None else None
+        ok_price = (
+            stored is None and calc is None
+            if q == 0
+            else stored is not None and isclose(stored, calc, rel_tol=1e-10, abs_tol=1e-8)
+        )
+        emit(
+            "eod_chk_vwap",
+            passed=q == int(row["executed_quantity"]) and ok_price,
+            order_id=oid,
+            root_order_id=int(row["root_order_id"]),
+            executed_qty=q,
+            stored_vwap=stored,
+            calc_vwap=calc,
+            price_diff=diff,
+            abs_diff=abs(diff) if diff is not None else None,
+        )
 
-    # 6. Explicit arrivals + executions form a contiguous exchange timeline.
-    issues = []
+    # 6. The current exchange timeline contains arrivals and executions.
+    # Future order-event persistence will extend this list with cancellations.
     arrivals = list(getattr(market, "_order_arrivals", []))
-    arrival_seq = {}
-    timeline = []
+    arrival_seq: dict[int, tuple[int, int]] = {}
+    timeline: list[tuple[int, int]] = []
+    duplicates = 0
+    bad_arrivals = 0
     for tick, seq, oid in arrivals:
         if seq in arrival_seq:
-            issues.append(f"duplicate arrival event_seq={seq}")
+            duplicates += 1
         arrival_seq[seq] = (tick, oid)
-        timeline.append((seq, tick, "arrival"))
+        timeline.append((seq, tick))
     for e in executions:
-        seq = int(e["event_seq"])
-        tick = int(e["time_tick"])
-        arrival = e["arrival_seq"]
-        timeline.append((seq, tick, "execution"))
+        seq, tick, arrival = int(e["event_seq"]), int(e["time_tick"]), e["arrival_seq"]
+        timeline.append((seq, tick))
         if arrival not in arrival_seq:
-            issues.append(f"execution event_seq={seq} missing arrival_seq={arrival}")
-        else:
-            a_tick, a_oid = arrival_seq[arrival]
-            aggressor_oid = (
-                e["buy_order_id"] if e["aggressor_side"] == "BUY" else e["sell_order_id"]
-            )
-            if a_tick != tick or arrival >= seq:
-                issues.append(f"execution seq={seq} invalid arrival tick/ordering")
-            if a_oid not in by_id or aggressor_oid not in by_id:
-                issues.append(f"execution seq={seq} unresolvable aggressor lineage")
-            elif by_id[a_oid]["root_order_id"] != by_id[aggressor_oid]["root_order_id"]:
-                issues.append(f"execution seq={seq} aggressor != arriving order root")
-    sequence = [seq for seq, _, _ in timeline]
-    if sorted(sequence) != list(range(1, market._exchange_event_seq + 1)):
-        issues.append(
-            f"event sequence not complete/unique: observed={len(sequence)}, "
-            f"last={market._exchange_event_seq}"
-        )
-    ticks = [tick for _, tick, _ in sorted(timeline)]
-    if ticks != sorted(ticks):
-        issues.append("exchange tick order reversed within event_seq timeline")
-    record("event_sequence", issues, f"{len(arrivals)} arrivals, {len(executions)} executions")
+            bad_arrivals += 1
+            continue
+        arrived_tick, arrived_oid = arrival_seq[arrival]
+        aggressor = e["buy_order_id"] if e["aggressor_side"] == "BUY" else e["sell_order_id"]
+        if (
+            arrived_tick != tick
+            or arrival >= seq
+            or arrived_oid not in by_id
+            or aggressor not in by_id
+        ):
+            bad_arrivals += 1
+        elif by_id[arrived_oid]["root_order_id"] != by_id[aggressor]["root_order_id"]:
+            bad_arrivals += 1
+    sequences = [seq for seq, _ in timeline]
+    duplicate_total = sum(n - 1 for n in Counter(sequences).values() if n > 1)
+    expected_last = int(market._exchange_event_seq)
+    valid_sequences = {seq for seq in sequences if 1 <= seq <= expected_last}
+    missing_count = max(0, expected_last - len(valid_sequences))
+    invalid_seq = len(sequences) - sum(1 <= seq <= expected_last for seq in sequences)
+    sorted_ticks = [tick for _, tick in sorted(timeline)]
+    time_reversals = sum(a > b for a, b in zip(sorted_ticks, sorted_ticks[1:]))
+    emit(
+        "eod_chk_seq",
+        passed=not (
+            duplicates
+            or duplicate_total
+            or missing_count
+            or invalid_seq
+            or bad_arrivals
+            or time_reversals
+            or len(timeline) != expected_last
+        ),
+        arrivals=len(arrivals),
+        executions=len(executions),
+        events=len(timeline),
+        last_seq=expected_last,
+        missing_seq=missing_count + invalid_seq,
+        duplicate_seq=duplicate_total,
+        bad_arrivals=bad_arrivals,
+        time_reversals=time_reversals,
+        out_of_range_seq=invalid_seq,
+    )
 
-    # 7. Exact per-tick market candle volume from single-row executions.
-    issues = []
-    tick_volumes: dict[int, int] = defaultdict(int)
+    # 7. Exact per-tick candle volume equals one canonical traded quantity.
+    by_tick: dict[int, int] = defaultdict(int)
+    counts: dict[int, int] = defaultdict(int)
     for e in executions:
-        tick_volumes[int(e["time_tick"])] += int(e["quantity"])
-    recorded = {int(tick): int(candle["volume"]) for tick, candle in market.traded_prices.items()}
-    for tick in sorted(set(tick_volumes) | set(recorded)):
-        if tick_volumes[tick] != recorded.get(tick, 0):
-            issues.append(
-                f"tick={tick} executions={tick_volumes[tick]}, "
-                f"market_prices={recorded.get(tick, 0)}"
-            )
-    record("market_volume", issues, f"total={sum(tick_volumes.values())}")
+        tick = int(e["time_tick"])
+        by_tick[tick] += int(e["quantity"])
+        counts[tick] += 1
+    candle_volume = {
+        int(tick): int(candle["volume"]) for tick, candle in market.traded_prices.items()
+    }
+    for tick in sorted(set(by_tick) | set(candle_volume)):
+        executed, candle = by_tick[tick], candle_volume.get(tick, 0)
+        emit(
+            "eod_chk_ticks",
+            passed=executed == candle,
+            time_tick=tick,
+            execution_count=counts[tick],
+            exec_vol=executed,
+            candle_vol=candle,
+            difference=executed - candle,
+        )
     return results
+
+
+def summarize_failures(checks: dict[str, list[dict]]) -> list[str]:
+    """Compact errors suitable for the existing fail-fast EoD exception."""
+    failures = []
+    for table, rows in checks.items():
+        failed = [row for row in rows if not row["passed"]]
+        if failed:
+            samples = []
+            for row in failed[:3]:
+                identifier = next(
+                    (
+                        f"{key}={row[key]}"
+                        for key in ("order_id", "root_order_id", "time_tick", "bad_event_seq")
+                        if row.get(key) is not None
+                    ),
+                    "asset/day summary",
+                )
+                samples.append(identifier)
+            failures.append(
+                f"{table}: {len(failed)} failed of {len(rows)} (examples: {', '.join(samples)})"
+            )
+    return failures

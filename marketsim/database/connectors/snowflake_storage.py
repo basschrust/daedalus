@@ -15,6 +15,12 @@ from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
+from marketsim.database.order_flow_check_schema import (
+    CHECK_SPECS,
+    columns as check_columns,
+    status_view_sql,
+    validate_checks,
+)
 from marketsim.database.queries.execution_volumes import EXECUTION_VOLUME_SQL
 from marketsim.database.queries.group_flows import EOD_GROUP_FLOW_INSERT_SQL, GROUP_FLOW_INSERT_SQL
 from marketsim.database.risk.risk_queries import (
@@ -66,13 +72,6 @@ TABLES: dict[str, dict[str, str]] = {
         open_interest="NUMBER(38,0)",
         long_contracts="NUMBER(38,0)",
         short_contracts="NUMBER(38,0)",
-    ),
-    "eod_order_flow_reconciliation": dict(
-        day="NUMBER(38,0)",
-        asset_id="NUMBER(38,0)",
-        check_name="VARCHAR",
-        passed="BOOLEAN",
-        details="VARCHAR",
     ),
     "eod_instrument_liquidity": dict(
         day="NUMBER(38,0)",
@@ -366,6 +365,10 @@ TABLES: dict[str, dict[str, str]] = {
     ),
 }
 
+# Check fact tables: one generated surrogate ID plus typed check-specific measures.
+for _table in CHECK_SPECS:
+    TABLES[_table] = {"id": "NUMBER(38,0) IDENTITY(1,1)", **check_columns(_table)}
+
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -453,7 +456,11 @@ class SnowflakeRepository:
             ddl = ", ".join(f'"{name.upper()}" {sql_type}' for name, sql_type in columns.items())
             if table == "market_executions":
                 ddl += ', PRIMARY KEY ("EXECUTION_ID")'
+            elif table in CHECK_SPECS:
+                natural = ", ".join(f'"{column.upper()}"' for column in CHECK_SPECS[table]["key"])
+                ddl += f', PRIMARY KEY ("ID"), UNIQUE ({natural})'
             self._execute(f'CREATE TABLE IF NOT EXISTS "{_identifier(table)}" ({ddl})')
+        self._execute(f'CREATE OR REPLACE VIEW "V_EOD_CHK_STATUS" AS {status_view_sql()}')
 
     def _insert_one(self, table: str, values: dict[str, Any]) -> None:
         known = TABLES[table]
@@ -478,6 +485,8 @@ class SnowflakeRepository:
         # column from COPY preserves its default; filling it with NULL would not.
         if table == "market_executions":
             expected.remove("execution_id")
+        elif table in CHECK_SPECS:
+            expected.remove("id")
         # normalized = df.copy()
         normalized = df.reset_index(drop=True).copy()
         normalized.columns = [str(c).lower() for c in normalized.columns]
@@ -493,13 +502,13 @@ class SnowflakeRepository:
         for column, sql_type in TABLES[table].items():
             if column not in normalized.columns:
                 continue
-            if sql_type == "FLOAT":
+            if sql_type in {"FLOAT", "DOUBLE"}:
                 normalized[column] = pd.to_numeric(
                     normalized[column],
                     errors="raise",
                 ).astype("float64")
 
-            elif sql_type.startswith("NUMBER"):
+            elif sql_type.startswith("NUMBER") or sql_type in {"BIGINT", "INTEGER"}:
                 normalized[column] = pd.to_numeric(
                     normalized[column],
                     errors="raise",
@@ -627,28 +636,42 @@ class SnowflakeRepository:
     def save_orders(self, orders_df: pd.DataFrame) -> None:
         self._insert_frame("market_orders", orders_df)
 
-    def save_order_flow_reconciliation(self, checks_df: pd.DataFrame) -> None:
-        self._insert_frame("eod_order_flow_reconciliation", checks_df)
+    def save_order_flow_checks(self, checks: dict[str, list[dict]]) -> None:
+        validate_checks(checks)
+        for table, records in checks.items():
+            if records:
+                self._insert_frame(table, pd.DataFrame(records))
+
+    def execution_id_metrics(self, *, day: int, asset_id: int, expected_count: int) -> dict:
+        # Snowflake primary and unique constraints are informational.
+        with self.connection.cursor() as cur:
+            cur.execute(
+                """SELECT COUNT(*), COUNT(DISTINCT execution_id),
+                          COUNT_IF(execution_id IS NULL)
+                   FROM market_executions WHERE day = %s AND asset_id = %s""",
+                (day, asset_id),
+            )
+            stored, distinct_ids, null_ids = cur.fetchone()
+        null_ids = null_ids or 0
+        return {
+            "day": day,
+            "asset_id": asset_id,
+            "expected": expected_count,
+            "stored": stored,
+            "distinct_ids": distinct_ids,
+            "null_ids": null_ids,
+            "duplicate_ids": stored - distinct_ids - null_ids,
+            "count_diff": stored - expected_count,
+            "passed": stored == distinct_ids == expected_count and null_ids == 0,
+        }
 
     def verify_execution_ids(
         self, *, day: int, asset_id: int, expected_count: int
     ) -> tuple[bool, str]:
-        # Snowflake primary-key constraints are informational: verify explicitly.
-        with self.connection.cursor() as cur:
-            cur.execute(
-                """
-                SELECT COUNT(*), COUNT(DISTINCT execution_id),
-                       COUNT_IF(execution_id IS NULL)
-                FROM market_executions WHERE day = %s AND asset_id = %s
-            """,
-                (day, asset_id),
-            )
-            count, distinct_ids, null_ids = cur.fetchone()
-        null_ids = null_ids or 0
-        good = count == distinct_ids == expected_count and null_ids == 0
-        return good, (
-            f"stored={count}, distinct_ids={distinct_ids}, "
-            f"expected={expected_count}, null_ids={null_ids}"
+        row = self.execution_id_metrics(day=day, asset_id=asset_id, expected_count=expected_count)
+        return row["passed"], (
+            f"stored={row['stored']}, distinct_ids={row['distinct_ids']}, "
+            f"expected={row['expected']}, null_ids={row['null_ids']}"
         )
 
     def save_executions(self, executions_df: pd.DataFrame) -> None:

@@ -108,46 +108,127 @@ def _market():
 
 
 def _checks(market):
-    return {row["check_name"]: row for row in reconcile_order_flow(market, day=0)}
+    return reconcile_order_flow(market, day=0)
+
+
+def _passed(checks, table):
+    return bool(checks[table]) and all(row["passed"] for row in checks[table])
 
 
 def test_all_seven_pre_storage_invariants_pass():
     checks = _checks(_market())
-    assert len(checks) == 7
-    assert all(row["passed"] for row in checks.values()), checks
+    assert len(checks) == 8
+    assert checks["eod_chk_ids"] == []  # Database IDs only exist after persistence.
+    assert all(_passed(checks, table) for table in checks if table != "eod_chk_ids")
+    assert len(checks["eod_chk_legs"]) == 1
+    assert len(checks["eod_chk_qty"]) == 5
+    assert len(checks["eod_chk_balance"]) == 3
+    assert len(checks["eod_chk_vwap"]) == 5
+    assert len(checks["eod_chk_ticks"]) == 2
+    assert checks["eod_chk_vol"][0]["exec_vol"] == 65
 
 
 @pytest.mark.parametrize(
-    ("mutate", "expected_failure"),
+    ("mutate", "table"),
     [
-        (lambda m: m.matched_orders.pop(), "execution_counterparties"),
-        (lambda m: setattr(m.matched_orders[0], "volume", 41), "volume_conservation"),
-        (lambda m: m._order_audit_rows[0].update(executed_quantity=101), "order_quantity_bounds"),
+        (lambda m: m.matched_orders.pop(), "eod_chk_legs"),
+        (lambda m: setattr(m.matched_orders[0], "volume", 41), "eod_chk_vol"),
+        (lambda m: m._order_audit_rows[0].update(executed_quantity=101), "eod_chk_qty"),
         (
             lambda m: m._order_cancellations.update({102: ("AGENT_WITHDRAWAL", 5, 34)}),
-            "root_quantity_conservation",
+            "eod_chk_balance",
         ),
-        (lambda m: m._order_audit_rows[0].update(executed_price=103), "order_vwap"),
-        (lambda m: m._executions[1].update(event_seq=3), "event_sequence"),
-        (lambda m: m.traded_prices[4].update(volume=24), "market_volume"),
+        (lambda m: m._order_audit_rows[0].update(executed_price=103), "eod_chk_vwap"),
+        (lambda m: m._executions[1].update(event_seq=3), "eod_chk_seq"),
+        (lambda m: m.traded_prices[4].update(volume=24), "eod_chk_ticks"),
     ],
 )
-def test_corruption_is_detected(mutate, expected_failure):
+def test_corruption_has_structured_measurements(mutate, table):
     market = deepcopy(_market())
     mutate(market)
     checks = _checks(market)
-    assert not checks[expected_failure]["passed"]
-    assert checks[expected_failure]["details"]
+    assert not _passed(checks, table)
+    assert all("details" not in row for row in checks[table])
 
 
-def test_cancelled_remainder_and_original_fill_reconcile():
-    checks = _checks(_market())
-    assert checks["root_quantity_conservation"]["passed"]
-    assert checks["order_vwap"]["passed"]
+def test_missing_cancelled_share_appears_in_root_balance():
+    market = _market()
+    market._order_cancellations[102] = ("AGENT_WITHDRAWAL", 5, 34)
+    checks = _checks(market)
+    root = next(r for r in checks["eod_chk_balance"] if r["root_order_id"] == 100)
+    assert root["difference"] == 1
+    assert root["submitted_qty"] == 100
+    assert root["executed_qty"] == 65
+    assert root["cancelled_qty"] == 34
+    assert not root["passed"]
+
+
+def test_vwap_discrepancy_exposes_both_prices():
+    market = _market()
+    market._order_audit_rows[0]["executed_price"] = 103
+    row = next(r for r in _checks(market)["eod_chk_vwap"] if r["order_id"] == 100)
+    assert row["stored_vwap"] == 103
+    assert row["calc_vwap"] == pytest.approx((40 * 100 + 25 * 101) / 65)
+    assert row["price_diff"] > 2
+    assert not row["passed"]
 
 
 def test_active_remainder_counts_as_outstanding():
     market = _market()
     del market._order_cancellations[102]
     market.order_book.buy_unmatched.order_dict[102] = _order(102, 1, 10, 35)
-    assert _checks(market)["root_quantity_conservation"]["passed"]
+    assert _passed(_checks(market), "eod_chk_balance")
+    row = next(r for r in _checks(market)["eod_chk_balance"] if r["root_order_id"] == 100)
+    assert row["outstanding_qty"] == 35
+
+
+def test_no_orders_produces_daily_checks_without_fake_order_facts():
+    market = _market()
+    market._order_audit_rows = []
+    market.submitted_orders = []
+    market._executions = []
+    market.matched_orders = []
+    market._order_cancellations = {}
+    market._order_arrivals = []
+    market._exchange_event_seq = 0
+    market.traded_prices = {0: {"volume": 0}}
+    checks = _checks(market)
+    assert checks["eod_chk_qty"] == []
+    assert checks["eod_chk_balance"] == []
+    assert checks["eod_chk_vwap"] == []
+    assert _passed(checks, "eod_chk_seq")
+    assert _passed(checks, "eod_chk_ticks")
+
+
+def test_unknown_cancelled_order_is_visible_as_orphan_fact():
+    market = _market()
+    market._order_cancellations[999] = ("AGENT_WITHDRAWAL", 5, 2)
+    balance = _checks(market)["eod_chk_balance"]
+    orphan = next(row for row in balance if row["root_order_id"] == -1)
+    assert not orphan["passed"]
+    assert orphan["invalid_cancel_events"] == 1
+    assert orphan["invalid_book_orders"] == 0
+
+
+def test_duplicate_resting_order_is_counted_by_root():
+    market = _market()
+    market._order_cancellations.pop(102)
+    order = _order(102, 1, 10, 35)
+    market.order_book.buy_unmatched.order_dict[102] = order
+    market.order_book.sell_unmatched.order_dict[102] = order
+    fact = next(row for row in _checks(market)["eod_chk_balance"] if row["root_order_id"] == 100)
+    assert fact["invalid_book_orders"] == 1
+    assert not fact["passed"]
+
+
+def test_reuse_prebuilt_order_snapshot(monkeypatch):
+    market = _market()
+    snapshot = market._build_order_audit_rows()
+
+    def no_second_snapshot():
+        raise AssertionError("order lineage snapshot was rebuilt")
+
+    monkeypatch.setattr(market, "_build_order_audit_rows", no_second_snapshot)
+    checks = reconcile_order_flow(market, day=0, order_rows=snapshot)
+    assert checks["eod_chk_vol"][0]["passed"]
+    assert all(row["passed"] for row in checks["eod_chk_balance"])
