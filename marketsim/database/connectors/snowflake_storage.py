@@ -67,6 +67,13 @@ TABLES: dict[str, dict[str, str]] = {
         long_contracts="NUMBER(38,0)",
         short_contracts="NUMBER(38,0)",
     ),
+    "eod_order_flow_reconciliation": dict(
+        day="NUMBER(38,0)",
+        asset_id="NUMBER(38,0)",
+        check_name="VARCHAR",
+        passed="BOOLEAN",
+        details="VARCHAR",
+    ),
     "eod_instrument_liquidity": dict(
         day="NUMBER(38,0)",
         asset_id="NUMBER(38,0)",
@@ -619,6 +626,30 @@ class SnowflakeRepository:
 
     def save_orders(self, orders_df: pd.DataFrame) -> None:
         self._insert_frame("market_orders", orders_df)
+
+    def save_order_flow_reconciliation(self, checks_df: pd.DataFrame) -> None:
+        self._insert_frame("eod_order_flow_reconciliation", checks_df)
+
+    def verify_execution_ids(
+        self, *, day: int, asset_id: int, expected_count: int
+    ) -> tuple[bool, str]:
+        # Snowflake primary-key constraints are informational: verify explicitly.
+        with self.connection.cursor() as cur:
+            cur.execute(
+                """
+                SELECT COUNT(*), COUNT(DISTINCT execution_id),
+                       COUNT_IF(execution_id IS NULL)
+                FROM market_executions WHERE day = %s AND asset_id = %s
+            """,
+                (day, asset_id),
+            )
+            count, distinct_ids, null_ids = cur.fetchone()
+        null_ids = null_ids or 0
+        good = count == distinct_ids == expected_count and null_ids == 0
+        return good, (
+            f"stored={count}, distinct_ids={distinct_ids}, "
+            f"expected={expected_count}, null_ids={null_ids}"
+        )
 
     def save_executions(self, executions_df: pd.DataFrame) -> None:
         self._insert_frame("market_executions", executions_df)

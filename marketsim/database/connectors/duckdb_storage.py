@@ -80,6 +80,13 @@ class Repository:
             multiplier DOUBLE
         )""")
 
+        self.connection.execute("""CREATE TABLE IF NOT EXISTS eod_order_flow_reconciliation (
+            day INTEGER NOT NULL, asset_id INTEGER NOT NULL,
+            check_name VARCHAR NOT NULL, passed BOOLEAN NOT NULL,
+            details VARCHAR,
+            PRIMARY KEY (day, asset_id, check_name)
+        )""")
+
         self.connection.execute("""CREATE TABLE IF NOT EXISTS eod_instrument_liquidity (
             day INTEGER, asset_id INTEGER, instrument_class VARCHAR,
             historical_daily_volume DOUBLE, executed_volume BIGINT,
@@ -788,6 +795,52 @@ class Repository:
             FROM orders_df
         """)
         self.connection.unregister("orders_df")
+
+    def save_order_flow_reconciliation(self, checks_df: pd.DataFrame) -> None:
+        if checks_df.empty:
+            return
+        # A previous SELECT may still have an unfinished result on the shared
+        # connection (in particular, verify_execution_ids). Registering a
+        # Pandas frame on that connection raises DuckDB ResourceInUseException.
+        # The reconciliation batch is tiny: bind rows on an independent cursor
+        # instead, without registering temporary views or touching the result.
+        rows = list(
+            checks_df[["day", "asset_id", "check_name", "passed", "details"]].itertuples(
+                index=False, name=None
+            )
+        )
+        cursor = self.connection.cursor()
+        try:
+            cursor.executemany(
+                """INSERT INTO eod_order_flow_reconciliation
+                       (day, asset_id, check_name, passed, details)
+                   VALUES (?, ?, ?, ?, ?)""",
+                rows,
+            )
+        finally:
+            cursor.close()
+
+    def verify_execution_ids(
+        self, *, day: int, asset_id: int, expected_count: int
+    ) -> tuple[bool, str]:
+        # Do not leave a pending SELECT on the shared repository connection.
+        cursor = self.connection.cursor()
+        try:
+            count, distinct_ids, null_ids = cursor.execute(
+                """
+                SELECT COUNT(*), COUNT(DISTINCT execution_id),
+                       COUNT(*) FILTER (WHERE execution_id IS NULL)
+                FROM market_executions WHERE day = ? AND asset_id = ?
+            """,
+                [day, asset_id],
+            ).fetchall()[0]
+        finally:
+            cursor.close()
+        good = count == distinct_ids == expected_count and null_ids == 0
+        return good, (
+            f"stored={count}, distinct_ids={distinct_ids}, "
+            f"expected={expected_count}, null_ids={null_ids}"
+        )
 
     def save_executions(self, executions_df: pd.DataFrame) -> None:
         """Write one canonical row per execution; empty sessions are valid."""

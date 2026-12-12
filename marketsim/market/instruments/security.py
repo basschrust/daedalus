@@ -81,6 +81,7 @@ class Security(ABC):
         # option market maker actions). SoD resets this daily ledger.
         self.submitted_orders = []
         self._executions = []
+        self._order_arrivals = []
         self._exchange_event_seq = 0
         self._arrival_seq = 0
         self._execution_seq = 0
@@ -298,6 +299,7 @@ class Security(ABC):
                 (
                     reason or "AGENT_WITHDRAWAL",
                     tick if tick is not None else self._order_audit_tick,
+                    int(order.quantity),
                 ),
             )
 
@@ -346,16 +348,20 @@ class Security(ABC):
             record["root_order_id"] = find_root(record["order_id"])
 
         fills: dict[int, int] = {}
+        notional: dict[int, Decimal] = {}
         for matched in self.matched_orders:
             order_id = matched.order.order_id
             executed = int(matched.volume)
             seen: set[int] = set()
             while order_id in indexed and order_id not in seen:
                 fills[order_id] = fills.get(order_id, 0) + executed
+                notional[order_id] = notional.get(order_id, Decimal(0)) + executed * Decimal(
+                    str(matched.price)
+                )
                 seen.add(order_id)
                 order_id = indexed[order_id]["parent_id"]
 
-        cancellations: dict[int, tuple[str, int | None]] = {}
+        cancellations: dict[int, tuple[str, int | None, int]] = {}
         for order_id, cancellation in self._order_cancellations.items():
             seen: set[int] = set()
             while order_id in indexed and order_id not in seen:
@@ -368,6 +374,9 @@ class Security(ABC):
             executed = fills.get(order_id, 0)
             cancelled = cancellations.get(order_id)
             record["executed_quantity"] = executed
+            # Order-level executed_price is VWAP; individual fill prices
+            # and taker/provider roles remain in market_executions.
+            record["executed_price"] = float(notional[order_id] / executed) if executed else None
             record["cancel_reason"] = cancelled[0] if cancelled else None
             record["cancel_time"] = cancelled[1] if cancelled else None
             if executed > 0 and executed >= int(record["quantity"]):
@@ -479,6 +488,7 @@ class Security(ABC):
             # not scheduled submissions. One exchange timeline per market/day.
             self._exchange_event_seq += 1
             self._arrival_seq = self._exchange_event_seq
+            self._order_arrivals.append((current_time, self._arrival_seq, order.order_id))
             self.order_book.current_arrival_seq = self._arrival_seq
             self.order_book.insert(order)
             # if we are in continuous mode we should clear the market here, after entering each order
@@ -930,6 +940,7 @@ class Security(ABC):
             self.realized_volatility = {0: 0}
             self.submitted_orders = []
             self._executions = []
+            self._order_arrivals = []
             self._exchange_event_seq = 0
             self._arrival_seq = 0
             self._execution_seq = 0
@@ -1015,6 +1026,20 @@ class Security(ABC):
 
             self.traded_prices_df["asset_id"] = self.asset_id
             self.traded_prices_df["day"] = self.current_day - 1  #
+
+            from marketsim.market.order_flow_reconciliation import reconcile_order_flow
+
+            reconciliation_rows = reconcile_order_flow(self, day=self.current_day - 1)
+            failures = [row for row in reconciliation_rows if not row["passed"]]
+            if failures:
+                # Persist failures before aborting: analysis should survive a
+                # failed run rather than relying solely on console output.
+                self.repository.save_order_flow_reconciliation(pd.DataFrame(reconciliation_rows))
+                raise ValueError(
+                    f"Order-flow reconciliation failed for asset={self.asset_id}, "
+                    f"day={self.current_day - 1}: "
+                    + "; ".join(f"{item['check_name']}: {item['details']}" for item in failures)
+                )
 
             if self.instrument_class == "stock":
                 self.logger.info(f"Traded_prices_df: {self.traded_prices_df.head()}")
@@ -1149,6 +1174,29 @@ class Security(ABC):
                             "trading_phase",
                         ],
                     )
+                )
+
+            # Verify real DB-generated execution IDs after the insert, before
+            # marking the EoD reconciliation successful.
+            id_check = self.repository.verify_execution_ids(
+                day=self.current_day - 1,
+                asset_id=self.asset_id,
+                expected_count=len(self._executions),
+            )
+            reconciliation_rows.append(
+                {
+                    "day": self.current_day - 1,
+                    "asset_id": self.asset_id,
+                    "check_name": "unique_execution_ids",
+                    "passed": bool(id_check[0]),
+                    "details": str(id_check[1]),
+                }
+            )
+            self.repository.save_order_flow_reconciliation(pd.DataFrame(reconciliation_rows))
+            if not id_check[0]:
+                raise ValueError(
+                    f"Execution ID reconciliation failed for asset={self.asset_id}, "
+                    f"day={self.current_day - 1}: {id_check[1]}"
                 )
 
             # EOD liquidity diagnostics: all submitted orders (not just unmatched),

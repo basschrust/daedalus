@@ -10,6 +10,7 @@ EXPECTED_TABLES = {
     "eod_option_greeks",
     "eod_agent_option_greeks",
     "eod_instrument_liquidity",
+    "eod_order_flow_reconciliation",
     "eod_derivative_open_interest",
     "eod_agent_var_parametric",
     "eod_agent_var_historical",
@@ -511,3 +512,69 @@ def test_save_portfolio_value_history_large_negative(repository):
         1234567.89,
         -987654.32,
     ]
+
+
+def test_order_flow_reconciliation_persisted_and_execution_ids(repository: Repository):
+    checks = pd.DataFrame(
+        [
+            {
+                "day": 0,
+                "asset_id": 7,
+                "check_name": "market_volume",
+                "passed": True,
+                "details": "total=0",
+            }
+        ]
+    )
+    repository.save_order_flow_reconciliation(checks)
+    result = repository.connection.execute(
+        "SELECT day, asset_id, check_name, passed, details FROM eod_order_flow_reconciliation"
+    ).fetchone()
+    assert result == (0, 7, "market_volume", True, "total=0")
+    assert repository.verify_execution_ids(day=0, asset_id=7, expected_count=0)[0]
+    assert not repository.verify_execution_ids(day=0, asset_id=7, expected_count=1)[0]
+
+
+def test_reconciliation_write_after_unfinished_shared_connection_result(repository: Repository):
+    """The reconciliation writer must not register data on a busy DuckDB connection."""
+    # Intentionally leave the SELECT cursor unfinished, as in the EoD failures
+    # seen in the option/Security fixtures.
+    repository.connection.execute("SELECT i FROM range(1000) AS r(i)")
+    assert repository.connection.fetchone() == (0,)
+
+    checks = pd.DataFrame(
+        [
+            {
+                "day": 5,
+                "asset_id": 7,
+                "check_name": "market_volume",
+                "passed": True,
+                "details": "total=0",
+            }
+        ]
+    )
+    repository.save_order_flow_reconciliation(checks)
+    record = repository.connection.execute(
+        "SELECT day, asset_id, check_name, passed FROM eod_order_flow_reconciliation WHERE day = 5"
+    ).fetchall()
+    assert record == [(5, 7, "market_volume", True)]
+
+
+def test_reconciliation_write_after_execution_id_verification(repository: Repository):
+    """An aggregate verification SELECT must be fully consumed before writing."""
+    assert repository.verify_execution_ids(day=6, asset_id=7, expected_count=0)[0]
+    checks = pd.DataFrame(
+        [
+            {
+                "day": 6,
+                "asset_id": 7,
+                "check_name": "unique_execution_ids",
+                "passed": True,
+                "details": "stored=0",
+            }
+        ]
+    )
+    repository.save_order_flow_reconciliation(checks)
+    assert repository.connection.execute(
+        "SELECT COUNT(*) FROM eod_order_flow_reconciliation WHERE day = 6"
+    ).fetchall() == [(1,)]
