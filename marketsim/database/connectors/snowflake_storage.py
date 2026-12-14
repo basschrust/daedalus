@@ -301,6 +301,7 @@ TABLES: dict[str, dict[str, str]] = {
         executed_mode="VARCHAR",
         parent_id="NUMBER(38,0)",
         root_order_id="NUMBER(38,0)",
+        seq_num="NUMBER(38,0)",
         matched_with="NUMBER(38,0)",
         valid_until="NUMBER(38,0)",
         status="VARCHAR",
@@ -460,6 +461,8 @@ class SnowflakeRepository:
                 natural = ", ".join(f'"{column.upper()}"' for column in CHECK_SPECS[table]["key"])
                 ddl += f', PRIMARY KEY ("ID"), UNIQUE ({natural})'
             self._execute(f'CREATE TABLE IF NOT EXISTS "{_identifier(table)}" ({ddl})')
+        # Add the optional queue position to an existing Snowflake market table.
+        self._execute('ALTER TABLE "MARKET_ORDERS" ADD COLUMN IF NOT EXISTS "SEQ_NUM" NUMBER(38,0)')
         self._execute(f'CREATE OR REPLACE VIEW "V_EOD_CHK_STATUS" AS {status_view_sql()}')
 
     def _insert_one(self, table: str, values: dict[str, Any]) -> None:

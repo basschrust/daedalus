@@ -10,6 +10,7 @@ from loguru import logger
 from marketsim.market.fourheap import constants
 from marketsim.market.fourheap.order_queue import OrderQueue
 from marketsim.market.price import Price
+from marketsim.utils.distributed_ids import MarketChildIds
 
 if TYPE_CHECKING:
     from marketsim.market.fourheap import MatchedOrder, Order
@@ -25,9 +26,20 @@ class FourHeap:
         self,
         plus_one: bool = False,
         market_id: int | None = None,
+        child_ids: MarketChildIds | None = None,
     ):
         self.plus_one = plus_one
         self.market_id = market_id
+        # Ownership is the logical market, never the agent or calling worker.
+        self.child_ids = (
+            child_ids
+            if child_ids is not None
+            else MarketChildIds(market_id)
+            if market_id is not None
+            else None  # legacy standalone FourHeap fixtures
+        )
+        if self.child_ids is not None and self.child_ids.market_id != market_id:
+            raise ValueError("Child order allocator belongs to another market")
         self.logger = logger.bind(market_id=market_id)
 
         self.buy_matched = OrderQueue(is_max_heap=False, is_matched=True, logger=self.logger)
@@ -102,13 +114,17 @@ class FourHeap:
             # the current object becomes the executed quantity;
             # the returned object contains the remainder.
             if order.quantity > executed_quantity:
-                remaining_order = order.copy_and_decrease(executed_quantity)
+                remaining_order = order.copy_and_decrease(
+                    executed_quantity, child_ids=self.child_ids
+                )
                 self._notify_order_audit("remainder", remaining_order)
             else:
                 remaining_order = None
 
             if to_match.quantity > executed_quantity:
-                excess_order = to_match.copy_and_decrease(executed_quantity)
+                excess_order = to_match.copy_and_decrease(
+                    executed_quantity, child_ids=self.child_ids
+                )
                 self._notify_order_audit("remainder", excess_order)
                 counter_unmatched.add_order(excess_order)
 
@@ -150,11 +166,11 @@ class FourHeap:
                 unmatched.add_order(replaced)
             elif replaced_quantity > q_order:
                 matched.add_order(order, executed_mode="replaced2")
-                matched_s = replaced.copy_and_decrease(q_order)
+                matched_s = replaced.copy_and_decrease(q_order, child_ids=self.child_ids)
                 matched.add_order(matched_s, executed_mode="replaced3")
                 unmatched.add_order(replaced)
             elif replaced_quantity < q_order:
-                new_order = order.copy_and_decrease(replaced_quantity)
+                new_order = order.copy_and_decrease(replaced_quantity, child_ids=self.child_ids)
                 matched.add_order(order, executed_mode="replaced4")
                 unmatched.add_order(replaced)
                 self.insert(new_order)

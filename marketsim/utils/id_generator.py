@@ -1,8 +1,8 @@
 """Monotonic IDs isolated to the active simulation context.
 
-A Simulator owns its IdGenerator. ContextVar connects legacy allocation call
-sites (including replacement orders) without changing their public signatures.
-Standalone objects keep a legacy allocator for existing unit fixtures.
+This legacy allocator still creates agents, markets and root orders. Market
+child orders use a disjoint upper signed-BIGINT namespace instead. The root
+allocator must never enter that namespace even after extreme numbers of IDs.
 """
 
 from __future__ import annotations
@@ -12,6 +12,8 @@ from contextvars import ContextVar
 from functools import wraps
 from typing import Iterator
 
+from marketsim.utils.distributed_ids import CHILD_FLAG
+
 
 class IdGenerator:
     def __init__(self) -> None:
@@ -19,6 +21,8 @@ class IdGenerator:
 
     def next(self) -> int:
         value = self._next_id
+        if value >= CHILD_FLAG:
+            raise OverflowError("Root/actor ID namespace exhausted")
         self._next_id += 1
         return value
 
@@ -26,8 +30,8 @@ class IdGenerator:
         return self._next_id
 
     def restore_next_id(self, value: int) -> None:
-        if type(value) is not int or value < 0:
-            raise ValueError("next ID must be a nonnegative integer")
+        if type(value) is not int or not 0 <= value <= CHILD_FLAG:
+            raise ValueError("next ID must be within the root/actor namespace")
         self._next_id = value
 
 
@@ -81,10 +85,6 @@ def simulation_ids(method):
 
     @wraps(method)
     def wrapped(self, *args, **kwargs):
-        # Tests may invoke Simulator methods on __new__ objects or lightweight
-        # stand-ins without running Simulator.__init__. Keep those methods
-        # callable without binding an unrelated allocator. Real simulators
-        # always receive their allocator from initialize_simulation_ids.
         generator = getattr(self, "id_generator", None)
         if generator is None:
             return method(self, *args, **kwargs)

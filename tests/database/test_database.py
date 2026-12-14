@@ -380,7 +380,7 @@ def test_save_orders(repository: Repository):
     ret = repository.connection.execute("""SELECT *
                     FROM market_orders""").fetchdf()
 
-    assert ret.shape == (0, 18)
+    assert ret.shape == (0, 19)
 
 
 def test_save_orders_preserves_root_and_parent_ids(repository: Repository):
@@ -413,6 +413,9 @@ def test_save_orders_preserves_root_and_parent_ids(repository: Repository):
         "SELECT order_id, parent_id, root_order_id FROM market_orders"
     ).fetchone()
     assert actual == (102, 101, 100)
+    assert repository.connection.execute(
+        "SELECT seq_num FROM market_orders WHERE order_id = 102"
+    ).fetchone() == (None,)
 
 
 def test_save_executions(repository: Repository):

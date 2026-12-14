@@ -23,6 +23,7 @@ from marketsim.plot.simple_plot import (
     plot_order_book,
     plot_volume_transfers,
 )
+from marketsim.utils.distributed_ids import MarketChildIds
 from marketsim.utils.id_generator import id_generator
 
 if TYPE_CHECKING:
@@ -50,6 +51,8 @@ class Security(ABC):
         price_rule_band: str | int | None = None,
     ) -> None:
         self.asset_id = id_generator.next()
+        # Persist for the ENTIRE simulation, not once per day.
+        self.child_ids = MarketChildIds(self.asset_id)
         self.instrument_class = instrument_class
         self.is_tradable = True
         # Price-rule metadata belongs to every Security, not just equities.
@@ -80,6 +83,7 @@ class Security(ABC):
         # A market may receive orders before the first SoD (e.g. isolated
         # option market maker actions). SoD resets this daily ledger.
         self.submitted_orders = []
+        self._submitted_order_records = {}
         self._executions = []
         self._order_arrivals = []
         self._exchange_event_seq = 0
@@ -88,6 +92,8 @@ class Security(ABC):
         self._order_remainders = {}
         self._order_cancellations = {}
         self._order_audit_tick = None
+        # Set once by the simulation entry point. Pickled with checkpoints.
+        self.reconcile_order_flow = False
 
         self.market_type = (
             market_type  # "discrete" or "continuous" # TODO: what if two phased? or more phased :)
@@ -251,6 +257,8 @@ class Security(ABC):
             "executed_price": None,
             "executed_mode": None,
             "parent_id": order.parent_id,
+            "root_order_id": getattr(order, "root_order_id", order.order_id),
+            "seq_num": getattr(order, "seq_num", None),
             "matched_with": None,
             "valid_until": order.valid_until,
         }
@@ -391,9 +399,15 @@ class Security(ABC):
 
     def add_orders(self, orders: list[Order]) -> None:
         for order in orders:
-            # Preserve the submitted quantity before matching alters the order.
-            self.submitted_orders.append(self._order_record(order))
+            # Validate/seal before recording: no phantom submissions on rejection.
             self.event_queue.schedule_activity(order)
+            # The record is mutable only for the queue position assigned later;
+            # the submitted quantity remains the original pre-match value.
+            record = self._order_record(order)
+            self.submitted_orders.append(record)
+            if not hasattr(self, "_submitted_order_records"):
+                self._submitted_order_records = {}  # isolated legacy test fixtures
+            self._submitted_order_records[order.order_id] = record
             if order.order_type == 1:
                 self.orders_by_agent_type[self.agents[order.agent_id].group]["count_buy"] += 1
                 self.orders_by_agent_type[self.agents[order.agent_id].group]["volume_buy"] += (
@@ -452,7 +466,15 @@ class Security(ABC):
                     }
 
         # taking the orders from queue to LOB:
+        # All agents have submitted before the simulator calls market.step().
+        # get_activities atomically seals the tick; late submissions fail.
         orders = self.event_queue.get_activities(current_time=current_time)
+        records = getattr(self, "_submitted_order_records", None)
+        if records is not None:
+            for order in orders:
+                record = records.get(order.order_id)
+                if record is not None:
+                    record["seq_num"] = order.seq_num
         self.buy_init_volume, self.sell_init_volume = 0, 0
         newly_matched_orders = []
         self.bid_ask_history.setdefault(
@@ -513,7 +535,7 @@ class Security(ABC):
 
     def reset(self) -> None:
         self.logger.info("Resetting market...")
-        self.order_book = FourHeap(plus_one=True, market=self)
+        self.order_book = self._create_order_book()
         self.event_queue = EventQueue()
         self.matched_orders = []
 
@@ -939,6 +961,7 @@ class Security(ABC):
             self.bid_ask_history = {}
             self.realized_volatility = {0: 0}
             self.submitted_orders = []
+            self._submitted_order_records = {}
             self._executions = []
             self._order_arrivals = []
             self._exchange_event_seq = 0
@@ -1027,18 +1050,10 @@ class Security(ABC):
             self.traded_prices_df["asset_id"] = self.asset_id
             self.traded_prices_df["day"] = self.current_day - 1  #
 
-            # Full audit is an explicit opt-in. The normal simulation still
-            # persists orders, executions, trades and market data unchanged.
-            # Environment inheritance also works for ensemble worker processes.
-            import os
-
-            reconcile_setting = os.environ.get("DAEDALUS_RECONCILE_ORDER_FLOW", "0").lower()
-            reconcile_setting = reconcile_setting.strip()
-            if reconcile_setting not in {"0", "1", "false", "true", "no", "yes", "off", "on"}:
-                raise ValueError(
-                    "DAEDALUS_RECONCILE_ORDER_FLOW must be 0/1, true/false, on/off or yes/no"
-                )
-            reconcile_enabled = reconcile_setting in {"1", "true", "on", "yes"}
+            # Reading process configuration at every EoD is unnecessary.
+            # The entry point resolves .env/CLI once, then freezes this value
+            # on each market; old checkpoints without the attribute default off.
+            reconcile_enabled = getattr(self, "reconcile_order_flow", False)
             reconciliation_checks = None
             order_audit_rows = None
             if reconcile_enabled:
@@ -1100,10 +1115,11 @@ class Security(ABC):
 
             # All submitted orders are persisted, including fully executed and
             # expired/cancelled orders. Trades are persisted separately below.
+            order_rows = (
+                order_audit_rows if order_audit_rows is not None else self._build_order_audit_rows()
+            )
             orders_df = pd.DataFrame(
-                order_audit_rows
-                if order_audit_rows is not None
-                else self._build_order_audit_rows(),
+                order_rows,
                 columns=[
                     "day",
                     "price",
@@ -1117,6 +1133,7 @@ class Security(ABC):
                     "executed_mode",
                     "parent_id",
                     "root_order_id",
+                    "seq_num",
                     "matched_with",
                     "valid_until",
                     "status",
@@ -1125,6 +1142,12 @@ class Security(ABC):
                     "executed_quantity",
                 ],
             )
+            # Build nullable references from the original Python integers;
+            # float64 inference would round distinct child IDs above 2**53.
+            for id_column in ("order_id", "parent_id", "root_order_id", "matched_with", "seq_num"):
+                orders_df[id_column] = pd.array(
+                    [row.get(id_column) for row in order_rows], dtype="Int64"
+                )
             orders_df["day"] = self.current_day - 1
             self.repository.save_orders(orders_df=orders_df)
 
@@ -1163,14 +1186,18 @@ class Security(ABC):
                     "day",
                 ],
             )
-            # adding conversion to powerful numbers to avoid exceeding range in DuckDB:
+            for id_column in ("order_id", "matched_with"):
+                matched_orders_df[id_column] = pd.array(
+                    [row.get(id_column) for row in matched_orders], dtype="Int64"
+                )
+            # Keep large integer IDs exact rather than letting float64 round them.
             matched_orders_df = matched_orders_df.astype(
                 {
                     "asset_id": "int64",
                     "agent_id": "int64",
                     "order_id": "int64",
                     "order_side": "int64",
-                    "matched_with": "int64",
+                    "matched_with": "Int64",
                     "executed_mode": "object",
                     "executed_price": "float64",
                     "executed_time": "int64",
@@ -1322,9 +1349,14 @@ class Security(ABC):
         self.trade_history_by_groups = None
 
     def _create_order_book(self) -> FourHeap:
+        # Support checkpoints captured before the child-ID migration. Existing
+        # legacy IDs were below CHILD_FLAG, so the new namespace is disjoint.
+        if not hasattr(self, "child_ids"):
+            self.child_ids = MarketChildIds(self.asset_id)
         book = FourHeap(
             plus_one=True,
             market_id=self.asset_id,
+            child_ids=self.child_ids,
         )
         book.order_audit_callback = self._record_order_audit
         book.execution_audit_callback = self._record_execution

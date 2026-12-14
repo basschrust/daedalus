@@ -1,16 +1,13 @@
-"""Deterministic, owner-scoped integer IDs for distributed market simulations.
+"""Stable actor IDs and independent market-owned child-order IDs.
 
-This module deliberately does not choose identities from process IDs, clocks, random
-numbers, thread order, or Python's randomized hash(). The scenario planner assigns
-stable small integer IDs; each logical owner carries its own stateful counter.
-
-This is a *foundation* module. Existing Daedalus constructors must be explicitly
-wired to these sources before the legacy global allocator can be removed.
+An actor's identity never comes from a thread, process, pod, clock or hash().
+MarketChildIds is the production remainder allocator. StableIdPlan and
+OwnedOrderIds remain available for the earlier foundation and its tests;
+OwnedOrderIds is not wired into the production matching engine.
 """
 
 from __future__ import annotations
 
-from bisect import bisect_left
 from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
@@ -20,17 +17,24 @@ from typing import Iterable, Literal
 
 EntityKind = Literal["market", "agent"]
 
-# BIGINT range: (agent_id+1)[23 bits] | child_flag[1] | payload[39].
-# A root payload stores a 25-bit ordinal. A child payload stores
-# root_ordinal[25 bits] + child_ordinal[14 bits].
-OWNER_BITS = 23
+# The actor-scoped *foundation* ID encoding is confined to the lower 62 bits.
+# Bit 62 is reserved for market-owned children, ensuring disjoint namespaces.
+# Foundation actor IDs: (agent_id+1)[22 bits] | child_flag[1] | payload[39].
+OWNER_BITS = 22
 OWNER_SHIFT = 40
-CHILD_FLAG = 1 << 39
+OWNER_CHILD_FLAG = 1 << 39
 ROOT_BITS = 25
 CHILD_BITS = 14
 MAX_AGENT_ID = (1 << OWNER_BITS) - 2
 MAX_ROOT_ORDINAL = (1 << ROOT_BITS) - 1
 MAX_CHILD_ORDINAL = (1 << CHILD_BITS) - 1
+# Production market-generated child IDs occupy bit 62 set, sign bit clear.
+CHILD_FLAG = 1 << 62
+MARKET_BITS = 20
+SEQUENCE_BITS = 42
+MAX_MARKET_ID = (1 << MARKET_BITS) - 1
+MAX_CHILD_SEQUENCE = (1 << SEQUENCE_BITS) - 1
+MAX_ROOT_ORDER_ID = CHILD_FLAG - 1
 MAX_SIGNED_BIGINT = (1 << 63) - 1
 
 
@@ -67,6 +71,8 @@ class StableIdPlan:
         return cls(tuple(sorted(market_keys)), tuple(sorted(agent_keys)))
 
     def id_for(self, kind: EntityKind, key: str) -> int:
+        from bisect import bisect_left
+
         _valid_key(key)
         if kind not in ("market", "agent"):
             raise ValueError(f"Unknown entity kind: {kind!r}")
@@ -150,14 +156,14 @@ def plan_from_scenario(
 
 
 def _root_parts(order_id: int) -> tuple[int, int]:
-    if type(order_id) is not int or order_id < (1 << OWNER_SHIFT) or order_id > MAX_SIGNED_BIGINT:
+    if type(order_id) is not int or order_id < (1 << OWNER_SHIFT) or order_id > MAX_ROOT_ORDER_ID:
         raise ValueError("Not a structured Daedalus order ID")
     agent_id = (order_id >> OWNER_SHIFT) - 1
     if not 0 <= agent_id <= MAX_AGENT_ID:
         raise ValueError("Order owner outside supported namespace")
     payload = order_id & ((1 << OWNER_SHIFT) - 1)
-    if payload & CHILD_FLAG:
-        root_ordinal = (payload & (CHILD_FLAG - 1)) >> CHILD_BITS
+    if payload & OWNER_CHILD_FLAG:
+        root_ordinal = (payload & (OWNER_CHILD_FLAG - 1)) >> CHILD_BITS
         if (payload & MAX_CHILD_ORDINAL) == 0:
             raise ValueError("Invalid remainder order ordinal")
     else:
@@ -222,7 +228,10 @@ class OwnedOrderIds:
                 raise OverflowError("Root order remainder ID capacity exhausted")
             self._children[original] = child_ordinal
         return (
-            ((owner + 1) << OWNER_SHIFT) | CHILD_FLAG | (root_ordinal << CHILD_BITS) | child_ordinal
+            ((owner + 1) << OWNER_SHIFT)
+            | OWNER_CHILD_FLAG
+            | (root_ordinal << CHILD_BITS)
+            | child_ordinal
         )
 
     def snapshot(self) -> dict:
@@ -258,5 +267,62 @@ class OwnedOrderIds:
         return self.snapshot()
 
     def __setstate__(self, state: dict) -> None:
+        restored = self.restore(state)
+        self.__dict__.update(restored.__dict__)
+
+
+def is_child_order_id(order_id: int) -> bool:
+    """Whether an integer belongs to the child-order namespace (O(1))."""
+    return type(order_id) is int and CHILD_FLAG <= order_id <= MAX_SIGNED_BIGINT
+
+
+def child_order_parts(order_id: int) -> tuple[int, int]:
+    """Return (market_id, sequence) without a database lookup (O(1))."""
+    if not is_child_order_id(order_id):
+        raise ValueError("Not a market-generated child-order ID")
+    return ((order_id >> SEQUENCE_BITS) & MAX_MARKET_ID, order_id & MAX_CHILD_SEQUENCE)
+
+
+class MarketChildIds:
+    """Thread-safe O(1) allocator owned by a logical market for its lifetime.
+
+    Distinct market IDs and local sequences cannot collide; child and root ID
+    ranges cannot collide. This class never calls another actor or service.
+    """
+
+    def __init__(self, market_id: int, *, next_sequence: int = 0) -> None:
+        if type(market_id) is not int or not 0 <= market_id <= MAX_MARKET_ID:
+            raise ValueError(f"market_id must be in [0, {MAX_MARKET_ID}]")
+        if type(next_sequence) is not int or not 0 <= next_sequence <= 1 << SEQUENCE_BITS:
+            raise ValueError("Invalid market child-order sequence")
+        self.market_id = market_id
+        self._next_sequence = next_sequence
+        self._lock = Lock()
+
+    def next_child(self) -> int:
+        """Allocate a unique order ID, or fail before counter wrap."""
+        with self._lock:
+            if self._next_sequence > MAX_CHILD_SEQUENCE:
+                raise OverflowError(
+                    f"Child-order ID capacity exhausted for market {self.market_id}"
+                )
+            sequence = self._next_sequence
+            self._next_sequence += 1
+        return CHILD_FLAG | (self.market_id << SEQUENCE_BITS) | sequence
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return {"market_id": self.market_id, "next_sequence": self._next_sequence}
+
+    @classmethod
+    def restore(cls, snapshot: dict[str, int]) -> MarketChildIds:
+        if set(snapshot) != {"market_id", "next_sequence"}:
+            raise ValueError("Invalid child-order allocator snapshot")
+        return cls(snapshot["market_id"], next_sequence=snapshot["next_sequence"])
+
+    def __getstate__(self) -> dict[str, int]:
+        return self.snapshot()
+
+    def __setstate__(self, state: dict[str, int]) -> None:
         restored = self.restore(state)
         self.__dict__.update(restored.__dict__)

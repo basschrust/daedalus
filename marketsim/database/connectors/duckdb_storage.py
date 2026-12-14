@@ -393,13 +393,14 @@ class Repository:
                         quantity INTEGER,
                         agent_id INTEGER,
                         time INTEGER,
-                        order_id INTEGER,
+                        order_id BIGINT,
                         asset_id INTEGER,
                         executed_price DOUBLE,
                         executed_mode STRING,
-                        parent_id INTEGER,
+                        parent_id BIGINT,
                         root_order_id BIGINT,
-                        matched_with INTEGER,
+                        seq_num INTEGER,
+                        matched_with BIGINT,
                         valid_until INTEGER,
                         status STRING,
                         cancel_reason STRING,
@@ -439,17 +440,39 @@ class Repository:
                         day INTEGER,
                         asset_id INTEGER,
                         agent_id INTEGER,
-                        matched_with INTEGER,
+                        matched_with BIGINT,
                         executed_mode STRING,
                         executed_time INTEGER,
                         executed_price DOUBLE,
-                        order_id INTEGER,
+                        order_id BIGINT,
                         order_side INTEGER,
                         executed_volume INTEGER,
                         cash DOUBLE,
                         phase STRING,
                     )
                 """)
+
+        # Existing run databases may still have 32-bit order columns. Widen them
+        # before any child IDs (>2**62) are persisted. Preserve prior rows.
+        for table, names in (
+            ("market_orders", ("order_id", "parent_id", "matched_with")),
+            ("market_trades", ("order_id", "matched_with")),
+        ):
+            schema = {
+                row[1].lower(): row[2].upper()
+                for row in self.connection.execute(f"PRAGMA table_info('{table}')").fetchall()
+            }
+            for name in names:
+                if schema.get(name) != "BIGINT":
+                    self.connection.execute(
+                        f"ALTER TABLE {table} ALTER COLUMN {name} SET DATA TYPE BIGINT"
+                    )
+        order_columns = {
+            row[1].lower()
+            for row in self.connection.execute("PRAGMA table_info('market_orders')").fetchall()
+        }
+        if "seq_num" not in order_columns:
+            self.connection.execute("ALTER TABLE market_orders ADD COLUMN seq_num INTEGER")
 
         self.connection.execute("""
                 CREATE TABLE IF NOT EXISTS market_option_expiration (
@@ -785,10 +808,20 @@ class Repository:
         self.connection.unregister("eod_prices_df")
 
     def save_orders(self, orders_df: pd.DataFrame) -> None:
-        # with duckdb.connect(self.localdb) as conn:
+        # Legacy callers may supply pre-sequence audit rows. Preserve the new
+        # schema while treating their unrecorded queue position as SQL NULL.
+        if "seq_num" not in orders_df.columns:
+            orders_df = orders_df.assign(
+                seq_num=pd.Series(pd.NA, index=orders_df.index, dtype="Int64")
+            )
         self.connection.register("orders_df", orders_df)
         self.connection.execute("""
-            INSERT INTO market_orders
+            INSERT INTO market_orders (
+                day, price, order_type, quantity, agent_id, time, order_id,
+                asset_id, executed_price, executed_mode, parent_id,
+                root_order_id, seq_num, matched_with, valid_until, status,
+                cancel_reason, cancel_time, executed_quantity
+            )
             SELECT  day,
                     price,
                     order_type,
@@ -801,6 +834,7 @@ class Repository:
                     executed_mode,
                     parent_id,
                     root_order_id,
+                    seq_num,
                     matched_with,
                     valid_until,
                     status,
