@@ -9,21 +9,45 @@ late submission for a sealed tick is an error, never silently deferred.
 from __future__ import annotations
 
 import hashlib
-import random
 from collections import defaultdict
 from threading import Lock
 from typing import TYPE_CHECKING, List
+
+from marketsim.utils.seed import philox_rng
 
 if TYPE_CHECKING:
     from marketsim.market.fourheap.order import Order
 
 
-class _TrackedRandom(random.Random):
-    """Keep compatibility with Simulator.sod(): queue.rand.seed(day_seed)."""
+class _TrackedRandom:
+    """Legacy queue.rand API backed entirely by Philox, not Mersenne Twister.
 
-    def seed(self, a=None, version=2):
-        self.seed_value = a
-        super().seed(a, version=version)
+    This is a seed/state compatibility facade. Actual tick shuffles use a new
+    keyed Philox generator, so calling random() here does not affect a tick.
+    """
+
+    def __init__(self, seed: int = 0) -> None:
+        self.seed(seed)
+
+    def seed(self, a: int | None = None, version: int = 2) -> None:
+        del version  # signature compatible with random.Random.seed
+        self.seed_value = 0 if a is None else int(a)
+        self._rng = philox_rng(self.seed_value)
+
+    def random(self) -> float:
+        return float(self._rng.random())
+
+    def getstate(self) -> tuple:
+        state = self._rng.bit_generator.state
+        return (
+            self.seed_value,
+            tuple(int(v) for v in state["state"]["counter"]),
+            tuple(int(v) for v in state["state"]["key"]),
+            tuple(int(v) for v in state["buffer"]),
+            int(state["buffer_pos"]),
+            int(state["has_uint32"]),
+            int(state["uinteger"]),
+        )
 
 
 class EventQueue:
@@ -93,7 +117,7 @@ class EventQueue:
             getattr(order, "order_id", getattr(order, "number", None)) for order in activities
         )
         tick_seed = self._tick_seed(current_time)
-        random.Random(tick_seed).shuffle(activities)
+        philox_rng(tick_seed).shuffle(activities)
         for seq_num, order in enumerate(activities, start=1):
             # This sequence is the actual post-shuffle processing position.
             # Order.copy_and_decrease() passes it to partial-fill remainders.
@@ -120,8 +144,8 @@ class EventQueue:
                 {tick: list(orders) for tick, orders in self.scheduled_activities.items()},
             )
         state.pop("_lock", None)
-        # random.Random serializes the PRNG state but NOT custom seed metadata.
-        # The latter determines the independent per-tick shuffle stream.
+        # Persist the seed explicitly for independently keyed per-tick streams.
+        # The Philox state is serialized by its NumPy Generator.
         state["_saved_base_seed"] = self.rand.seed_value
         return state
 

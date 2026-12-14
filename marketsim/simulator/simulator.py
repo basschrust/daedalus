@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import math
-import random
 from datetime import date
 from pathlib import Path
 
@@ -37,7 +36,7 @@ from marketsim.utils.id_generator import (
     initialize_simulation_ids,
     simulation_ids,
 )
-from marketsim.utils.seed import derive_seed
+from marketsim.utils.seed import derive_seed, philox_rng
 
 
 class Simulator:
@@ -86,6 +85,9 @@ class Simulator:
         self.simulation_dates = simulation_dates
 
         self.seed = seed
+        # Stored in checkpoints for reproducibility diagnostics across hosts.
+        self.rng_algorithm = "philox-v1"
+        self.rng_numpy_version = np.__version__
         self.sim_time = sim_time  # steps per day
         self.days = days
         self.lam = lam  # lambda (activity factor)
@@ -593,14 +595,17 @@ class Simulator:
             agent.sim_time = self.sim_time
             agent.volume_regime = self.volume_regime
             # Agent-local generator: no dependence on execution order of peers.
-            agent.rng = np.random.default_rng(derive_seed(self.seed, "agent", agent.agent_id))
-            # Marginal private values share the agent's one generator.
+            agent.rng = philox_rng(derive_seed(self.seed, "agent", agent.agent_id))
+            # Private-value asset offsets have independent keyed Philox draws.
             for private_values in (
                 getattr(agent, "pv", None),
                 getattr(agent, "private_values", None),
             ):
                 if private_values is not None and hasattr(private_values, "rng"):
                     private_values.rng = agent.rng
+                    private_values.stream_seed = derive_seed(
+                        self.seed, "agent_private_values", agent.agent_id
+                    )
 
             for asset_id in agent.markets:
                 historical = self.market_knowledge_by_asset.get(asset_id)
@@ -861,7 +866,7 @@ class Simulator:
 
         fraction = float(configuration.get("stock_coverage_fraction", 0.30))
         minimum = int(configuration.get("min_noise_agents_per_stock", 3))
-        seed = int(configuration.get("coverage_seed", 67))
+        seed = int(configuration.get("coverage_seed", self.seed))
 
         if not math.isfinite(fraction) or not 0 < fraction <= 1:
             raise ValueError("stock_coverage_fraction must be in (0, 1]")
@@ -891,9 +896,8 @@ class Simulator:
         if agent_count * count < len(stocks) * minimum:
             raise ValueError("Not enough noise agents for the requested minimum stock coverage")
 
-        # Stable seed independent of Python's randomized hash().
-        group_seed = seed + sum((i + 1) * ord(char) for i, char in enumerate(group_name))
-        rng = random.Random(group_seed)
+        # A domain-separated Philox stream for the logical coverage group.
+        rng = philox_rng(derive_seed(seed, "noise_stock_coverage", group_name))
 
         assignments = [[] for _ in range(agent_count)]
         stock_order = list(stocks)

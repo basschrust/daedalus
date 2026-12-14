@@ -1,9 +1,10 @@
-"""Regression: event queues never depend on process-global random state."""
+"""Regression: event queues use Philox, never process-global RNG state."""
 
 import random
 from types import SimpleNamespace
 
 from marketsim.market.fourheap.event_queue import EventQueue
+from marketsim.utils.seed import philox_rng
 
 
 def _queue_orders(seed: int) -> list[int]:
@@ -31,7 +32,6 @@ def test_default_queue_does_not_consume_global_random_state():
     first = EventQueue()
     second = EventQueue()
     assert random.getstate() == before
-    # Unseeded standalone queues have the same placeholder state until seeded.
     assert first.rand.getstate() == second.rand.getstate()
 
 
@@ -48,4 +48,4 @@ def test_explicit_queue_seed_remains_independent_of_global_state():
     before = random.getstate()
     queue = EventQueue(rand_seed=123)
     assert random.getstate() == before
-    assert queue.rand.random() == random.Random(123).random()
+    assert queue.rand.random() == philox_rng(123).random()
