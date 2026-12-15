@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import wraps
 from threading import Lock
 from typing import Iterator
@@ -17,8 +18,23 @@ from marketsim.utils.distributed_ids import (
     CHILD_FLAG,
     MAX_AGENT_ID,
     MAX_MARKET_ID,
+    EntityKind,
     MarketChildIds,
     OwnedOrderIds,
+    StableIdPlan,
+)
+
+
+@dataclass
+class _ActorReservation:
+    owner: IdGenerator
+    kind: EntityKind
+    actor_id: int
+    consumed: bool = False
+
+
+_reservation: ContextVar[_ActorReservation | None] = ContextVar(
+    "daedalus_actor_reservation", default=None
 )
 
 
@@ -31,9 +47,92 @@ class IdGenerator:
         self._roots: dict[int, OwnedOrderIds] = {}
         self._children: dict[int, MarketChildIds] = {}
         self._lock = Lock()
+        self.actor_plan: StableIdPlan | None = None
+        self._claimed_agents: set[int] = set()
+        self._claimed_markets: set[int] = set()
+        self._constructing: set[tuple[EntityKind, int]] = set()
+        self._construction_failed = False
+
+    def install_plan(self, plan: StableIdPlan) -> None:
+        """Reserve all declared IDs before construction, or append at a barrier."""
+        with self._lock:
+            if self._constructing or self._construction_failed:
+                raise RuntimeError(
+                    "Actor plans can only be extended at a successful construction barrier"
+                )
+            if self.actor_plan is None:
+                if self._next_agent or self._next_market:
+                    raise ValueError("Install the actor plan before allocating actors")
+            else:
+                plan.require_extension_of(self.actor_plan)
+            self.actor_plan = plan
+            self._next_agent = len(plan.agents)
+            self._next_market = len(plan.markets)
+
+    def _planned_id(self, kind: EntityKind) -> int | None:
+        reservation = _reservation.get()
+        if reservation is not None and reservation.owner is self:
+            if reservation.kind != kind or reservation.consumed:
+                raise RuntimeError("Actor constructor attempted an unexpected ID allocation")
+            reservation.consumed = True
+            return reservation.actor_id
+        if self.actor_plan is not None:
+            raise RuntimeError("Planned actors require a declared identity at construction")
+        return None
+
+    def construct_actor(self, kind: EntityKind, key: str, factory, **kwargs):
+        """Pass an assigned ID through existing constructors without renumbering.
+
+        Claim once even if constructors execute in different worker order. A
+        failed constructor aborts initialization; its ID is not recycled.
+        """
+        with self._lock:
+            if self._construction_failed:
+                raise RuntimeError("An earlier actor construction failed")
+            if self.actor_plan is None:
+                raise RuntimeError("No actor ID plan installed")
+            actor_id = self.actor_plan.id_for(kind, key)
+            claimed = self._claimed_agents if kind == "agent" else self._claimed_markets
+            ticket = (kind, actor_id)
+            if actor_id in claimed or ticket in self._constructing:
+                raise ValueError(f"Duplicate actor construction: {key!r}")
+            self._constructing.add(ticket)
+        reservation = _ActorReservation(self, kind, actor_id)
+        token = _reservation.set(reservation)
+        try:
+            with use_id_generator(self):
+                actor = factory(**kwargs)
+            attribute = "agent_id" if kind == "agent" else "asset_id"
+            if not reservation.consumed or getattr(actor, attribute, None) != actor_id:
+                raise RuntimeError(f"Constructor did not honor planned {kind} ID {actor_id}")
+            actor.actor_key = key
+            with self._lock:
+                claimed.add(actor_id)
+            return actor
+        except BaseException:
+            with self._lock:
+                self._construction_failed = True
+            raise
+        finally:
+            with self._lock:
+                self._constructing.remove(ticket)
+            _reservation.reset(token)
+
+    def require_all_actors_constructed(self) -> None:
+        with self._lock:
+            if self._constructing or self._construction_failed:
+                raise RuntimeError("Actor construction is incomplete or failed")
+            if self.actor_plan is not None and (
+                len(self._claimed_agents) != len(self.actor_plan.agents)
+                or len(self._claimed_markets) != len(self.actor_plan.markets)
+            ):
+                raise RuntimeError("Not all planned actor identities were constructed")
 
     def next_agent(self) -> int:
         with self._lock:
+            planned = self._planned_id("agent")
+            if planned is not None:
+                return planned
             if self._next_agent > MAX_AGENT_ID:
                 raise OverflowError("Agent ID namespace exhausted")
             value = self._next_agent
@@ -42,6 +141,9 @@ class IdGenerator:
 
     def next_market(self) -> int:
         with self._lock:
+            planned = self._planned_id("market")
+            if planned is not None:
+                return planned
             if self._next_market > MAX_MARKET_ID:
                 raise OverflowError("Market ID namespace exhausted")
             value = self._next_market
@@ -92,13 +194,20 @@ class IdGenerator:
     def snapshot(self) -> dict:
         """Checkpoint metadata; call at a quiescent simulation barrier."""
         with self._lock:
-            return {
+            if self._constructing or self._construction_failed:
+                raise RuntimeError("Cannot checkpoint incomplete or failed actor construction")
+            state = {
                 "next_agent": self._next_agent,
                 "next_market": self._next_market,
                 "next_legacy": self._next_id,
                 "roots": {key: owner.snapshot() for key, owner in self._roots.items()},
                 "children": {key: owner.snapshot() for key, owner in self._children.items()},
             }
+            if self.actor_plan is not None:
+                state["actor_plan"] = self.actor_plan.snapshot()
+                state["claimed_agents"] = sorted(self._claimed_agents)
+                state["claimed_markets"] = sorted(self._claimed_markets)
+            return state
 
     def restore_snapshot(self, snapshot: dict) -> None:
         """Restore standalone fixture state, never replace live production owners.
@@ -106,7 +215,9 @@ class IdGenerator:
         Production checkpoints pickle the shared object graph and validate its
         snapshot instead of calling this method.
         """
-        if set(snapshot) != {"next_agent", "next_market", "next_legacy", "roots", "children"}:
+        fields = {"next_agent", "next_market", "next_legacy", "roots", "children"}
+        planned_fields = {"actor_plan", "claimed_agents", "claimed_markets"}
+        if set(snapshot) not in (fields, fields | planned_fields):
             raise ValueError("Invalid ID allocator snapshot")
         for name, limit in (
             ("next_agent", MAX_AGENT_ID + 1),
@@ -124,7 +235,30 @@ class IdGenerator:
             raise ValueError("Root allocator owner mismatch")
         if any(type(key) is not int or key != owner.market_id for key, owner in children.items()):
             raise ValueError("Child allocator owner mismatch")
+        plan = None
+        claimed_agents: set[int] = set()
+        claimed_markets: set[int] = set()
+        if "actor_plan" in snapshot:
+            plan = StableIdPlan.restore(snapshot["actor_plan"])
+            for kind, keys, claimed in (
+                ("agent", plan.agents, claimed_agents),
+                ("market", plan.markets, claimed_markets),
+            ):
+                values = snapshot[f"claimed_{kind}s"]
+                if (
+                    snapshot[f"next_{kind}"] != len(keys)
+                    or not isinstance(values, list)
+                    or any(type(value) is not int or not 0 <= value < len(keys) for value in values)
+                    or len(values) != len(set(values))
+                ):
+                    raise ValueError(f"Invalid planned {kind} claims")
+                claimed.update(values)
         with self._lock:
+            self.actor_plan = plan
+            self._claimed_agents = claimed_agents
+            self._claimed_markets = claimed_markets
+            self._constructing = set()
+            self._construction_failed = False
             self._next_agent = snapshot["next_agent"]
             self._next_market = snapshot["next_market"]
             self._next_id = snapshot["next_legacy"]
@@ -135,9 +269,14 @@ class IdGenerator:
         # Preserve references to the *same* allocator objects held by agents
         # and markets. Rebuilding them here would break ownership on resume.
         with self._lock:
+            if self._constructing or self._construction_failed:
+                raise RuntimeError("Cannot serialize incomplete or failed actor construction")
             state = self.__dict__.copy()
             state["_roots"] = dict(self._roots)
             state["_children"] = dict(self._children)
+            state["_claimed_agents"] = set(self._claimed_agents)
+            state["_claimed_markets"] = set(self._claimed_markets)
+            state["_constructing"] = set()
         state.pop("_lock")
         return state
 

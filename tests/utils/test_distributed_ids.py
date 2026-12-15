@@ -24,18 +24,20 @@ def _separate_worker(agent_id, count):
     return [source.next_root() for _ in range(count)]
 
 
-def test_actor_ids_independent_of_registration_order():
+def test_actor_ids_follow_declared_order_not_sorted_order():
     left = StableIdPlan.build(
         markets=["future", "stock", "option"], agents=["mm:1", "noise:1", "mm:0"]
     )
     right = StableIdPlan.build(
         markets=["option", "future", "stock"], agents=["noise:1", "mm:0", "mm:1"]
     )
-    assert left == right
-    assert left.fingerprint == right.fingerprint
-    assert left.id_for("agent", "mm:0") == 0
-    assert left.id_for("market", "stock") == 2
-    assert left.id_for("agent", "mm:0") == left.id_for("market", "future")
+    assert left != right
+    assert left.fingerprint != right.fingerprint
+    assert left.id_for("agent", "mm:1") == 0
+    assert left.id_for("market", "stock") == 1
+    assert left.id_for("agent", "mm:1") == left.id_for("market", "future")
+    with pytest.raises(ValueError, match="append-only market"):
+        right.require_extension_of(left)
 
 
 def test_unknown_keys_and_duplicate_actor_names_fail():
@@ -146,7 +148,7 @@ def test_parallel_actor_orders_are_stable_as_worker_count_changes():
         assert actual == expected
 
 
-def test_scenario_plan_is_stable_even_when_input_dict_order_changes():
+def test_scenario_plan_preserves_input_dict_order():
     stock = {"instrument_class": "stock", "agent_groups": {"noise": {"number": 2}}}
     option = {
         "instrument_class": "option",
@@ -159,12 +161,16 @@ def test_scenario_plan_is_stable_even_when_input_dict_order_changes():
     plan2 = plan_from_scenario(
         markets={"option": option, "stock": stock}, agents={"global": {"number": 2}}
     )
-    assert plan1 == plan2
+    assert plan1 != plan2
+    assert plan1.id_for("market", market_actor_key("stock")) == 0
     assert len(plan1.markets) == 3
     assert len(plan1.agents) == 6
-    assert plan1.id_for("market", market_actor_key("option", 1)) >= 0
+    assert plan1.id_for("market", market_actor_key("option", strike=120)) == 2
     assert (
-        plan1.id_for("agent", agent_actor_key("mm", 0, market_name="option", series_index=1)) >= 0
+        plan1.id_for(
+            "agent", agent_actor_key("mm", 0, market_key=market_actor_key("option", strike=120))
+        )
+        == 3
     )
     assert plan1.id_for("agent", agent_actor_key("global", 1)) >= 0
 

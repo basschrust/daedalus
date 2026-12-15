@@ -32,6 +32,11 @@ from marketsim.market.volume_regime import VolumeRegime
 from marketsim.plot.execution_volumes import plot_execution_volumes_by_asset
 from marketsim.plot.group_flows import plot_group_flows
 from marketsim.risk.eod_greeks import write_eod_greeks
+from marketsim.utils.distributed_ids import (
+    agent_group_keys,
+    plan_from_scenario,
+    scenario_market_keys,
+)
 from marketsim.utils.id_generator import (
     initialize_simulation_ids,
     simulation_ids,
@@ -148,7 +153,11 @@ class Simulator:
                     rate=rate,
                 )
 
+        # Reserve market and instrument-local agent IDs in YAML declaration order.
+        # Global agent eligibility is resolved once all markets exist (below).
+        self.id_generator.install_plan(plan_from_scenario(markets=markets))
         for m_key, m_conf in markets.items():
+            market_keys = scenario_market_keys(m_key, m_conf)
             instrument_class = m_conf.get("instrument_class", "stock")
             if instrument_class == "option":
                 derivatives_config = m_conf.get("derivatives_config")
@@ -160,12 +169,14 @@ class Simulator:
                 strikes = m_conf.get("derivatives_config").get("strikes", [])
                 if strikes:
                     # series
-                    for strike in strikes:
-                        derivatives_config["strike"] = strike
-                        market = Option(
+                    for strike, actor_key in zip(strikes, market_keys, strict=True):
+                        market = self._construct_actor(
+                            "market",
+                            actor_key,
+                            Option,
                             market_type=m_conf.get("market_type"),
                             name=m_conf.get("name"),
-                            derivatives_config=derivatives_config,
+                            derivatives_config={**derivatives_config, "strike": strike},
                             underlying=underlying,
                             repository=self.repository,
                             short_name=m_conf.get("short_name"),
@@ -182,11 +193,17 @@ class Simulator:
                         }
                         for group_name, agent_group in m_conf.get("agent_groups", {}).items():
                             self.add_agent_group(
-                                agent_group=agent_group, markets=[market], group_name=group_name
+                                agent_group=agent_group,
+                                markets=[market],
+                                group_name=group_name,
+                                market_key=market.actor_key,
                             )
                 else:
                     # single strike
-                    market = Option(
+                    market = self._construct_actor(
+                        "market",
+                        market_keys[0],
+                        Option,
                         market_type=m_conf.get("market_type"),
                         name=m_conf.get("name"),
                         derivatives_config=derivatives_config,
@@ -206,7 +223,10 @@ class Simulator:
                     }
                     for group_name, agent_group in m_conf.get("agent_groups", {}).items():
                         self.add_agent_group(
-                            agent_group=agent_group, markets=[market], group_name=group_name
+                            agent_group=agent_group,
+                            markets=[market],
+                            group_name=group_name,
+                            market_key=market.actor_key,
                         )
             elif instrument_class == "index":
                 components = {}
@@ -236,7 +256,10 @@ class Simulator:
                         f"Available symbols: {list(self.historical_ohlcv_by_symbol)}"
                     )
 
-                market = Index(
+                market = self._construct_actor(
+                    "market",
+                    market_keys[0],
+                    Index,
                     name=m_conf.get("name"),
                     short_name=m_conf.get("short_name"),
                     repository=self.repository,
@@ -255,7 +278,10 @@ class Simulator:
                 symbol = m_conf.get("symbol") or m_conf.get("ticker")
                 historical_ohlcv = self.historical_ohlcv_by_symbol.get(symbol)
 
-                market = Future(
+                market = self._construct_actor(
+                    "market",
+                    market_keys[0],
+                    Future,
                     name=m_conf.get("name"),
                     short_name=m_conf.get("short_name"),
                     repository=self.repository,
@@ -291,7 +317,10 @@ class Simulator:
                     f"simulation dates={len(self.simulation_dates or [])}"
                 )
 
-                market = Stock(
+                market = self._construct_actor(
+                    "market",
+                    market_keys[0],
+                    Stock,
                     market_type=m_conf.get("market_type"),
                     name=m_conf.get("name"),
                     repository=self.repository,
@@ -317,7 +346,10 @@ class Simulator:
                 }
                 for group_name, agent_group in m_conf.get("agent_groups", {}).items():
                     self.add_agent_group(
-                        agent_group=agent_group, markets=[market], group_name=group_name
+                        agent_group=agent_group,
+                        markets=[market],
+                        group_name=group_name,
+                        market_key=market.actor_key,
                     )
             else:
                 raise ValueError(f"Unknown instrument_class: {instrument_class}")
@@ -351,9 +383,23 @@ class Simulator:
                         # terminal.write(f"\nsetting pool for agent  {agent.agent_id}...")
                         agent.set_wt_pool(wt_pool=pool)
 
-        if agents is not None:
-            for a_key, agent_gr_def in agents.items():
-                self.create_agents(agent_group=agent_gr_def, group_name=a_key)
+        # Skip ineligible global groups before reserving IDs, so fresh runs
+        # have consecutive IDs even when a group has no tradable markets.
+        eligible_groups = []
+        for group_name, definition in (agents or {}).items():
+            selected = self._eligible_agent_markets(definition)
+            if selected:
+                eligible_groups.append((group_name, definition, selected))
+        global_keys = tuple(
+            key
+            for group_name, definition, _ in eligible_groups
+            for key in agent_group_keys(group_name, definition)
+        )
+        self.id_generator.install_plan(self.id_generator.actor_plan.extended(agents=global_keys))
+        for group_name, definition, selected in eligible_groups:
+            self.add_agent_group(agent_group=definition, markets=selected, group_name=group_name)
+        self.id_generator.require_all_actors_constructed()
+        self.write_actor_id_plan()
 
         # self.all_markets = self.markets
 
@@ -361,10 +407,41 @@ class Simulator:
 
     #########################  __init__ ends here   ###################
 
+    def _construct_actor(self, kind, key, factory, **kwargs):
+        owner = getattr(self, "id_generator", None)
+        if owner is None or owner.actor_plan is None:
+            # Direct unit-test fixtures without a scenario plan.
+            return factory(**kwargs)
+        return owner.construct_actor(kind, key, factory, **kwargs)
+
+    def write_actor_id_plan(self) -> None:
+        """Persist the effective logical-to-numeric map in the run directory."""
+        plan = self.id_generator.actor_plan
+        if plan is not None:
+            plan.write(Path(self.output_dir) / "actor_id_plan.json")
+
     @simulation_ids
     def add_agent_group(
-        self, *, agent_group: dict, markets: list[Security], group_name: str
+        self,
+        *,
+        agent_group: dict,
+        markets: list[Security],
+        group_name: str,
+        market_key: str | None = None,
     ) -> None:
+        keys = agent_group_keys(group_name, agent_group, market_key=market_key)
+        owner = getattr(self, "id_generator", None)
+        added_group = False
+        if owner is not None and owner.actor_plan is not None:
+            # Later groups may be appended, but never inserted or renumbered.
+            known = [owner.actor_plan.contains("agent", key) for key in keys]
+            if any(known) and not all(known):
+                raise ValueError(
+                    "Cannot extend a previously declared agent group; append a new group"
+                )
+            if keys and not any(known):
+                owner.install_plan(owner.actor_plan.extended(agents=keys))
+                added_group = True
         noise_assignments = None
         if agent_group["agent_class"] == "NoiseAgent":
             noise_assignments = self.assign_noise_stocks(
@@ -379,7 +456,10 @@ class Simulator:
             # ZI agents:
             configuration = agent_group.get("config", {})
             if agent_group["agent_class"] == "ZIAgentNotInformed":
-                agent = ZIAgentNotInformed(
+                agent = self._construct_actor(
+                    "agent",
+                    keys[i],
+                    ZIAgentNotInformed,
                     markets=markets,
                     configuration=configuration,
                     repository=self.repository,
@@ -390,7 +470,10 @@ class Simulator:
 
             # Noise agents:
             if agent_group["agent_class"] == "NoiseAgent":
-                agent = NoiseAgent(
+                agent = self._construct_actor(
+                    "agent",
+                    keys[i],
+                    NoiseAgent,
                     markets=noise_assignments[i],
                     configuration=configuration,
                     repository=self.repository,
@@ -401,7 +484,10 @@ class Simulator:
 
             # MMs:
             if agent_group["agent_class"] == "MMZOHAgent":
-                agent = MMZOHAgent(
+                agent = self._construct_actor(
+                    "agent",
+                    keys[i],
+                    MMZOHAgent,
                     markets=markets,
                     configuration=configuration,
                     repository=self.repository,
@@ -413,7 +499,10 @@ class Simulator:
 
             # HBL (Heuristic Belief)
             if agent_group["agent_class"] == "HBLAgent":
-                agent = HBLAgent(
+                agent = self._construct_actor(
+                    "agent",
+                    keys[i],
+                    HBLAgent,
                     markets=markets,
                     configuration=configuration,
                     repository=self.repository,
@@ -424,7 +513,10 @@ class Simulator:
 
             # spoofers: (to trick HBL Agents)
             if agent_group["agent_class"] == "SpoofingAgent":
-                agent = SpoofingAgent(
+                agent = self._construct_actor(
+                    "agent",
+                    keys[i],
+                    SpoofingAgent,
                     markets=markets,
                     configuration=configuration,
                     repository=self.repository,
@@ -435,7 +527,10 @@ class Simulator:
 
             # washtrading agents (tricking MMs)
             if agent_group["agent_class"] == "WashTradingAgent":
-                agent = WashTradingAgent(
+                agent = self._construct_actor(
+                    "agent",
+                    keys[i],
+                    WashTradingAgent,
                     markets=markets,
                     group=group_name,
                     configuration=configuration,
@@ -447,7 +542,10 @@ class Simulator:
 
             # momentum
             if agent_group["agent_class"] == "MomentumAgent":
-                agent = MomentumAgent(
+                agent = self._construct_actor(
+                    "agent",
+                    keys[i],
+                    MomentumAgent,
                     markets=markets,
                     configuration=configuration,
                     repository=self.repository,
@@ -457,7 +555,10 @@ class Simulator:
                 self.add_agents([agent])
 
             if agent_group["agent_class"] == "RelativeMomentumAgent":
-                agent = RelativeMomentumAgent(
+                agent = self._construct_actor(
+                    "agent",
+                    keys[i],
+                    RelativeMomentumAgent,
                     markets=markets,
                     configuration={
                         **configuration,
@@ -471,7 +572,10 @@ class Simulator:
                 self.add_agents([agent])
 
             if agent_group["agent_class"] == "RegimeTraderAgent":
-                agent = RegimeTraderAgent(
+                agent = self._construct_actor(
+                    "agent",
+                    keys[i],
+                    RegimeTraderAgent,
                     markets=markets,
                     configuration=configuration,
                     repository=self.repository,
@@ -496,7 +600,10 @@ class Simulator:
                         if stock.is_tradable:
                             selected[stock.asset_id] = stock
                 markets = list(selected.values())
-                agent = IndexFuturesArbitrageAgent(
+                agent = self._construct_actor(
+                    "agent",
+                    keys[i],
+                    IndexFuturesArbitrageAgent,
                     markets=markets,
                     configuration=configuration,
                     repository=self.repository,
@@ -524,7 +631,10 @@ class Simulator:
                     and market.underlying.asset_id in index_ids
                     and market.is_tradable
                 ]
-                agent = OptionMMZOHAgent(
+                agent = self._construct_actor(
+                    "agent",
+                    keys[i],
+                    OptionMMZOHAgent,
                     markets=options + hedge_futures,
                     configuration=agent_group.get("config", None),
                     repository=self.repository,
@@ -532,9 +642,11 @@ class Simulator:
                     output_dir=self.output_dir,
                 )
                 self.add_agents([agent])
+        if added_group:
+            owner.require_all_actors_constructed()
+            self.write_actor_id_plan()
 
-    @simulation_ids
-    def create_agents(self, *, agent_group: dict, group_name: str) -> None:
+    def _eligible_agent_markets(self, agent_group: dict) -> list[Security]:
         if agent_group["agent_class"] == "IndexFuturesArbitrageAgent":
             futures = [
                 market
@@ -578,14 +690,13 @@ class Simulator:
                         continue
                 eligible.append(market)
             markets = eligible
-        if not markets:
-            return
+        return markets
 
-        self.add_agent_group(
-            agent_group=agent_group,
-            markets=markets,
-            group_name=group_name,
-        )
+    @simulation_ids
+    def create_agents(self, *, agent_group: dict, group_name: str) -> None:
+        markets = self._eligible_agent_markets(agent_group)
+        if markets:
+            self.add_agent_group(agent_group=agent_group, markets=markets, group_name=group_name)
 
     @simulation_ids
     def add_agents(self, agents: list[Agent]) -> None:
