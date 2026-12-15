@@ -125,7 +125,7 @@ class LedgerFingerprint:
     def __str__(self) -> str:
         return (
             f"Market {self.kind} SHA-256 (v1): {self.sha256} | "
-            f"markets={self.markets} | {self.kind.lower()}={self.rows}"
+            f"markets={self.markets} | {self.kind.lower()}={self.rows}\n"
         )
 
 

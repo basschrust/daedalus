@@ -13,7 +13,7 @@ lookback_sessions: 252
 # Group-specific activation is visible in that agent index.
 agents: !include
   path: templates/agents/wig20_agents.yaml
-  passive_control: !include templates/agents/passive_control.yaml
+#  passive_control: !include templates/agents/passive_control.yaml
 
 non_trading_dates:
   - '2026-11-11'
