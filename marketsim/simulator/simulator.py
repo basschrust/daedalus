@@ -25,6 +25,7 @@ from marketsim.agent import (
 from marketsim.agent.regime_trader import RegimeTraderAgent
 from marketsim.agent.washtrading import WashTradingPool
 from marketsim.analysis.report import MarketRealismReport
+from marketsim.database.market_fingerprint import market_price_volume_fingerprint
 from marketsim.database.repositories.factory import create_repository
 from marketsim.loggers.basic import terminal
 from marketsim.market import Future, FXRateProvider, Index, Option, Price, Security, Stock
@@ -821,6 +822,13 @@ class Simulator:
     def end_sim(self) -> None:
         """End the simulation and print summary"""
         self.logger.info(f"\n\nSimulation ended. time: {self.current_time}")
+
+        # Final EOD has persisted the complete run; report before expensive plots.
+        fingerprint = market_price_volume_fingerprint(self.repository)
+        message = str(fingerprint)
+        self.logger.info(message)
+        terminal.write(f"\n{message}\n")
+        terminal.flush()
 
         # Always calculate and persist group flows in L1 table
         self.logger.info("Calculating group flows...")

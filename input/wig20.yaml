@@ -11,7 +11,9 @@ lookback_sessions: 252
 
 # Agent groups are defined individually in templates/agents/.
 # Group-specific activation is visible in that agent index.
-agents: !include templates/agents/wig20_agents.yaml
+agents: !include
+  path: templates/agents/wig20_agents.yaml
+  #passive_control: !include templates/agents/passive_control.yaml
 
 non_trading_dates:
   - '2026-11-11'
