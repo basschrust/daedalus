@@ -23,6 +23,7 @@ from marketsim.agent import (
     ZIAgentNotInformed,
 )
 from marketsim.agent.regime_trader import RegimeTraderAgent
+from marketsim.agent.rng import run_agent_action
 from marketsim.agent.washtrading import WashTradingPool
 from marketsim.analysis.report import MarketRealismReport
 from marketsim.database.market_fingerprint import market_outcome_fingerprints
@@ -43,7 +44,7 @@ from marketsim.utils.id_generator import (
     initialize_simulation_ids,
     simulation_ids,
 )
-from marketsim.utils.seed import PurposeStreams, derive_seed, philox_rng
+from marketsim.utils.seed import LogicalTimeStreams, derive_seed, philox_rng
 
 
 class Simulator:
@@ -93,7 +94,7 @@ class Simulator:
 
         self.seed = seed
         # Stored in checkpoints for reproducibility diagnostics across hosts.
-        self.rng_algorithm = "philox-purpose-v2"
+        self.rng_algorithm = "philox-logical-time-v3"
         self.rng_numpy_version = np.__version__
         self.sim_time = sim_time  # steps per day
         self.days = days
@@ -416,7 +417,7 @@ class Simulator:
             return factory(**kwargs)
         actor = owner.construct_actor(kind, key, factory, **kwargs)
         if kind == "market":
-            actor.rng_streams = PurposeStreams(derive_seed(self.seed, "market", actor.asset_id))
+            actor.rng_streams = LogicalTimeStreams(derive_seed(self.seed, "market", actor.asset_id))
         return actor
 
     def write_actor_id_plan(self) -> None:
@@ -724,10 +725,10 @@ class Simulator:
             agent.fx_rate_provider = self.fx_rate_provider
             agent.sim_time = self.sim_time
             agent.volume_regime = self.volume_regime
-            # Preserve the compatibility generator; production draws use named streams.
+            # Preserve the compatibility generator; trading draws are event-addressed.
             agent_seed = derive_seed(self.seed, "agent", agent.agent_id)
             agent.rng = philox_rng(agent_seed)
-            agent.rng_streams = PurposeStreams(agent_seed)
+            agent.rng_streams = LogicalTimeStreams(agent_seed)
             # Private-value asset offsets have independent keyed Philox draws.
             for private_values in (
                 getattr(agent, "pv", None),
@@ -774,7 +775,7 @@ class Simulator:
                 market._order_audit_tick = self.current_time
         # TODO: changing the architecture - first agents, then markets
         for agent_id, agent in self.agents.items():
-            agent.take_action(current_time=self.current_time)  #
+            run_agent_action(agent, day=self.day, tick=self.current_time)
             # now agents decide which markets to enter on their own
 
         for market_key, market in self.markets.items():
@@ -913,6 +914,7 @@ class Simulator:
     def sod(self, day: int):
         self.logger.info(f"\nStarting Start-of-Day procedure day: {day} ...")
 
+        self.day = day
         self.current_time = 0
 
         # drop expired securities

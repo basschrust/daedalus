@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import numpy as np  # noqa: F401 - legacy test patch target
 
 from marketsim.agent.agent import Agent
-from marketsim.agent.rng import poisson, random_value
+from marketsim.agent.rng import current_logical_time, poisson, random_value
 from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
@@ -100,11 +100,12 @@ class RegimeTraderAgent(Agent):
             return market
         return self  # standalone fixtures
 
-    def _draw_regime(self, market=None) -> int:
+    def _draw_regime(self, market=None, *, slot: str = "transition") -> int:
         u = random_value(
             self._sentiment_owner(market),
             purpose="sentiment_state",
             asset_id=getattr(market, "asset_id", None),
+            slot=slot,
         )
         if u < self.configuration["bullish_probability"]:
             return BUY
@@ -116,11 +117,19 @@ class RegimeTraderAgent(Agent):
         return 0
 
     def _market_regime(self, market, current_time: int) -> int:
+        address = current_logical_time()
+        day = address[0] if address is not None else getattr(self, "current_day", 0)
+        if address is not None and address[1] != current_time:
+            raise ValueError("Sentiment tick disagrees with logical RNG clock")
         state = getattr(market, "regime_sentiment", None)
         if state is None:
-            state = {"tick": None, "regime": self._draw_regime(market)}
+            state = {
+                "day": None,
+                "tick": None,
+                "regime": self._draw_regime(market, slot="initial"),
+            }
             market.regime_sentiment = state
-        if state["tick"] != current_time:
+        if (state.get("day"), state["tick"]) != (day, current_time):
             if (
                 random_value(
                     self._sentiment_owner(market),
@@ -129,7 +138,8 @@ class RegimeTraderAgent(Agent):
                 )
                 < self.configuration["regime_switch_probability"]
             ):
-                state["regime"] = self._draw_regime(market)
+                state["regime"] = self._draw_regime(market, slot="transition")
+            state["day"] = day
             state["tick"] = current_time
         return state["regime"]
 

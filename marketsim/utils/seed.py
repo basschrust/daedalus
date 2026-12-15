@@ -121,3 +121,57 @@ class PurposeStreams:
                 )
             )
         return self.owner_seed, tuple(states)
+
+
+def logical_event_index(day: int, tick: int) -> int:
+    """Injectively encode two unsigned 64-bit logical coordinates in 128 bits."""
+    for name, value in (("day", day), ("tick", tick)):
+        if type(value) is not int or not 0 <= value < 2**64:
+            raise ValueError(f"RNG {name} must be an integer in [0, 2**64)")
+    return (day << 64) | tick
+
+
+class LogicalTimeStreams(PurposeStreams):
+    """Stateless event draws, plus inherited lifetime streams when explicitly needed.
+
+    An event's key identifies its owner, purpose, asset and semantic draw slot;
+    its counter identifies the simulation day and tick. Each call to at()
+    creates a fresh generator at the same event origin. Repeating an address
+    intentionally replays the same variate, not the next sequential variate.
+
+    Use a different stable slot for distinct draws of the same purpose within
+    a tick, or keep one returned generator for a single multi-variate event.
+    Never allocate slots by invocation order. No event history is stored or
+    required for checkpoints; inherited get()/snapshot() concern only explicit
+    lifetime streams (e.g. private-value compatibility). A cache of immutable
+    keys avoids re-hashing the same logical stream at every tick.
+    """
+
+    def __init__(self, owner_seed: int) -> None:
+        super().__init__(owner_seed)
+        self._event_keys: dict[tuple[str, int | None, str], int] = {}
+
+    def at(
+        self,
+        purpose: str,
+        asset_id: int | None = None,
+        *,
+        day: int,
+        tick: int,
+        slot: str = "main",
+    ) -> np.random.Generator:
+        if not isinstance(purpose, str) or not purpose or purpose != purpose.strip():
+            raise ValueError("RNG purpose must be a nonempty, stripped string")
+        if asset_id is not None and (type(asset_id) is not int or asset_id < 0):
+            raise ValueError("RNG asset_id must be a nonnegative integer or None")
+        if not isinstance(slot, str) or not slot or slot != slot.strip():
+            raise ValueError("RNG slot must be a nonempty, stripped string")
+        event_index = logical_event_index(day, tick)
+        stream = (purpose, asset_id, slot)
+        key = self._event_keys.get(stream)
+        if key is None:
+            identity = dumps(stream, ensure_ascii=True, separators=(",", ":"))
+            key = derive_stream_seed(self.owner_seed, "logical-time-v1", identity)
+            self._event_keys[stream] = key
+        # Same non-overlapping event-counter layout as counter_rng().
+        return np.random.Generator(np.random.Philox(key=key, counter=event_index << 128))
