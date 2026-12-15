@@ -1,4 +1,4 @@
-"""Canonical, tick-isolated seeded order scheduling with an explicit close barrier.
+"""Insertion-invariant, tick-isolated order scheduling with an explicit close barrier.
 
 The simulator already collects agent actions before it calls market.step(). The
 queue atomically seals a tick before handing its batch to matching. Distributed
@@ -13,7 +13,7 @@ from collections import defaultdict
 from threading import Lock
 from typing import TYPE_CHECKING, List
 
-from marketsim.utils.seed import philox_rng
+from marketsim.utils.seed import counter_rng, philox_rng
 
 if TYPE_CHECKING:
     from marketsim.market.fourheap.order import Order
@@ -22,8 +22,8 @@ if TYPE_CHECKING:
 class _TrackedRandom:
     """Legacy queue.rand API backed entirely by Philox, not Mersenne Twister.
 
-    This is a seed/state compatibility facade. Actual tick shuffles use a new
-    keyed Philox generator, so calling random() here does not affect a tick.
+    This is a seed/state compatibility facade. Order priorities use addressed
+    Philox counters, so calling random() here does not affect a tick.
     """
 
     def __init__(self, seed: int = 0) -> None:
@@ -106,6 +106,18 @@ class EventQueue:
         payload = (f"daedalus-event-tick-v1|{self.rand.seed_value}|{current_time}").encode("utf-8")
         return int.from_bytes(hashlib.sha256(payload).digest()[:16], "big")
 
+    @staticmethod
+    def _order_identity(order: Order) -> int:
+        # The number fallback supports existing lightweight queue test fixtures.
+        # Production orders carry a globally unique, signed-BIGINT order_id.
+        return int(getattr(order, "order_id", getattr(order, "number", None)))
+
+    @staticmethod
+    def _order_priority(tick_seed: int, order_id: int) -> int:
+        """Address an order directly, without consuming a shared random stream."""
+        rng = counter_rng(tick_seed, "event_queue_priority", "order", order_id)
+        return int(rng.bit_generator.random_raw())
+
     def get_activities(self, current_time: int) -> list[Order]:
         # Atomic seal and removal: no producer can append after the batch opens.
         with self._lock:
@@ -113,22 +125,25 @@ class EventQueue:
             activities = self.scheduled_activities.pop(current_time, [])
 
         activities.sort(key=self._canonical_order_key)
-        canonical_ids = tuple(
-            getattr(order, "order_id", getattr(order, "number", None)) for order in activities
-        )
+        canonical_ids = tuple(self._order_identity(order) for order in activities)
         tick_seed = self._tick_seed(current_time)
-        philox_rng(tick_seed).shuffle(activities)
+
+        def priority_key(order: Order) -> tuple[int, int]:
+            order_id = self._order_identity(order)
+            return self._order_priority(tick_seed, order_id), order_id
+
+        # Inserting/removing any other order leaves these keys unchanged.
+        # The unique order ID provides a deterministic tie-break on collision.
+        activities.sort(key=priority_key)
         for seq_num, order in enumerate(activities, start=1):
-            # This sequence is the actual post-shuffle processing position.
+            # This sequence is the actual post-priority processing position.
             # Order.copy_and_decrease() passes it to partial-fill remainders.
             order.seq_num = seq_num
         self.last_batch = {
             "tick": current_time,
             "seed": tick_seed,
             "canonical_ids": canonical_ids,
-            "shuffled_ids": tuple(
-                getattr(order, "order_id", getattr(order, "number", None)) for order in activities
-            ),
+            "shuffled_ids": tuple(self._order_identity(order) for order in activities),
         }
         return activities
 
