@@ -10,6 +10,7 @@ from marketsim.agent.noise_agent import _FUTURES_PARTICIPATION_FACTOR, NoiseAgen
 from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY
 from marketsim.market.volume_regime import VolumeRegime
+from marketsim.utils.distributed_ids import OwnedOrderIds
 
 
 def _market():
@@ -67,6 +68,7 @@ def _agent(
         sim_time=40,
         group="noise_medium",
         agent_id=agent_id,
+        next_order_id=OwnedOrderIds(owner_id=agent_id).next_root,
         current_day=day,
         volume_regime=regime,
         q_max=10000,

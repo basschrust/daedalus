@@ -47,7 +47,8 @@ def test_order_creation_uses_active_simulation_allocator():
         with use_id_generator(b):
             second = make_order()
         third = make_order()
-    assert (first.order_id, second.order_id, third.order_id) == (0, 0, 1)
+    assert first.order_id == second.order_id
+    assert third.order_id == first.order_id + 1
 
 
 def test_context_is_restored_on_exception():
@@ -94,7 +95,7 @@ def test_checkpoint_records_and_restores_only_owner_state():
     before_global = getstate()
     before_fallback = id_generator.peek_next_id()
     saved = checkpoint._save_random_state(a)
-    assert saved == {"simulator_next_id": 1}
+    assert saved == {"simulator_ids": a.id_generator.snapshot()}
     checkpoint._restore_random_state(saved, a)
     assert getstate() == before_global
     assert id_generator.peek_next_id() == before_fallback

@@ -114,6 +114,7 @@ class ZIAgentNotInformed(Agent):
 
                 if price > 0:
                     order = Order(
+                        order_id=self.next_order_id(),
                         price=Price(price),
                         quantity=quantity,
                         agent_id=self.agent_id,

@@ -181,6 +181,7 @@ class IndexFuturesArbitrageAgent(Agent):
             if price <= 0:
                 continue
             order = Order(
+                order_id=self.next_order_id(),
                 price=price,
                 quantity=quantity,
                 agent_id=self.agent_id,
@@ -246,6 +247,7 @@ class IndexFuturesArbitrageAgent(Agent):
             if quantity <= 0:
                 continue
             order = Order(
+                order_id=self.next_order_id(),
                 price=Price(price),
                 quantity=quantity,
                 agent_id=self.agent_id,

@@ -12,6 +12,7 @@ from marketsim.agent.noise_agent import NoiseAgent
 from marketsim.agent.option_market_maker_zoh import OptionMMZOHAgent
 from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY, SELL
+from marketsim.utils.distributed_ids import OwnedOrderIds
 
 
 def _index_option(*, observed: float | None = 0.0, strike: float = 4000.0):
@@ -65,6 +66,7 @@ def _noise_stub(market, observed):
         sim_time=40,
         group="noise_wide",
         agent_id=800,
+        next_order_id=OwnedOrderIds(owner_id=800).next_root,
         current_day=0,
         position={market.asset_id: 0},
         withdraw_old=False,
@@ -164,6 +166,7 @@ def test_market_maker_quotes_every_sparse_series_at_rebalance():
     maker = SimpleNamespace(
         option_markets={market.asset_id: market for market in markets},
         agent_id=999,
+        next_order_id=OwnedOrderIds(owner_id=999).next_root,
         logger=SimpleNamespace(info=lambda *args: None),
         current_day=0,
         configuration={

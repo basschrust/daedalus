@@ -206,6 +206,7 @@ class MomentumAgent(Agent):
             market.add_orders(
                 [
                     Order(
+                        order_id=self.next_order_id(),
                         price=order_price,
                         quantity=quantity,
                         agent_id=self.agent_id,

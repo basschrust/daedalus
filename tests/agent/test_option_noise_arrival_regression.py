@@ -8,6 +8,7 @@ from marketsim.agent import noise_agent as noise_module
 from marketsim.agent.noise_agent import NoiseAgent
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.price import Price
+from marketsim.utils.distributed_ids import OwnedOrderIds
 
 
 class Book:
@@ -48,6 +49,7 @@ class NoiseFixture:
         self.markets = {7: market}
         self.group = "noise_wide"
         self.agent_id = 1
+        self.next_order_id = OwnedOrderIds(owner_id=self.agent_id).next_root
         self.validity_period = 20
         self.current_day = 0
         self.sim_time = 40

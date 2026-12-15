@@ -8,6 +8,7 @@ import pytest
 from marketsim.agent.noise_agent import NoiseAgent
 from marketsim.market.fourheap.constants import BUY
 from marketsim.market.price import Price
+from marketsim.utils.distributed_ids import OwnedOrderIds
 
 
 @pytest.mark.parametrize(
@@ -48,6 +49,7 @@ def test_noise_order_validates_quantized_price(raw_price, expected):
         sim_time=10,
         group="noise",
         agent_id=800,
+        next_order_id=OwnedOrderIds(owner_id=800).next_root,
         current_day=3,
         position={7: 0},
         withdraw_old=False,

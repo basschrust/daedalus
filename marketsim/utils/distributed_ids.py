@@ -1,9 +1,9 @@
 """Stable actor IDs and independent market-owned child-order IDs.
 
 An actor's identity never comes from a thread, process, pod, clock or hash().
-MarketChildIds is the production remainder allocator. StableIdPlan and
-OwnedOrderIds remain available for the earlier foundation and its tests;
-OwnedOrderIds is not wired into the production matching engine.
+OwnedOrderIds allocates agent-owned root IDs; MarketChildIds allocates
+market-owned remainder IDs. StableIdPlan remains available for logical actor
+identity planning.
 """
 
 from __future__ import annotations

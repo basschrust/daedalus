@@ -114,6 +114,7 @@ class WashTradingAgent(Agent):
                             if self.manipulation_side == "BUY":
                                 if self.price_to_reach > 0 and self.quantity > 0:
                                     order = Order(
+                                        order_id=self.next_order_id(),
                                         price=self.price_to_reach,
                                         quantity=self.quantity,
                                         agent_id=self.agent_id,
@@ -151,6 +152,7 @@ class WashTradingAgent(Agent):
                             else:
                                 if self.price_to_reach > 0 and self.quantity > 0:
                                     order = Order(
+                                        order_id=self.next_order_id(),
                                         price=self.price_to_reach,
                                         quantity=self.quantity,
                                         agent_id=self.agent_id,
@@ -173,6 +175,7 @@ class WashTradingAgent(Agent):
                             else:
                                 if self.price_to_reach > 0 and self.quantity > 0:
                                     order = Order(
+                                        order_id=self.next_order_id(),
                                         price=self.price_to_reach,
                                         quantity=self.quantity,
                                         agent_id=self.agent_id,
@@ -189,6 +192,7 @@ class WashTradingAgent(Agent):
                             else:
                                 if self.price_to_reach > 0 and self.quantity > 0:
                                     order = Order(
+                                        order_id=self.next_order_id(),
                                         price=self.price_to_reach,
                                         quantity=self.quantity,
                                         agent_id=self.agent_id,
@@ -248,6 +252,7 @@ class WashTradingAgent(Agent):
 
                     if price > 0 and quantity > 0:
                         order = Order(
+                            order_id=self.next_order_id(),
                             price=price,
                             quantity=quantity,
                             agent_id=self.agent_id,

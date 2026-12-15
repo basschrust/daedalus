@@ -515,6 +515,7 @@ class NoiseAgent(Agent):
                 continue
 
             order = Order(
+                order_id=self.next_order_id(),
                 price=order_price,
                 quantity=quantity,
                 agent_id=self.agent_id,

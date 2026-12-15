@@ -55,10 +55,13 @@ class Order:
     ) -> None:
         validate_price(price)
         if order_id is None:
-            # Existing agents and a few standalone tests still use the legacy
-            # allocator. Production exchange remainders always pass an ID from
-            # their market-owned allocator (see FourHeap.handle_new_order).
-            order_id = id_generator.next()
+            # Direct construction in standalone fixtures remains supported,
+            # but uses the corresponding owner, never a shared order counter.
+            # Production agents and matching engines pass IDs explicitly.
+            if parent_id is None:
+                order_id = id_generator.root_ids_for(agent_id).next_root()
+            else:
+                order_id = id_generator.child_ids_for(asset_id).next_child()
         if type(order_id) is not int or not 0 <= order_id < 1 << 63:
             raise ValueError("order_id must be a positive signed BIGINT-compatible integer")
         if parent_id is None:
@@ -113,7 +116,8 @@ class Order:
         """
         if not 0 < transact_quantity < self.quantity:
             raise ValueError("Partial fill must be smaller than the order's quantity")
-        child_id = child_ids.next_child() if child_ids is not None else id_generator.next()
+        owner = child_ids if child_ids is not None else id_generator.child_ids_for(self.asset_id)
+        child_id = owner.next_child()
         new_order = Order(
             price=self.price,
             order_type=self.order_type,

@@ -11,6 +11,7 @@ from marketsim.market.fourheap import constants
 from marketsim.market.fourheap.order_queue import OrderQueue
 from marketsim.market.price import Price
 from marketsim.utils.distributed_ids import MarketChildIds
+from marketsim.utils.id_generator import id_generator
 
 if TYPE_CHECKING:
     from marketsim.market.fourheap import MatchedOrder, Order
@@ -34,7 +35,7 @@ class FourHeap:
         self.child_ids = (
             child_ids
             if child_ids is not None
-            else MarketChildIds(market_id)
+            else id_generator.child_ids_for(market_id)
             if market_id is not None
             else None  # legacy standalone FourHeap fixtures
         )

@@ -854,6 +854,7 @@ class HBLAgent(Agent):
                     # TODO: add some special class for volume management?
                     quantity = max(int(self.q_max / 10), 1)
                     order = Order(
+                        order_id=self.next_order_id(),
                         price=Price(opt_price),
                         quantity=quantity,  # TODO: AK well, let's make it bigger to make some profits (Poisson?)
                         agent_id=self.agent_id,
@@ -879,6 +880,7 @@ class HBLAgent(Agent):
                         )
 
                     order = Order(
+                        order_id=self.next_order_id(),
                         price=Price(price),
                         quantity=1,
                         agent_id=self.agent_id,

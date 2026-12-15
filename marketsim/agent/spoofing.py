@@ -110,6 +110,7 @@ class SpoofingAgent(Agent):
                 # Regular order.
                 # self.logger.info(f"Normalizers fundamental: {self.normalizers['fundamental'].__class__}")
                 regular_order = Order(
+                    order_id=self.next_order_id(),
                     price=Price(
                         float(regular_order_price)
                     ),  # * float(self.normalizers["fundamental"])),
@@ -127,6 +128,7 @@ class SpoofingAgent(Agent):
                 # TODO: we have to cancel the order very quickly, before it is executed!
                 # TODO: but the traders to be tricked are HBL - so they have to trade some reasonable volume!
                 spoofing_order = Order(
+                    order_id=self.next_order_id(),
                     price=Price(
                         float(spoofing_order_price)
                     ),  # * float(self.normalizers["fundamental"])),

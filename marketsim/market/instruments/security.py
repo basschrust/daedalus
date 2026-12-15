@@ -23,7 +23,6 @@ from marketsim.plot.simple_plot import (
     plot_order_book,
     plot_volume_transfers,
 )
-from marketsim.utils.distributed_ids import MarketChildIds
 from marketsim.utils.id_generator import id_generator
 
 if TYPE_CHECKING:
@@ -50,9 +49,9 @@ class Security(ABC):
         price_rule_set: str | None = None,
         price_rule_band: str | int | None = None,
     ) -> None:
-        self.asset_id = id_generator.next()
+        self.asset_id = id_generator.next_market()
         # Persist for the ENTIRE simulation, not once per day.
-        self.child_ids = MarketChildIds(self.asset_id)
+        self.child_ids = id_generator.child_ids_for(self.asset_id)
         self.instrument_class = instrument_class
         self.is_tradable = True
         # Price-rule metadata belongs to every Security, not just equities.
@@ -1352,7 +1351,7 @@ class Security(ABC):
         # Support checkpoints captured before the child-ID migration. Existing
         # legacy IDs were below CHILD_FLAG, so the new namespace is disjoint.
         if not hasattr(self, "child_ids"):
-            self.child_ids = MarketChildIds(self.asset_id)
+            self.child_ids = id_generator.child_ids_for(self.asset_id)
         book = FourHeap(
             plus_one=True,
             market_id=self.asset_id,
