@@ -79,12 +79,12 @@ class NoiseFixture:
 def _stub_random(monkeypatch, first=0.0, second=0.0):
     seen = []
 
-    def draw(_agent):
+    def draw(_agent, **kwargs):
         seen.append(1)
         return first if len(seen) == 1 else second
 
     monkeypatch.setattr(noise_module, "random_value", draw)
-    monkeypatch.setattr(noise_module, "choice", lambda _agent, choices: BUY)
+    monkeypatch.setattr(noise_module, "choice", lambda _agent, choices, **kwargs: BUY)
     monkeypatch.setattr(noise_module, "normal", lambda _agent, **kwargs: 0.0)
     return seen
 

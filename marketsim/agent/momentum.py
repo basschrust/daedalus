@@ -109,7 +109,7 @@ class MomentumAgent(Agent):
                 # TODO: it just should check whether the instrument is tradable
                 continue
 
-            if random_value(self) >= self.lam:
+            if random_value(self, purpose="activity", asset_id=asset_id) >= self.lam:
                 continue
 
             current_price = float(market.last_traded_price)
@@ -160,7 +160,9 @@ class MomentumAgent(Agent):
             )
 
             quantity = min(
-                max(1, int(poisson(self, mean_volume))),
+                max(
+                    1, int(poisson(self, mean_volume, purpose="order_quantity", asset_id=asset_id))
+                ),
                 capacity,
             )
 

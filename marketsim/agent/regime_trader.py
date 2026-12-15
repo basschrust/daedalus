@@ -14,6 +14,7 @@ from marketsim.agent.rng import poisson, random_value
 from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
+from marketsim.utils.seed import PurposeStreams
 
 if TYPE_CHECKING:
     from marketsim.market import FXRateProvider
@@ -93,8 +94,18 @@ class RegimeTraderAgent(Agent):
     def get_id(self) -> int:
         return self.agent_id
 
-    def _draw_regime(self) -> int:
-        u = random_value(self)
+    def _sentiment_owner(self, market):
+        # Shared sentiment belongs to the market, never the first acting agent.
+        if isinstance(getattr(market, "rng_streams", None), PurposeStreams):
+            return market
+        return self  # standalone fixtures
+
+    def _draw_regime(self, market=None) -> int:
+        u = random_value(
+            self._sentiment_owner(market),
+            purpose="sentiment_state",
+            asset_id=getattr(market, "asset_id", None),
+        )
         if u < self.configuration["bullish_probability"]:
             return BUY
         if (
@@ -107,11 +118,18 @@ class RegimeTraderAgent(Agent):
     def _market_regime(self, market, current_time: int) -> int:
         state = getattr(market, "regime_sentiment", None)
         if state is None:
-            state = {"tick": None, "regime": self._draw_regime()}
+            state = {"tick": None, "regime": self._draw_regime(market)}
             market.regime_sentiment = state
         if state["tick"] != current_time:
-            if random_value(self) < self.configuration["regime_switch_probability"]:
-                state["regime"] = self._draw_regime()
+            if (
+                random_value(
+                    self._sentiment_owner(market),
+                    purpose="sentiment_switch",
+                    asset_id=market.asset_id,
+                )
+                < self.configuration["regime_switch_probability"]
+            ):
+                state["regime"] = self._draw_regime(market)
             state["tick"] = current_time
         return state["regime"]
 
@@ -159,7 +177,7 @@ class RegimeTraderAgent(Agent):
                     * min(float(cfg["fundamental_max_activity_multiplier"]), 1.0 + strength),
                 )
                 size_multiplier = min(float(cfg["fundamental_max_size_multiplier"]), 1.0 + strength)
-            if regime == 0 or random_value(self) >= activity:
+            if regime == 0 or random_value(self, purpose="activity", asset_id=asset_id) >= activity:
                 continue
             position = self.position[asset_id]
             max_position = int(cfg["max_position"])
@@ -167,7 +185,13 @@ class RegimeTraderAgent(Agent):
             if capacity <= 0:
                 continue
             mean_volume = self.get_order_mean_volume(asset_id, fallback=float(cfg["mean_volume"]))
-            quantity = min(max(1, int(poisson(self, mean_volume * size_multiplier))), capacity)
+            draw = poisson(
+                self,
+                mean_volume * size_multiplier,
+                purpose="order_quantity",
+                asset_id=asset_id,
+            )
+            quantity = min(max(1, int(draw)), capacity)
             opposing = (
                 market.order_book.get_best_ask()
                 if regime == BUY

@@ -90,7 +90,7 @@ class SpoofingAgent(Agent):
             orders = []
             if current_time in self.spoofing_times:
                 market.withdraw_all(agent_id=self.get_id())
-                spoof_side = choice(self, [-1, 1])
+                spoof_side = choice(self, [-1, 1], purpose="spoof_side", asset_id=asset_id)
 
                 # TODO - calculate them - we can inspect LOB (just like WTs)!
                 if spoof_side == 1:

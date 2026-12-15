@@ -1049,7 +1049,7 @@ class Agent(ABC):
         if mean <= 0:
             return 0
 
-        quantity = int(poisson(self, mean))
+        quantity = int(poisson(self, mean, purpose="order_quantity", asset_id=asset_id))
 
         if max_quantity is not None:
             quantity = min(quantity, int(max_quantity))

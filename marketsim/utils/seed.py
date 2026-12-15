@@ -8,6 +8,7 @@ an identifiable simulation entity or by a keyed logical event.
 from __future__ import annotations
 
 from hashlib import sha256
+from json import dumps
 
 import numpy as np
 
@@ -66,3 +67,57 @@ def counter_rng(
         raise ValueError("event_index must be in [0, 2**128)")
     key = derive_stream_seed(seed, namespace, identity)
     return np.random.Generator(np.random.Philox(key=key, counter=event_index << 128))
+
+
+class PurposeStreams:
+    """Lazy, lifetime-local Philox streams keyed by economic purpose and asset.
+
+    The owner seed already identifies the agent or market. Stream creation
+    never consumes another stream, and stream lookup is O(1). The actual
+    generators (including their buffered bits) are pickled with the owner.
+    One actor is executed by one worker at a time; this is not a concurrent
+    shared-generator API. Draws within a single key remain sequential.
+    """
+
+    def __init__(self, owner_seed: int) -> None:
+        if type(owner_seed) is not int or owner_seed < 0:
+            raise ValueError("owner_seed must be a nonnegative integer")
+        self.owner_seed = owner_seed
+        self._streams: dict[tuple[str, int | None], np.random.Generator] = {}
+
+    def get(self, purpose: str, asset_id: int | None = None) -> np.random.Generator:
+        """Return the same generator on every lookup of this logical stream."""
+        if not isinstance(purpose, str) or not purpose or purpose != purpose.strip():
+            raise ValueError("RNG purpose must be a nonempty, stripped string")
+        if asset_id is not None and (type(asset_id) is not int or asset_id < 0):
+            raise ValueError("RNG asset_id must be a nonnegative integer or None")
+        key = (purpose, asset_id)
+        rng = self._streams.get(key)
+        if rng is None:
+            # Canonical, typed encoding distinguishes asset 0 from global None.
+            identity = dumps(key, ensure_ascii=True, separators=(",", ":"))
+            rng = stream_rng(self.owner_seed, "purpose-v1", identity)
+            self._streams[key] = rng
+        return rng
+
+    def snapshot(self) -> tuple:
+        """Exact, comparable Philox state in key order, without consuming draws."""
+        states = []
+        for (purpose, asset_id), rng in sorted(
+            self._streams.items(),
+            key=lambda item: (item[0][0], -1 if item[0][1] is None else item[0][1]),
+        ):
+            state = rng.bit_generator.state
+            states.append(
+                (
+                    purpose,
+                    asset_id,
+                    tuple(int(x) for x in state["state"]["counter"]),
+                    tuple(int(x) for x in state["state"]["key"]),
+                    tuple(int(x) for x in state["buffer"]),
+                    int(state["buffer_pos"]),
+                    int(state["has_uint32"]),
+                    int(state["uinteger"]),
+                )
+            )
+        return self.owner_seed, tuple(states)

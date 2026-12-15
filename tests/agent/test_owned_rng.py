@@ -18,10 +18,10 @@ def _agent(root: int, identity: int):
 
 def _draws(agent):
     return (
-        random_value(agent),
-        choice(agent, (1, -1)),
-        int(poisson(agent, 7.0)),
-        float(normal(agent, 0.0, 0.5)),
+        random_value(agent, purpose="activity"),
+        choice(agent, (1, -1), purpose="order_side"),
+        int(poisson(agent, 7.0, purpose="order_quantity")),
+        float(normal(agent, 0.0, 0.5, purpose="price_offset")),
     )
 
 
@@ -101,7 +101,8 @@ def test_simulator_registers_distinct_per_agent_rng_streams():
         ]
         Simulator.add_agents(fake, agents)
         assert agents[0].rng is not agents[1].rng
-        assert all(agent.pv.rng is agent.rng for agent in agents)
+        assert all(agent.pv.rng is agent.rng_streams.get("private_values") for agent in agents)
+        assert all(agent.pv.rng is not agent.rng for agent in agents)
         return agents
 
     a, b = registered_agents(67)

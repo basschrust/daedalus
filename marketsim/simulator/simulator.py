@@ -43,7 +43,7 @@ from marketsim.utils.id_generator import (
     initialize_simulation_ids,
     simulation_ids,
 )
-from marketsim.utils.seed import derive_seed, philox_rng
+from marketsim.utils.seed import PurposeStreams, derive_seed, philox_rng
 
 
 class Simulator:
@@ -93,7 +93,7 @@ class Simulator:
 
         self.seed = seed
         # Stored in checkpoints for reproducibility diagnostics across hosts.
-        self.rng_algorithm = "philox-v1"
+        self.rng_algorithm = "philox-purpose-v2"
         self.rng_numpy_version = np.__version__
         self.sim_time = sim_time  # steps per day
         self.days = days
@@ -414,7 +414,10 @@ class Simulator:
         if owner is None or owner.actor_plan is None:
             # Direct unit-test fixtures without a scenario plan.
             return factory(**kwargs)
-        return owner.construct_actor(kind, key, factory, **kwargs)
+        actor = owner.construct_actor(kind, key, factory, **kwargs)
+        if kind == "market":
+            actor.rng_streams = PurposeStreams(derive_seed(self.seed, "market", actor.asset_id))
+        return actor
 
     def write_actor_id_plan(self) -> None:
         """Persist the effective logical-to-numeric map in the run directory."""
@@ -721,15 +724,17 @@ class Simulator:
             agent.fx_rate_provider = self.fx_rate_provider
             agent.sim_time = self.sim_time
             agent.volume_regime = self.volume_regime
-            # Agent-local generator: no dependence on execution order of peers.
-            agent.rng = philox_rng(derive_seed(self.seed, "agent", agent.agent_id))
+            # Preserve the compatibility generator; production draws use named streams.
+            agent_seed = derive_seed(self.seed, "agent", agent.agent_id)
+            agent.rng = philox_rng(agent_seed)
+            agent.rng_streams = PurposeStreams(agent_seed)
             # Private-value asset offsets have independent keyed Philox draws.
             for private_values in (
                 getattr(agent, "pv", None),
                 getattr(agent, "private_values", None),
             ):
                 if private_values is not None and hasattr(private_values, "rng"):
-                    private_values.rng = agent.rng
+                    private_values.rng = agent.rng_streams.get("private_values")
                     private_values.stream_seed = derive_seed(
                         self.seed, "agent_private_values", agent.agent_id
                     )

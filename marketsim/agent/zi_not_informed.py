@@ -73,9 +73,11 @@ class ZIAgentNotInformed(Agent):
     def take_action(self, current_time: int):
         for asset_id, market in self.markets.items():
             orders = []
-            if random_value(self) < self.lam:
-                side = choice(self, [BUY, SELL])
-                quantity = poisson(self, lam=self.mean_volume)  # AK why not volume?
+            if random_value(self, purpose="activity", asset_id=asset_id) < self.lam:
+                side = choice(self, [BUY, SELL], purpose="order_side", asset_id=asset_id)
+                quantity = poisson(
+                    self, lam=self.mean_volume, purpose="order_quantity", asset_id=asset_id
+                )
                 # quantity = 3 if side == BUY else 5 # just for tests - use prime numbers to check splittings properly
 
                 # if estimate is None:
@@ -85,7 +87,8 @@ class ZIAgentNotInformed(Agent):
                 estimate = market.last_traded_price
                 spread = Decimal(self.shade[1] - self.shade[0])
                 valuation_offset = Price(
-                    spread * Decimal(random_value(self)) + Decimal(self.shade[0])
+                    spread * Decimal(random_value(self, purpose="price_offset", asset_id=asset_id))
+                    + Decimal(self.shade[0])
                 )
 
                 # Cache private value lookup (avoid duplicate computation when eta != 1.0)

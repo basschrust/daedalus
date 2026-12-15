@@ -1,4 +1,4 @@
-days: 3
+days: 15
 sim_time: 80
 seed: 67
 lob_plot_interval: 10000
@@ -210,6 +210,9 @@ agents:
       fundamental_max_size_multiplier: 3.0
       initial_cash:
         PLN: 10000000
+  passive_control:
+    agent_class: PassiveAgent
+    number: 1
 non_trading_dates:
 - '2026-11-11'
 - '2026-12-24'

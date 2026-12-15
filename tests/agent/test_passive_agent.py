@@ -19,7 +19,11 @@ from marketsim.utils.seed import philox_rng
 
 def rng_state(agent):
     # NumPy's Philox state contains arrays; compare the exact serialized state.
-    return pickle.dumps(agent.rng.bit_generator.state)
+    streams = getattr(agent, "rng_streams", None)
+    return (
+        pickle.dumps(agent.rng.bit_generator.state),
+        streams.snapshot() if streams is not None else None,
+    )
 
 
 def test_passive_action_never_touches_markets_or_randomness(tmp_path, monkeypatch):
@@ -134,6 +138,7 @@ def test_passive_yaml_group_preserves_real_trading_trajectory(tmp_path, monkeypa
             assert left.traded_prices == right.traded_prices
             assert left.last_traded_price == right.last_traded_price
             assert left.event_queue.rand.getstate() == right.event_queue.rand.getstate()
+            assert left.rng_streams.snapshot() == right.rng_streams.snapshot()
             assert left.child_ids.snapshot() == right.child_ids.snapshot()
         assert rng_state(passive) == unused_rng
         assert passive.order_ids.snapshot() == unused_ids
