@@ -16,6 +16,7 @@ from marketsim.agent import (
     MomentumAgent,
     NoiseAgent,
     OptionMMZOHAgent,
+    PassiveAgent,
     RelativeMomentumAgent,
     SpoofingAgent,
     WashTradingAgent,
@@ -460,6 +461,20 @@ class Simulator:
                     "agent",
                     keys[i],
                     ZIAgentNotInformed,
+                    markets=markets,
+                    configuration=configuration,
+                    repository=self.repository,
+                    group=group_name,
+                    output_dir=self.output_dir,
+                )
+                self.add_agents([agent])
+
+            # Passive control: normal registration, but no economic actions.
+            if agent_group["agent_class"] == "PassiveAgent":
+                agent = self._construct_actor(
+                    "agent",
+                    keys[i],
+                    PassiveAgent,
                     markets=markets,
                     configuration=configuration,
                     repository=self.repository,
