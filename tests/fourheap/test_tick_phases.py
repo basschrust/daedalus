@@ -13,6 +13,7 @@ from marketsim.agent.regime_trader import RegimeTraderAgent
 from marketsim.market.fourheap.event_queue import EventQueue
 from marketsim.market.fourheap.order import Order
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.price import Price
 from marketsim.utils.distributed_ids import MarketChildIds
 from marketsim.utils.seed import LogicalTimeStreams
@@ -26,6 +27,10 @@ def market_fixture(asset_id=7):
     market.status = "active"
     market.is_tradable = True
     market.name = "Test"
+    market.short_name = "TEST"
+    market.instrument_class = "stock"
+    market.currency = "PLN"
+    market.reference_price = Price(100)
     market.market_type = "continuous"
     market.logger = Mock()
     market.agents = {i: SimpleNamespace(group="test") for i in (1, 2)}
@@ -76,6 +81,8 @@ def test_decision_visibility_and_matching(agent_order):
     controller = TickController(day=0, tick=1)
     with controller.phase(TickPhase.PREPARATION):
         market.prepare_tick(1)
+        view = MarketViewPublisher.capture(market, day=0, tick=1)
+        assert view.best_bid is None  # The expired order is absent from the published book.
     hbl = object.__new__(HBLAgent)
     hbl.markets = {7: market}
     hbl.L = 5
@@ -118,6 +125,15 @@ def test_decision_visibility_and_matching(agent_order):
     with controller.phase(TickPhase.VALUATION):
         assert len(market._executions) == 1
     assert TickContext.current() is None
+    next_tick = TickController(day=0, tick=2)
+    with next_tick.phase(TickPhase.PREPARATION):
+        market.prepare_tick(2)
+        next_view = MarketViewPublisher.capture(market, day=0, tick=2)
+    # The completed execution is public once, not once per settlement leg.
+    assert len(next_view.recent_trades) == 1
+    assert next_view.recent_trades[0].quantity == 10
+    assert next_view.recent_trades[0].tick == 1
+    assert not view.recent_trades
 
 
 def test_seal_barrier_covers_all_venues_and_execution_is_market_scoped():
@@ -185,7 +201,7 @@ def test_failed_phase_resets_context_and_cannot_continue():
             pass
 
 
-def test_simulator_step_orchestrates_all_markets_and_agents():
+def test_simulator_step_orchestrates_all_markets_and_agents(monkeypatch):
     from marketsim.simulator.simulator import Simulator
 
     markets = {i: market_fixture(i) for i in (7, 8)}
@@ -195,6 +211,16 @@ def test_simulator_step_orchestrates_all_markets_and_agents():
     sim.markets = markets
     sim.lob_plot_interval = 10
     events = []
+    observations = []
+    capture = MarketViewPublisher.capture
+
+    def observe_capture(market, *, day, tick):
+        assert TickContext.current().phase == TickPhase.PREPARATION
+        assert all(("prepare", asset_id) in events for asset_id in markets)
+        events.append(("publish", market.asset_id))
+        return capture(market, day=day, tick=tick)
+
+    monkeypatch.setattr(MarketViewPublisher, "capture", staticmethod(observe_capture))
 
     for market in markets.values():
         prepare = market.prepare_tick
@@ -215,6 +241,10 @@ def test_simulator_step_orchestrates_all_markets_and_agents():
     def take_action(current_time, *, agent_id):
         assert TickContext.current().agent_id == agent_id
         assert all(m.order_book.buy_unmatched.peek_order() is None for m in markets.values())
+        assert set(sim.market_views) == set(markets)
+        assert all((v.day, v.tick) == (0, 0) for v in sim.market_views.values())
+        assert all(v.best_bid is None for v in sim.market_views.values())
+        observations.append(tuple(sim.market_views.values()))
         events.append(("decide", agent_id))
         for market in markets.values():
             market.add_orders([order(agent_id, current_time, asset=market.asset_id)])
@@ -235,6 +265,8 @@ def test_simulator_step_orchestrates_all_markets_and_agents():
     assert events == [
         ("prepare", 7),
         ("prepare", 8),
+        ("publish", 7),
+        ("publish", 8),
         ("decide", 2),
         ("decide", 1),
         ("execute", 7),
@@ -243,4 +275,18 @@ def test_simulator_step_orchestrates_all_markets_and_agents():
         ("value", 1),
     ]
     assert sim.current_time == 1
+    assert all(a is b for a, b in zip(*observations, strict=True))
+    # The snapshots are decision-time observations, not live wrappers.
+    assert all(view.best_bid is None for view in sim.market_views.values())
+    with pytest.raises(TypeError):
+        sim.market_views[7] = None
+    previous_views = sim.market_views
+    events.clear()
+    sim.agents = {}
+    sim.step()
+    assert sim.current_time == 2
+    assert all(v.tick == 0 and v.best_bid is None for v in previous_views.values())
+    assert all(v.tick == 1 and v.best_bid == 100 for v in sim.market_views.values())
+    assert all(previous_views[key] is not sim.market_views[key] for key in markets)
+    assert events[:4] == [("prepare", 7), ("prepare", 8), ("publish", 7), ("publish", 8)]
     assert TickContext.current() is None

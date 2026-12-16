@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
+from types import MappingProxyType
 
 import numpy as np
 import pandas as pd
@@ -31,6 +33,8 @@ from marketsim.database.repositories.factory import create_repository
 from marketsim.loggers.basic import terminal
 from marketsim.market import Future, FXRateProvider, Index, Option, Price, Security, Stock
 from marketsim.market.knowledge import HistoricalMarketData, MarketKnowledge
+from marketsim.market.market_data import MarketView
+from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.volume_regime import VolumeRegime
 from marketsim.plot.execution_volumes import plot_execution_volumes_by_asset
 from marketsim.plot.group_flows import plot_group_flows
@@ -108,6 +112,7 @@ class Simulator:
 
         self.current_time = 0  # TODO: needed in Market, here probably not?
         self.markets = {}  # [] # each market serves single security, keys are asset_ids
+        self._market_views: dict[int, MarketView] = {}
         self.market_map = {}  # { yaml_id: asset_id }
         self.asset_names_map = {}  # { asset_id: {"name": name, "short_name": short_name, "ticker": ticker }
 
@@ -768,6 +773,16 @@ class Simulator:
             ) in agent.markets.items():  # TODO: this will serve the multimarket agents soon
                 market.add_agents([agent])  # TODO: check performance
 
+    @property
+    def market_views(self) -> Mapping[int, MarketView]:
+        """Latest decision snapshots, not the live or post-settlement markets.
+
+        The backing dictionary is replaced, never updated in place. A reader
+        retaining a prior mapping sees the same frozen tick forever. Older
+        checkpoints without the derived cache start with an empty mapping.
+        """
+        return MappingProxyType(getattr(self, "_market_views", {}))
+
     @simulation_ids
     def step(self) -> None:
         tick = self.current_time
@@ -780,6 +795,13 @@ class Simulator:
                 for market in active_markets:
                     market.prepare_tick(current_time=tick)
                     RegimeTraderAgent.prepare_market_sentiment(market, current_time=tick)
+
+                # All venues must finish preparation before any view is captured.
+                # Build a fresh batch and publish it atomically, once per tick.
+                self._market_views = {
+                    asset_id: MarketViewPublisher.capture(market, day=self.day, tick=tick)
+                    for asset_id, market in self.markets.items()
+                }
 
         # DECISION: all agents see the same completed exchange state. They can
         # enqueue their own commands, but cannot execute or read peer inboxes.
@@ -921,6 +943,7 @@ class Simulator:
 
         self.day = day
         self.current_time = 0
+        self._market_views = {}
 
         # drop expired securities
         # expired_securities = [m_id for m_id, market in self.markets.items() if market.status == "expired"]
@@ -946,6 +969,8 @@ class Simulator:
     @simulation_ids
     def eod(self, day: int):
         self.logger.info(f"\nStarting End-of-Day procedure day: {day} ...")
+        # Decision snapshots are derived state; do not retain them in EOD checkpoints.
+        self._market_views = {}
 
         for market_key, market in self.markets.items():
             market.eod()

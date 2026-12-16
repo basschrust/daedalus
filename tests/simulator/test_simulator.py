@@ -116,6 +116,14 @@ def test_step_executes_agents_before_markets_and_valuation(simulator):
     market.status = "active"
     market.instrument_class = "stock"
     market.is_tradable = True
+    market.current_day = 0
+    market.name = "Test stock"
+    market.short_name = "TEST"
+    market.currency = "PLN"
+    market.last_traded_price = market.reference_price = Decimal("100")
+    market.underlying = None
+    market.traded_prices = {}
+    market._executions = []
     market.agents = {1: agent}
     market.prepare_tick.side_effect = observe("prepare", TickPhase.PREPARATION)
     market.event_queue.seal_tick.side_effect = observe("seal", TickPhase.SEAL)
@@ -123,6 +131,9 @@ def test_step_executes_agents_before_markets_and_valuation(simulator):
 
     market.order_book.buy_matched.heap = []
     market.order_book.sell_matched.heap = []
+    for queue in (market.order_book.buy_unmatched, market.order_book.sell_unmatched):
+        queue.order_dict = {}
+        queue.deleted_ids = set()
 
     market.order_book.buy_unmatched.peek.return_value = None
     market.order_book.sell_unmatched.peek.return_value = None
@@ -146,6 +157,9 @@ def test_step_executes_agents_before_markets_and_valuation(simulator):
         "valuation",
     ]
 
+    view = simulator.market_views[2]
+    assert (view.day, view.tick, view.asset_id) == (0, 0, 2)
+    assert view.last_traded_price == Decimal("100")
     market.prepare_tick.assert_called_once_with(current_time=0)
     market.event_queue.seal_tick.assert_called_once_with(current_time=0)
     assert TickContext.current() is None
@@ -158,12 +172,23 @@ def test_step_executes_agents_before_markets_and_valuation(simulator):
 def test_step_skips_inactive_markets(simulator):
     market = Mock()
     market.status = "expired"
+    market.asset_id = 1
+    market.instrument_class = "stock"
+    market.name = "Expired test stock"
+    market.short_name = "EXPIRED"
+    market.currency = "PLN"
+    market.is_tradable = True
+    market.underlying = None
+    market.last_traded_price = market.reference_price = Decimal("100")
 
     simulator.markets = {1: market}
 
     simulator.step()
 
     market.step.assert_not_called()
+    assert simulator.market_views[1].status == "expired"
+    assert not simulator.market_views[1].is_tradable
+    assert not simulator.market_views[1].order_book.bids
     assert simulator.current_time == 1
 
 
