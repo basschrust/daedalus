@@ -8,7 +8,25 @@ import sys
 from pathlib import Path
 from time import perf_counter
 
+from marketsim.database.registry_metadata import (
+    dataset_from_config,
+    git_commit,
+    utc_now,
+    write_timing,
+)
+
 _PROCESS_STARTED = perf_counter()
+_PROCESS_STARTED_AT = utc_now()
+_ROOT = Path(__file__).resolve().parents[1]
+# Capture the executing checkout before simulation starts, never when repairing
+# an old run. Ensemble workers use their parent's durable timing record instead.
+_SOURCE_COMMIT = (
+    git_commit(_ROOT)
+    if Path(sys.argv[0]).name == "simulation_main.py"
+    and "DAEDALUS_ENSEMBLE_WORKER" not in os.environ
+    and "PYTEST_CURRENT_TEST" not in os.environ
+    else None
+)
 
 
 def _source_scenario_from_command_line() -> str | None:
@@ -32,13 +50,31 @@ def _source_scenario_from_command_line() -> str | None:
 
 
 def _should_register_simulation() -> bool:
-    """Pytest simulations must never be published to the research registry.
-
-    Pytest sets PYTEST_CURRENT_TEST while running test cases. The variable is
-    inherited by subprocesses started by a test, so their runs are excluded too.
-    Registry unit tests can still call the DB repository directly with a temp root.
-    """
+    """Pytest and ensemble workers must not write the shared registry."""
     return "PYTEST_CURRENT_TEST" not in os.environ and "DAEDALUS_ENSEMBLE_WORKER" not in os.environ
+
+
+def _record_standalone_timing(run_dir: Path, scenario: str | None) -> None:
+    """Fresh runs and newly created extensions have a measured invocation span.
+
+    A manually resumed legacy run has no earlier invocation timing; do not
+    report just its final attempt as the full stage duration.
+    """
+    path = run_dir / "stage_timing.json"
+    if path.exists() or "--report-only" in sys.argv or "--agent-report-only" in sys.argv:
+        return
+    resumed = "--continue" in sys.argv and "--extend-days" not in sys.argv
+    write_timing(
+        path,
+        {
+            "started_at": None if resumed else _PROCESS_STARTED_AT.isoformat(),
+            "finished_at": utc_now().isoformat(),
+            "elapsed_seconds": None if resumed else max(0.0, perf_counter() - _PROCESS_STARTED),
+            "source_commit": None if resumed else _SOURCE_COMMIT,
+            "dataset_id": dataset_from_config({}, scenario),
+            "exit_code": 0,
+        },
+    )
 
 
 def report_after_completion(*, run_dir: Path) -> list[Path]:
@@ -53,15 +89,15 @@ def report_after_completion(*, run_dir: Path) -> list[Path]:
         try:
             from marketsim.database.run_registry import observe_stage, repair_scenario_names
 
-            root = Path(__file__).resolve().parents[1]
+            scenario = _source_scenario_from_command_line()
+            _record_standalone_timing(run_dir, scenario)
             run_id, stage_id = observe_stage(
-                root=root,
+                root=_ROOT,
                 stage_dir=run_dir,
                 status="completed",
-                elapsed_seconds=max(0.0, perf_counter() - _PROCESS_STARTED),
-                scenario_name=_source_scenario_from_command_line(),
+                scenario_name=scenario,
             )
-            repair_scenario_names(root)
+            repair_scenario_names(_ROOT)
             print(f"Simulation registry: run_id={run_id}, stage_id={stage_id}")
         except Exception as exc:
             print(f"WARNING: Could not update master simulation registry: {exc}")

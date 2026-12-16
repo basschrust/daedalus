@@ -24,6 +24,7 @@ from pathlib import Path
 
 import yaml
 
+from marketsim.database.registry_metadata import dataset_from_config, git_commit, read_json, utc_now
 from marketsim.ensemble.counterfactual_suite import (
     REPORT_NAME,
     suite_from_scenario,
@@ -274,6 +275,7 @@ def prepare_members(
                 "ensemble_id": identity,
                 "source_root": str(root.resolve()),
                 "historical_sha256": shared_hash,
+                "dataset_id": dataset_from_config(scenario),
                 "created_utc": datetime.now(timezone.utc).isoformat(),
                 "seed_policy": (
                     "base_seed + zero_based_pair_index"
@@ -326,8 +328,35 @@ def _execute_member(*, root: Path, member: dict, python: str) -> tuple[str, int]
     environment["PYTHONIOENCODING"] = "utf-8"
     environment["PYTHONUTF8"] = "1"
     log_path = Path(member["run_dir"]) / "worker_console.log"
+    timing_path = Path(member["run_dir"]) / "worker_timing.json"
+    previous = read_json(timing_path) if member.get("_resume_from_checkpoint") else {}
+    started_at = utc_now().isoformat()
+    stage_start = (
+        previous.get("started_at") if member.get("_resume_from_checkpoint") else started_at
+    )
+    source_commit = (
+        previous.get("source_commit")
+        if member.get("_resume_from_checkpoint")
+        else member.get("_source_commit")
+    )
+    previous_elapsed = (
+        previous.get("elapsed_seconds") if member.get("_resume_from_checkpoint") else 0.0
+    )
     process_started = time.monotonic()
     try:
+        # Persist the first launch boundary even if the worker is killed. A
+        # killed attempt has unknown duration, not a fabricated zero duration.
+        _write_json(
+            timing_path,
+            {
+                "started_at": stage_start,
+                "finished_at": None,
+                "elapsed_seconds": None,
+                "source_commit": source_commit,
+                "wall_seconds": None,
+                "exit_code": None,
+            },
+        )
         with log_path.open(
             "a" if member.get("_resume_from_checkpoint") else "w", encoding="utf-8"
         ) as log:
@@ -364,10 +393,19 @@ def _execute_member(*, root: Path, member: dict, python: str) -> tuple[str, int]
                         check=False,
                     )
                     code = result.returncode
+        wall_seconds = round(time.monotonic() - process_started, 6)
         _write_json(
-            Path(member["run_dir"]) / "worker_timing.json",
+            timing_path,
             {
-                "wall_seconds": round(time.monotonic() - process_started, 6),
+                "started_at": stage_start,
+                "finished_at": utc_now().isoformat(),
+                "elapsed_seconds": (
+                    round(previous_elapsed + wall_seconds, 6)
+                    if isinstance(previous_elapsed, (int, float))
+                    else None
+                ),
+                "source_commit": source_commit,
+                "wall_seconds": wall_seconds,
                 "exit_code": code,
             },
         )
@@ -424,11 +462,14 @@ def run_ensemble(
     manifest["workers"] = workers
     manifest["checkpoint_every"] = checkpoint_every
     manifest["source_config"] = config_file
+    manifest["dataset_id"] = dataset_from_config(scenario, config_file)
     manifest["python_executable"] = sys.executable
     manifest["worker_pythonhashseed"] = "0"
     _write_json(manifest_path, manifest)
+    source_commit = git_commit(root)
     for member in members:
         member["_checkpoint_every"] = checkpoint_every
+        member["_source_commit"] = source_commit
     by_id = {member["member"]: member for member in members}
     failures: list[str] = []
     tracks = {
@@ -686,6 +727,7 @@ def resume_ensemble(
     if workers > len(members):
         raise ValueError("workers cannot exceed ensemble member count")
     # Detect completed runs from actual durable state, not potentially stale manifest statuses.
+    source_commit = git_commit(root)
     todo = []
     for member in members:
         directory = Path(member["run_dir"])
@@ -711,6 +753,7 @@ def resume_ensemble(
             member["status"] = "pending"
             todo.append(member)
         member["_checkpoint_every"] = interval
+        member["_source_commit"] = source_commit
     manifest["workers"] = workers
     manifest["checkpoint_every"] = interval
     manifest["members"] = [_public_member(m) for m in members]
@@ -775,7 +818,9 @@ def resume_ensemble(
                             root=root,
                             stage_dir=Path(member["run_dir"]),
                             status="completed",
-                            scenario_name=Path(member["config"]).name,
+                            scenario_name=Path(
+                                manifest.get("source_config") or member["config"]
+                            ).name,
                         )
                     except Exception as exc:
                         member["registry_warning"] = str(exc)
