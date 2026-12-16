@@ -22,7 +22,7 @@ from marketsim.market.private_values.private_values import PrivateValues
 if TYPE_CHECKING:
     from database.connectors.duckdb_storage import Repository
 
-    from marketsim.market.security import Security
+    from marketsim.market.instruments.security import PublicOrderArrival, Security
 
 
 class Custom_cs:
@@ -106,8 +106,8 @@ class HBLAgent(Agent):
     def estimate_fundamental(self, current_time: int, asset_id: int) -> Price:
         return self.markets[asset_id].last_traded_price
         # raise # TODO: AK - not used any more as only last trade decides? still used...
-        mean, r, T = self.market.get_info()
-        val = self.market.get_fundamental_value(current_time=current_time)
+        mean, r, T = self.markets[asset_id].get_info()
+        val = self.markets[asset_id].get_fundamental_value(current_time=current_time)
         rho = (1 - r) ** (T - current_time)
 
         estimate = (1 - rho) * mean + rho * val
@@ -115,7 +115,13 @@ class HBLAgent(Agent):
         return estimate
 
     def find_worst_order(
-        self, side: int, order_mem: list[Order], orders: List[Order], current_time: int
+        self,
+        side: int,
+        order_mem: list[PublicOrderArrival],
+        orders: List[PublicOrderArrival],
+        current_time: int,
+        *,
+        asset_id: int,
     ) -> (Price, float):
         """
         Binary search to find the most competitive order in memory with a belief of 0.
@@ -134,10 +140,14 @@ class HBLAgent(Agent):
         end = len(order_mem) - 1
         while beginning < end:
             mid = (beginning + end) // 2
-            mid_belief = self.fast_belief_function(order_mem[mid].price, side, orders)
+            mid_belief = self.fast_belief_function(
+                order_mem[mid].price, side, orders, asset_id=asset_id
+            )
             if mid != len(order_mem) - 1:
                 if mid_belief:
-                    if not self.fast_belief_function(order_mem[mid + 1].price, side, orders):
+                    if not self.fast_belief_function(
+                        order_mem[mid + 1].price, side, orders, asset_id=asset_id
+                    ):
                         return order_mem[mid].price, 0
                     if beginning == mid and mid_belief:
                         return order_mem[mid + 1].price, 0
@@ -152,10 +162,10 @@ class HBLAgent(Agent):
         # this branch is chosen most of the time
         self.logger.debug(f"HBL timing - find_worst_order 3: {two3 - two1:.6f}s")
         return order_mem[0].price, self.belief_function(
-            order_mem[0].price, side, orders, current_time=current_time
+            order_mem[0].price, side, orders, current_time=current_time, asset_id=asset_id
         )
 
-    def get_last_trade_time_step(self) -> int:
+    def get_last_trade_time_step(self, *, asset_id: int) -> int:
         """
         Gets memory boundary time step based on L (how many matched orders considered in memory).
 
@@ -163,15 +173,12 @@ class HBLAgent(Agent):
             timestep of earliest contributing order (i.e. the boundary timestep for memory).
         """
         # Assumes that matched_orders is ordered by timestep of trades - well, that is risky...
-        last_matched_order_ind = len(self.market.matched_orders) - self.L * 2
-        # TODO: isn't this the bottleneck? A long matched_orders dict?
-        earliest_order_time = min(
-            self.market.matched_orders[last_matched_order_ind:],
-            key=lambda matched_order: matched_order.order.time,
-        ).order.time
-        return earliest_order_time
+        recent = self.markets[asset_id].matched_orders[-self.L * 2 :]
+        return min((matched.order.time for matched in recent), default=0)
 
-    def fast_belief_function(self, p: Price, side: int, orders: list[Order]) -> bool:
+    def fast_belief_function(
+        self, p: Price, side: int, orders: list[PublicOrderArrival], *, asset_id: int
+    ) -> bool:
         """
         To check if belief of order with price p is 0. Used for slightly faster queries in find_worst_order()
         Args:
@@ -187,8 +194,8 @@ class HBLAgent(Agent):
             for ind, order in enumerate(orders):
                 if order.price <= p and order.order_type == SELL:
                     return False
-                if order.order_id in self.market.matched_orders_hashed:
-                    matched_order = self.market.matched_orders_hashed[order.order_id]
+                if order.order_id in self.markets[asset_id].matched_orders_hashed:
+                    matched_order = self.markets[asset_id].matched_orders_hashed[order.order_id]
                     if matched_order.order.order_type == BUY and matched_order.price <= p:
                         tfb1 = perf_counter()
                         self.logger.debug(
@@ -202,8 +209,8 @@ class HBLAgent(Agent):
             for ind, order in enumerate(orders):
                 if order.price >= p and order.order_type == BUY:
                     return False
-                if order.order_id in self.market.matched_orders_hashed:
-                    matched_order = self.market.matched_orders_hashed[order.order_id]
+                if order.order_id in self.markets[asset_id].matched_orders_hashed:
+                    matched_order = self.markets[asset_id].matched_orders_hashed[order.order_id]
                     if matched_order.order.order_type == SELL and matched_order.price >= p:
                         tfb1 = perf_counter()
                         self.logger.debug(
@@ -214,7 +221,15 @@ class HBLAgent(Agent):
             self.logger.debug(f"HBL timings - fast_belief_function ST: {tfb1 - tfb0:.6f}s")
             return True
 
-    def belief_function(self, p: Price, side: int, orders: list[Order], current_time: int) -> float:
+    def belief_function(
+        self,
+        p: Price,
+        side: int,
+        orders: list[PublicOrderArrival],
+        current_time: int,
+        *,
+        asset_id: int,
+    ) -> float:
         """
         Calculate belief of order with price p of transacting based on memory
         Args:
@@ -235,10 +250,14 @@ class HBLAgent(Agent):
                 if order.price - p <= 0 and order.order_type == SELL:
                     AL += order.quantity
                 found_matched = False
-                if order.order_id in self.market.matched_orders_hashed:
+                if order.order_id in self.markets[asset_id].matched_orders_hashed:
                     if (
-                        self.market.matched_orders_hashed[order.order_id].order.order_type == BUY
-                        and self.market.matched_orders_hashed[order.order_id].price - p <= 0
+                        self.markets[asset_id]
+                        .matched_orders_hashed[order.order_id]
+                        .order.order_type
+                        == BUY
+                        and self.markets[asset_id].matched_orders_hashed[order.order_id].price - p
+                        <= 0
                     ):
                         TBL += order.quantity
                     found_matched = True
@@ -293,10 +312,14 @@ class HBLAgent(Agent):
 
             for ind, order in enumerate(orders):
                 found_matched = False
-                if order.order_id in self.market.matched_orders_hashed:
+                if order.order_id in self.markets[asset_id].matched_orders_hashed:
                     if (
-                        self.market.matched_orders_hashed[order.order_id].order.order_type == SELL
-                        and self.market.matched_orders_hashed[order.order_id].price - p >= 0
+                        self.markets[asset_id]
+                        .matched_orders_hashed[order.order_id]
+                        .order.order_type
+                        == SELL
+                        and self.markets[asset_id].matched_orders_hashed[order.order_id].price - p
+                        >= 0
                     ):
                         TAG += order.quantity
                     found_matched = True
@@ -331,24 +354,16 @@ class HBLAgent(Agent):
                 # TODO: sometimes the denominator is equal 0 - but then it should return the above 0...
                 return (TAG + BG) / (TAG + BG + RAL)
 
-    def get_order_list(self, current_time: int) -> (list, list, list):
-        """
-        Gets list of orders in memory.
-
-        Returns:
-            last_L_orders: list of all orders in memory
-            buy_orders_memory: filtered of last_L_orders with just BUY orders
-            sell_orders_memory: filtered of last_L_orders with just SELL orders
-        """
-        # raise # AK - this probably is never called? it is! by determine_optimal_price(...)
-        self.lower_bound_mem = (
-            self.get_last_trade_time_step()
-        )  # TODO: gives order, should give int(or time tick)?
-
-        last_L_orders = []
-        for time in range(self.lower_bound_mem, current_time + 1):
-            last_L_orders.extend(self.market.event_queue.scheduled_activities[time])
-            # TODO: AK - this is anti-causal - checking also orders which yet didn't reach the LOB!
+    def get_order_list(
+        self, current_time: int, *, asset_id: int
+    ) -> tuple[list[PublicOrderArrival], list[PublicOrderArrival], list[PublicOrderArrival]]:
+        """Build HBL memory solely from arrivals published before this decision."""
+        self.lower_bound_mem = self.get_last_trade_time_step(asset_id=asset_id)
+        last_L_orders = list(
+            self.markets[asset_id].public_order_arrivals(
+                start_tick=min(self.lower_bound_mem, current_time), before_tick=current_time
+            )
+        )
         buy_orders_memory = [order for order in last_L_orders if order.order_type == BUY]
         sell_orders_memory = [order for order in last_L_orders if order.order_type == SELL]
         return last_L_orders, buy_orders_memory, sell_orders_memory
@@ -370,7 +385,7 @@ class HBLAgent(Agent):
         t0 = perf_counter()
 
         last_L_orders, buy_orders_memory, sell_orders_memory = self.get_order_list(
-            current_time=current_time
+            current_time=current_time, asset_id=asset_id
         )
         t1 = perf_counter()
 
@@ -400,9 +415,11 @@ class HBLAgent(Agent):
         # First is interpolate objects. Second is corresponding bounds
         spline_interp_objects = [[], []]
         if side == BUY:
-            private_value = self.pv.value_for_exchange(self.position, BUY)
+            private_value = self.pv.value_for_exchange(
+                self.position[asset_id], BUY, asset_id=asset_id
+            )
             best_buy_belief = self.belief_function(
-                best_buy, BUY, last_L_orders, current_time=current_time
+                best_buy, BUY, last_L_orders, current_time=current_time, asset_id=asset_id
             )
             best_ask_belief = 1
 
@@ -479,11 +496,15 @@ class HBLAgent(Agent):
             buy_high = float(buy_orders_memory[-1].price)
             buy_high_belief = float(
                 self.belief_function(
-                    current_time=current_time, p=buy_high, side=BUY, orders=last_L_orders
+                    current_time=current_time,
+                    p=buy_high,
+                    side=BUY,
+                    orders=last_L_orders,
+                    asset_id=asset_id,
                 )
             )
             buy_low, buy_low_belief = self.find_worst_order(
-                BUY, buy_orders_memory, last_L_orders, current_time=current_time
+                BUY, buy_orders_memory, last_L_orders, current_time=current_time, asset_id=asset_id
             )
             optimal_price = (0, -sys.maxsize)
 
@@ -503,11 +524,11 @@ class HBLAgent(Agent):
                     buy_mid = buy_low + self.buy_upper_mid_shade * abs(best_buy - buy_low)
                     tb1 = perf_counter()
                     buy_mid_belief = self.belief_function(
-                        buy_mid, BUY, last_L_orders, current_time=current_time
+                        buy_mid, BUY, last_L_orders, current_time=current_time, asset_id=asset_id
                     )
                     buy_half = buy_low + self.buy_half_shade * abs(best_buy - buy_low)
                     buy_half_belief = self.belief_function(
-                        buy_half, BUY, last_L_orders, current_time=current_time
+                        buy_half, BUY, last_L_orders, current_time=current_time, asset_id=asset_id
                     )
                     tb2 = perf_counter()
                     self.logger.debug(f"HBL timing - belief functions: {tb1 - tb2:.6f}s")
@@ -538,11 +559,19 @@ class HBLAgent(Agent):
                             best_buy - lower_bound
                         )
                         buy_mid_belief = self.belief_function(
-                            buy_mid, BUY, last_L_orders, current_time=current_time
+                            buy_mid,
+                            BUY,
+                            last_L_orders,
+                            current_time=current_time,
+                            asset_id=asset_id,
                         )
                         buy_half = lower_bound + self.buy_half_shade * abs(best_buy - lower_bound)
                         buy_half_belief = self.belief_function(
-                            buy_half, BUY, last_L_orders, current_time=current_time
+                            buy_half,
+                            BUY,
+                            last_L_orders,
+                            current_time=current_time,
+                            asset_id=asset_id,
                         )
                         tb4 = perf_counter()
                         self.logger.debug(f"HBL timing - belief2: {tb3 - tb4:.6f}s")
@@ -553,11 +582,11 @@ class HBLAgent(Agent):
             elif buy_high < best_buy:
                 buy_mid = buy_high + self.buy_upper_mid_shade * abs(best_buy - buy_high)
                 buy_mid_belief = self.belief_function(
-                    buy_mid, BUY, last_L_orders, current_time=current_time
+                    buy_mid, BUY, last_L_orders, current_time=current_time, asset_id=asset_id
                 )
                 buy_half = buy_high + self.buy_half_shade * abs(best_buy - buy_high)
                 buy_half_belief = self.belief_function(
-                    buy_half, BUY, last_L_orders, current_time=current_time
+                    buy_half, BUY, last_L_orders, current_time=current_time, asset_id=asset_id
                 )
                 # interpolate between best_ask and best_buy
                 if best_ask != best_buy:
@@ -594,16 +623,23 @@ class HBLAgent(Agent):
             return optimal_price[0], optimal_price[1]
 
         else:
-            private_value = self.pv.value_for_exchange(self.position, SELL)
+            private_value = self.pv.value_for_exchange(
+                self.position[asset_id], SELL, asset_id=asset_id
+            )
             best_buy_belief = 1
             best_ask_belief = self.belief_function(
-                p=Price(best_ask), side=SELL, orders=last_L_orders, current_time=current_time
+                p=Price(best_ask),
+                side=SELL,
+                orders=last_L_orders,
+                current_time=current_time,
+                asset_id=asset_id,
             )
             sell_high, sell_high_belief = self.find_worst_order(
                 SELL,
                 sorted(sell_orders_memory, key=lambda order: order.price, reverse=True),
                 last_L_orders,
                 current_time=current_time,
+                asset_id=asset_id,
             )
             sell_high = float(
                 sell_high
@@ -616,7 +652,7 @@ class HBLAgent(Agent):
                 sell_orders_memory[0].price
             )  # probably the price causes "ValueError: x_high must be greater that x_low"
             sell_low_belief = self.belief_function(
-                sell_low, SELL, last_L_orders, current_time=current_time
+                sell_low, SELL, last_L_orders, current_time=current_time, asset_id=asset_id
             )
 
             def interpolate(
@@ -716,13 +752,21 @@ class HBLAgent(Agent):
                             float(best_ask) - float(sell_low)
                         )
                         sell_mid_belief = self.belief_function(
-                            sell_mid, SELL, last_L_orders, current_time=current_time
+                            sell_mid,
+                            SELL,
+                            last_L_orders,
+                            current_time=current_time,
+                            asset_id=asset_id,
                         )
                         sell_half = float(sell_low) + self.sell_half_shade * abs(
                             float(best_ask) - float(sell_low)
                         )
                         sell_half_belief = self.belief_function(
-                            sell_half, SELL, last_L_orders, current_time=current_time
+                            sell_half,
+                            SELL,
+                            last_L_orders,
+                            current_time=current_time,
+                            asset_id=asset_id,
                         )
                         # interpolate sell_low to sell_mid
                         if sell_low != sell_half:
@@ -754,13 +798,21 @@ class HBLAgent(Agent):
                             float(best_ask) - float(sell_high)
                         )
                         sell_mid_belief = self.belief_function(
-                            sell_mid, SELL, last_L_orders, current_time=current_time
+                            sell_mid,
+                            SELL,
+                            last_L_orders,
+                            current_time=current_time,
+                            asset_id=asset_id,
                         )
                         sell_half = float(sell_high) + self.sell_half_shade * abs(
                             float(best_ask) - float(sell_high)
                         )
                         sell_half_belief = self.belief_function(
-                            sell_half, SELL, last_L_orders, current_time=current_time
+                            sell_half,
+                            SELL,
+                            last_L_orders,
+                            current_time=current_time,
+                            asset_id=asset_id,
                         )
                         # interpolate sell_high to sell_mid
                         if sell_high != sell_half:
@@ -780,11 +832,11 @@ class HBLAgent(Agent):
                 if best_buy != best_ask:
                     sell_mid = best_buy + self.sell_upper_mid_shade * abs(best_ask - best_buy)
                     sell_mid_belief = self.belief_function(
-                        sell_mid, SELL, last_L_orders, current_time=current_time
+                        sell_mid, SELL, last_L_orders, current_time=current_time, asset_id=asset_id
                     )
                     sell_half = best_buy + self.sell_half_shade * abs(best_ask - best_buy)
                     sell_half_belief = self.belief_function(
-                        sell_half, SELL, last_L_orders, current_time=current_time
+                        sell_half, SELL, last_L_orders, current_time=current_time, asset_id=asset_id
                     )
                     # interpolate best_buy to best_ask
                     interpolate(best_buy, sell_half, best_buy_belief, sell_half_belief)
@@ -833,6 +885,8 @@ class HBLAgent(Agent):
         """
         try:
             for asset_id, market in self.markets.items():
+                if market.status != "active" or not market.is_tradable:
+                    continue
                 side = choice(self, [BUY, SELL], purpose="order_side", asset_id=asset_id)
                 # TODO: estimate = self.estimate_fundamental(current_time=current_time) # AK: last trade?
                 estimate = market.last_traded_price
@@ -845,7 +899,7 @@ class HBLAgent(Agent):
                 ):
                     # the HBL behavior
                     opt_price, opt_price_est_surplus = self.determine_optimal_price(
-                        side=side, current_time=current_time
+                        side=side, current_time=current_time, asset_id=asset_id
                     )
                     self.logger.info(
                         f"HBL opt_price, opt_price_est_surplus: {opt_price}, {opt_price_est_surplus}"
@@ -875,11 +929,17 @@ class HBLAgent(Agent):
                     )
                     if side == BUY:
                         price = estimate + Price(
-                            self.pv.value_for_exchange(self.position, BUY) - valuation_offset
+                            self.pv.value_for_exchange(
+                                self.position[asset_id], BUY, asset_id=asset_id
+                            )
+                            - valuation_offset
                         )
                     elif side == SELL:
                         price = estimate + Price(
-                            self.pv.value_for_exchange(self.position, SELL) + valuation_offset
+                            self.pv.value_for_exchange(
+                                self.position[asset_id], SELL, asset_id=asset_id
+                            )
+                            + valuation_offset
                         )
 
                     order = Order(

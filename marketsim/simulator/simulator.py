@@ -23,7 +23,7 @@ from marketsim.agent import (
     ZIAgentNotInformed,
 )
 from marketsim.agent.regime_trader import RegimeTraderAgent
-from marketsim.agent.rng import run_agent_action
+from marketsim.agent.rng import logical_tick, run_agent_action
 from marketsim.agent.washtrading import WashTradingPool
 from marketsim.analysis.report import MarketRealismReport
 from marketsim.database.market_fingerprint import market_outcome_fingerprints
@@ -45,6 +45,7 @@ from marketsim.utils.id_generator import (
     simulation_ids,
 )
 from marketsim.utils.seed import LogicalTimeStreams, derive_seed, philox_rng
+from marketsim.utils.tick_phases import TickController, TickPhase
 
 
 class Simulator:
@@ -769,59 +770,63 @@ class Simulator:
 
     @simulation_ids
     def step(self) -> None:
-        # Keep the audit clock aligned with the agents, which act before market.step().
-        for market in self.markets.values():
-            if hasattr(market, "_record_order_audit"):
-                market._order_audit_tick = self.current_time
-        # TODO: changing the architecture - first agents, then markets
-        for agent_id, agent in self.agents.items():
-            run_agent_action(agent, day=self.day, tick=self.current_time)
-            # now agents decide which markets to enter on their own
+        tick = self.current_time
+        controller = TickController(day=self.day, tick=tick)
+        active_markets = [market for market in self.markets.values() if market.status == "active"]
 
-        for market_key, market in self.markets.items():
-            if market.status != "active":
-                self.logger.info(f"Market {market_key} is inactive")
-                continue
+        # PREPARATION: every venue expires old orders before anyone observes it.
+        with controller.phase(TickPhase.PREPARATION):
+            with logical_tick(day=self.day, tick=tick):
+                for market in active_markets:
+                    market.prepare_tick(current_time=tick)
+                    RegimeTraderAgent.prepare_market_sentiment(market, current_time=tick)
 
-            # plot the LOB
-            if self.current_time > 0 and self.current_time % self.lob_plot_interval == 0:
-                if market.is_tradable:
-                    # plot the LOB only for tradable intruments
-                    market.plot_lob(self.current_time)
+        # DECISION: all agents see the same completed exchange state. They can
+        # enqueue their own commands, but cannot execute or read peer inboxes.
+        with controller.phase(TickPhase.DECISION):
+            for agent_id, agent in self.agents.items():
+                with controller.actor(agent_id):
+                    run_agent_action(agent, day=self.day, tick=tick)
 
-            buy_matched_queue_length = (
-                0 if market.order_book is None else len(market.order_book.buy_matched.heap)
-            )
-            sell_matched_queue_length = (
-                0 if market.order_book is None else len(market.order_book.sell_matched.heap)
-            )
-            market.logger.info(
-                f"Starting orders execution, matched queues should be empty here: {buy_matched_queue_length}"
-                f" {sell_matched_queue_length}"
-            )
+        # SEAL: the barrier spans every market, not merely the next market to run.
+        with controller.phase(TickPhase.SEAL):
+            for market in active_markets:
+                market.event_queue.seal_tick(current_time=tick)
 
-            # TODO: we should be asynchronous, redesign this part! No returns!!! :)
-            new_orders_matched = market.step(current_time=self.current_time)
+        # Preserve the existing market traversal and per-market settlement order.
+        # No agents decide between these local execution/settlement phases.
+        for market in active_markets:
+            with controller.phase(TickPhase.EXECUTION, asset_id=market.asset_id):
+                if tick > 0 and tick % self.lob_plot_interval == 0 and market.is_tradable:
+                    market.plot_lob(tick)
+                buy_matched_queue_length = (
+                    0 if market.order_book is None else len(market.order_book.buy_matched.heap)
+                )
+                sell_matched_queue_length = (
+                    0 if market.order_book is None else len(market.order_book.sell_matched.heap)
+                )
+                market.logger.info(
+                    "Starting orders execution, matched queues should be empty here: "
+                    f"{buy_matched_queue_length} {sell_matched_queue_length}"
+                )
+                new_orders_matched = market.step(current_time=tick)
 
-            market.logger.info("Starting to clear out orders.")
-            # initiate market prices instance for the case of no trades: - moved to market.step
+            with controller.phase(TickPhase.SETTLEMENT, asset_id=market.asset_id):
+                for matched_order in new_orders_matched:
+                    market.logger.info(f"Matched order {str(matched_order)}")
+                    market.record_trade(matched_order=matched_order)
+                market.logger.info(
+                    f"After clearing the market the last traded price is: {market.last_traded_price}"
+                )
+                market.logger.info(
+                    f"And the spread: {market.order_book.buy_unmatched.peek()} "
+                    f"{market.order_book.sell_unmatched.peek()}"
+                )
 
-            for matched_order in new_orders_matched:
-                market.logger.info(f"Matched order {str(matched_order)}")
-                market.record_trade(matched_order=matched_order)
-            market.logger.info(
-                f"After clearing the market the last traded price is: {market.last_traded_price}"
-            )
-            market.logger.info(
-                f"And the spread: {market.order_book.buy_unmatched.peek()} {market.order_book.sell_unmatched.peek()}"
-            )
-
-        # update value of each agent after each market has been cleared:
-        for agent_id, agent in self.agents.items():
-            agent.record_valuation(
-                current_time=self.current_time
-            )  # , price=market.last_traded_price)
-
+        # VALUATION: every portfolio sees all settled markets of this tick.
+        with controller.phase(TickPhase.VALUATION):
+            for agent in self.agents.values():
+                agent.record_valuation(current_time=tick)
         self.current_time += 1
 
     @simulation_ids

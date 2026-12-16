@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 from marketsim.market.fourheap.exchange_events import COMMAND_TYPES, Command, OwnOrderObservation
 from marketsim.utils.seed import counter_rng, philox_rng
+from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
     from marketsim.market.fourheap.order import Order
@@ -53,22 +54,38 @@ class _TrackedRandom:
 
 
 class EventQueue:
-    def __init__(self, rand_seed: int | None = None):
+    def __init__(self, rand_seed: int | None = None, *, asset_id: int | None = None):
         # Simulator.sod() sets an independent market/day seed on this object.
         self.rand = _TrackedRandom(0 if rand_seed is None else rand_seed)
-        # Keep the legacy order-only projection until all strategies stop
-        # inspecting it. Commands share the same lock, seal and arrival batch.
-        self.scheduled_activities = defaultdict(list)
+        self.asset_id = asset_id
+        # The unarrived inbox is private to the exchange.
+        self._scheduled_activities = defaultdict(list)
         self._scheduled_commands: dict[int, dict[tuple[int, str], Command]] = {}
         self._closed_through = -1
         self._lock = Lock()
         # Smallest useful checkpoint/debug record: just the most recent batch.
         self.last_batch: dict | None = None
 
-    def schedule_activity(self, order: Order | Command):
+    @property
+    def scheduled_activities(self):
+        """Legacy standalone diagnostics; never an agent observation API."""
+        if TickContext.current() is not None:
+            raise RuntimeError("The unarrived exchange inbox is private during a managed tick")
+        return self._scheduled_activities
+
+    @scheduled_activities.setter
+    def scheduled_activities(self, value):
+        if TickContext.current() is not None:
+            raise RuntimeError("The unarrived exchange inbox is private during a managed tick")
+        self._scheduled_activities = value
+
+    def schedule_activity(self, order: Order | Command, *, _from_market: bool = False):
         if isinstance(order, COMMAND_TYPES):
-            self.schedule_command(order)
+            self.schedule_command(order, _from_market=_from_market)
             return
+        TickContext.require_submission(order, asset_id=self.asset_id)
+        if TickContext.current() is not None and not _from_market:
+            raise RuntimeError("Managed orders must be submitted through the market")
         tick = int(order.time)
         with self._lock:
             if tick <= self._closed_through:
@@ -76,11 +93,14 @@ class EventQueue:
                     f"Cannot submit order {getattr(order, 'order_id', None)} "
                     f"for sealed tick {tick}; last sealed tick={self._closed_through}"
                 )
-            self.scheduled_activities[tick].append(order)
+            self._scheduled_activities[tick].append(order)
 
-    def schedule_command(self, command: Command) -> None:
+    def schedule_command(self, command: Command, *, _from_market: bool = False) -> None:
         if not isinstance(command, COMMAND_TYPES):
             raise TypeError("Unsupported exchange command")
+        TickContext.require_submission(command, asset_id=self.asset_id)
+        if TickContext.current() is not None and not _from_market:
+            raise RuntimeError("Managed commands must be submitted through the market")
         with self._lock:
             if command.time <= self._closed_through:
                 raise RuntimeError(f"Cannot submit command for sealed tick {command.time}")
@@ -99,10 +119,11 @@ class EventQueue:
         An unarrived instruction remains a potential exposure until the venue
         processes it; never infer that it has been cancelled from its validity.
         """
+        TickContext.require_owner(agent_id, tick=current_time)
         with self._lock:
             observations = tuple(
                 OwnOrderObservation.from_order(order, awaiting_arrival=True)
-                for tick, orders in self.scheduled_activities.items()
+                for tick, orders in self._scheduled_activities.items()
                 if tick >= current_time
                 for order in orders
                 if order.agent_id == agent_id and order.quantity > 0
@@ -115,6 +136,7 @@ class EventQueue:
         The caller must enforce the producer-completion barrier. This is a local
         atomic close, *not* an interprocess coordination primitive.
         """
+        TickContext.require(TickPhase.SEAL, asset_id=self.asset_id, tick=current_time)
         with self._lock:
             self._closed_through = max(self._closed_through, current_time)
 
@@ -158,10 +180,15 @@ class EventQueue:
         return int(rng.bit_generator.random_raw())
 
     def get_activities(self, current_time: int) -> list[Order | Command]:
-        # Atomic seal and removal: no producer can append after the batch opens.
+        context = TickContext.require(
+            TickPhase.EXECUTION, asset_id=self.asset_id, tick=current_time
+        )
+        # Standalone callers still auto-seal. Managed ticks require the global barrier.
         with self._lock:
+            if context is not None and self._closed_through < current_time:
+                raise RuntimeError("Managed exchange batch has not been sealed")
             self._closed_through = max(self._closed_through, current_time)
-            activities = self.scheduled_activities.pop(current_time, [])
+            activities = self._scheduled_activities.pop(current_time, [])
             commands = list(self._scheduled_commands.pop(current_time, {}).values())
 
         activities.sort(key=self._canonical_order_key)
@@ -211,9 +238,10 @@ class EventQueue:
     def __getstate__(self) -> dict:
         with self._lock:
             state = self.__dict__.copy()
+            state.pop("_scheduled_activities", None)
             state["scheduled_activities"] = defaultdict(
                 list,
-                {tick: list(orders) for tick, orders in self.scheduled_activities.items()},
+                {tick: list(orders) for tick, orders in self._scheduled_activities.items()},
             )
             state["_scheduled_commands"] = {
                 tick: dict(commands) for tick, commands in self._scheduled_commands.items()
@@ -226,7 +254,12 @@ class EventQueue:
 
     def __setstate__(self, state: dict) -> None:
         base_seed = state.pop("_saved_base_seed", None)
+        pending = state.pop("scheduled_activities", None)
         self.__dict__.update(state)
+        self.__dict__.setdefault("asset_id", None)
+        self.__dict__.setdefault(
+            "_scheduled_activities", pending if pending is not None else defaultdict(list)
+        )
         self.__dict__.setdefault("_scheduled_commands", {})
         if base_seed is not None:
             self.rand.seed_value = base_seed

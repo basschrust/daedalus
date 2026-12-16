@@ -15,6 +15,7 @@ from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
 from marketsim.utils.seed import PurposeStreams
+from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
     from marketsim.market import FXRateProvider
@@ -116,7 +117,43 @@ class RegimeTraderAgent(Agent):
             return SELL
         return 0
 
+    @classmethod
+    def prepare_market_sentiment(cls, market, *, current_time: int) -> None:
+        """Resolve one market-level sentiment process before strategy dispatch."""
+        TickContext.require(TickPhase.PREPARATION, asset_id=market.asset_id, tick=current_time)
+        if market.status != "active" or not market.is_tradable:
+            return
+        users = [
+            agent
+            for agent in market.agents.values()
+            if isinstance(agent, cls) and agent._fundamental_signal(market) is None
+        ]
+        if not users:
+            return
+        # All consumers of one market process must agree on its parameters.
+        # Never let the first dispatched agent silently choose them.
+        keys = ("regime_switch_probability", "bullish_probability", "bearish_probability")
+        owner = min(users, key=lambda agent: agent.agent_id)
+        expected = tuple(owner.configuration[key] for key in keys)
+        if any(tuple(agent.configuration[key] for key in keys) != expected for agent in users):
+            raise ValueError(
+                f"Conflicting shared sentiment parameters for market {market.asset_id}"
+            )
+        owner._advance_market_regime(market, current_time)
+
     def _market_regime(self, market, current_time: int) -> int:
+        context = TickContext.current()
+        if context is not None:
+            TickContext.require_owner(self.agent_id, tick=current_time)
+            state = getattr(market, "regime_sentiment", None)
+            if state is None or (state.get("day"), state["tick"]) != (context.day, context.tick):
+                raise RuntimeError("Market sentiment was not prepared before decisions")
+            return state["regime"]
+        # Standalone strategy fixtures preserve their original behavior.
+        return self._advance_market_regime(market, current_time)
+
+    def _advance_market_regime(self, market, current_time: int) -> int:
+        TickContext.require(TickPhase.PREPARATION, asset_id=market.asset_id, tick=current_time)
         address = current_logical_time()
         day = address[0] if address is not None else getattr(self, "current_day", 0)
         if address is not None and address[1] != current_time:
@@ -172,7 +209,9 @@ class RegimeTraderAgent(Agent):
     def take_action(self, current_time: int) -> None:
         cfg = self.configuration
         for asset_id, market in self.markets.items():
-            if market.instrument_class == "index":
+            if market.instrument_class == "index" or (
+                TickContext.current() is not None and market.status != "active"
+            ):
                 continue
             signal = self._fundamental_signal(market)
             if signal is None:

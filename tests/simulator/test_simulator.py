@@ -4,6 +4,7 @@ from unittest.mock import Mock, call
 import pytest
 
 from marketsim.simulator.simulator import Simulator
+from marketsim.utils.tick_phases import TickContext, TickPhase
 
 
 @pytest.fixture
@@ -93,13 +94,31 @@ def test_eod_processes_markets_before_agents(simulator):
 def test_step_executes_agents_before_markets_and_valuation(simulator):
     events = []
 
+    def observe(label, phase, *, agent_id=None, asset_id=None):
+        def callback(**kwargs):
+            assert kwargs == {"current_time": 0}
+            context = TickContext.current()
+            assert context is not None
+            assert (context.day, context.tick, context.phase) == (0, 0, phase)
+            assert context.agent_id == agent_id
+            assert context.asset_id == asset_id
+            events.append(label)
+
+        return callback
+
     agent = Mock()
-    agent.take_action.side_effect = lambda **kwargs: events.append("agent_action")
-    agent.record_valuation.side_effect = lambda **kwargs: events.append("valuation")
+    agent.agent_id = 1
+    agent.take_action.side_effect = observe("agent_action", TickPhase.DECISION, agent_id=1)
+    agent.record_valuation.side_effect = observe("valuation", TickPhase.VALUATION)
 
     market = Mock()
+    market.asset_id = 2
     market.status = "active"
     market.instrument_class = "stock"
+    market.is_tradable = True
+    market.agents = {1: agent}
+    market.prepare_tick.side_effect = observe("prepare", TickPhase.PREPARATION)
+    market.event_queue.seal_tick.side_effect = observe("seal", TickPhase.SEAL)
     market.order_book = Mock()
 
     market.order_book.buy_matched.heap = []
@@ -108,7 +127,11 @@ def test_step_executes_agents_before_markets_and_valuation(simulator):
     market.order_book.buy_unmatched.peek.return_value = None
     market.order_book.sell_unmatched.peek.return_value = None
 
-    market.step.side_effect = lambda **kwargs: events.append("market_step") or []
+    def execute(**kwargs):
+        observe("market_step", TickPhase.EXECUTION, asset_id=2)(**kwargs)
+        return []
+
+    market.step.side_effect = execute
 
     simulator.agents = {1: agent}
     simulator.markets = {2: market}
@@ -116,11 +139,16 @@ def test_step_executes_agents_before_markets_and_valuation(simulator):
     simulator.step()
 
     assert events == [
+        "prepare",
         "agent_action",
+        "seal",
         "market_step",
         "valuation",
     ]
 
+    market.prepare_tick.assert_called_once_with(current_time=0)
+    market.event_queue.seal_tick.assert_called_once_with(current_time=0)
+    assert TickContext.current() is None
     agent.take_action.assert_called_once_with(current_time=0)
     market.step.assert_called_once_with(current_time=0)
     agent.record_valuation.assert_called_once_with(current_time=0)
