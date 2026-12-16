@@ -11,6 +11,8 @@ from collections.abc import Mapping, Sequence
 
 import numpy as np
 
+from marketsim.utils.seed import counter_rng, philox_rng
+
 
 class FundamentalReturnRegime:
     """Daily multivariate-normal shocks calibrated to Ikaros statistics.
@@ -59,7 +61,8 @@ class FundamentalReturnRegime:
         # Eigenfactor handles legitimately singular covariance matrices.
         self.factor = eigvecs @ np.diag(np.sqrt(np.maximum(eigvals, 0.0)))
         self.seed = int(seed)
-        self._rng = np.random.default_rng(self.seed)
+        # Kept for older fixtures; daily innovations use independently keyed streams.
+        self._rng = philox_rng(self.seed)
         self._returns: list[np.ndarray] = []
         self._log_values: list[np.ndarray] = [np.zeros(n)]
         self._index = {s: i for i, s in enumerate(self.symbols)}
@@ -68,7 +71,9 @@ class FundamentalReturnRegime:
         if not isinstance(day, int) or day < 0:
             raise ValueError("day must be a nonnegative integer")
         while len(self._returns) <= day:
-            daily = self.mean + self.factor @ self._rng.standard_normal(len(self.symbols))
+            day_index = len(self._returns)
+            daily_rng = counter_rng(self.seed, "fundamental_return", "joint", day_index)
+            daily = self.mean + self.factor @ daily_rng.standard_normal(len(self.symbols))
             self._returns.append(daily)
             self._log_values.append(self._log_values[-1] + daily)
 

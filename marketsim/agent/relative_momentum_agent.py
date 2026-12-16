@@ -204,6 +204,7 @@ class RelativeMomentumAgent(Agent):
             market.add_orders(
                 [
                     Order(
+                        order_id=self.next_order_id(),
                         price=limit,
                         quantity=quantity,
                         agent_id=self.agent_id,

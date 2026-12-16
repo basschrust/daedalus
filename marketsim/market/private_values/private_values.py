@@ -11,13 +11,24 @@ import math
 import numpy as np
 
 from marketsim.market.fourheap.constants import BUY, SELL
+from marketsim.utils.seed import stream_rng
 
 
 class PrivateValues:
-    def __init__(self, q_max: int, val_var: float = 5e6, *, rng: np.random.Generator | None = None):
+    def __init__(
+        self,
+        q_max: int,
+        val_var: float = 5e6,
+        *,
+        rng: np.random.Generator | None = None,
+        stream_seed: int | None = None,
+    ):
         if q_max <= 0 or not math.isfinite(float(val_var)) or val_var < 0:
             raise ValueError("q_max must be positive and val_var nonnegative and finite")
         self.rng = rng
+        # When registered with Simulator, this is a stable agent-specific seed.
+        # Each asset's offset is then independent of the order of asset access.
+        self.stream_seed = stream_seed
         self.q_max = int(q_max)
         self.sigma = math.sqrt(float(val_var))
         self.width = max(1.0, self.q_max / 4.0)
@@ -26,11 +37,20 @@ class PrivateValues:
 
     def _offset(self, asset_id: int | None) -> float:
         if asset_id not in self._offsets:
-            self._offsets[asset_id] = float(
-                (self.rng.normal if self.rng is not None else np.random.normal)(
-                    0.0, self.sigma / 4.0
+            stream_seed = getattr(self, "stream_seed", None)
+            if stream_seed is not None:
+                self._offsets[asset_id] = float(
+                    stream_rng(stream_seed, "private_value_asset", str(asset_id)).normal(
+                        0.0, self.sigma / 4.0
+                    )
                 )
-            )
+            else:
+                # Legacy standalone fixtures; production always supplies a seed.
+                self._offsets[asset_id] = float(
+                    (self.rng.normal if self.rng is not None else np.random.normal)(
+                        0.0, self.sigma / 4.0
+                    )
+                )
         return self._offsets[asset_id]
 
     @staticmethod

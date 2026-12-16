@@ -92,7 +92,9 @@ class WashTradingAgent(Agent):
                 # so act as designed
 
                 # if q_max almost reached we could try to push more with spread?
-                if self.lam > random_value(self):  # let's see what happens when we push always
+                if self.lam > random_value(
+                    self, purpose="manipulation_activity", asset_id=asset_id
+                ):
                     # but then this method is easy to find out
                     # TODO: if the position is heavily unbalanced set more aggressive price, too
                     if current_time % 3 == 1:
@@ -114,6 +116,7 @@ class WashTradingAgent(Agent):
                             if self.manipulation_side == "BUY":
                                 if self.price_to_reach > 0 and self.quantity > 0:
                                     order = Order(
+                                        order_id=self.next_order_id(),
                                         price=self.price_to_reach,
                                         quantity=self.quantity,
                                         agent_id=self.agent_id,
@@ -151,6 +154,7 @@ class WashTradingAgent(Agent):
                             else:
                                 if self.price_to_reach > 0 and self.quantity > 0:
                                     order = Order(
+                                        order_id=self.next_order_id(),
                                         price=self.price_to_reach,
                                         quantity=self.quantity,
                                         agent_id=self.agent_id,
@@ -173,6 +177,7 @@ class WashTradingAgent(Agent):
                             else:
                                 if self.price_to_reach > 0 and self.quantity > 0:
                                     order = Order(
+                                        order_id=self.next_order_id(),
                                         price=self.price_to_reach,
                                         quantity=self.quantity,
                                         agent_id=self.agent_id,
@@ -189,6 +194,7 @@ class WashTradingAgent(Agent):
                             else:
                                 if self.price_to_reach > 0 and self.quantity > 0:
                                     order = Order(
+                                        order_id=self.next_order_id(),
                                         price=self.price_to_reach,
                                         quantity=self.quantity,
                                         agent_id=self.agent_id,
@@ -206,13 +212,18 @@ class WashTradingAgent(Agent):
 
             else:
                 # TODO: be a normal ZI agent :)  (sometimes smoothly align position using PVs)
-                if random_value(self) < self.lam:
+                if random_value(self, purpose="activity", asset_id=asset_id) < self.lam:
                     # but if we are after washtrading then let's try to rebalance as much as we can
                     # so let only one side of the orders
                     if current_time < self.manipulation_period_start:
-                        side = choice(self, [BUY, SELL])
+                        side = choice(self, [BUY, SELL], purpose="order_side", asset_id=asset_id)
                         quantity = (
-                            poisson(self, lam=self.mean_volume)
+                            poisson(
+                                self,
+                                lam=self.mean_volume,
+                                purpose="order_quantity",
+                                asset_id=asset_id,
+                            )
                             if abs(self.position[asset_id]) < self.q_max
                             else 1
                         )
@@ -229,25 +240,40 @@ class WashTradingAgent(Agent):
                             if side == SELL:
                                 quantity = int(
                                     (self.q_max - abs(self.position[asset_id]))
-                                    * (0.5 + 0.5 * random_value(self))
+                                    * (
+                                        0.5
+                                        + 0.5
+                                        * random_value(
+                                            self, purpose="rebalance_quantity", asset_id=asset_id
+                                        )
+                                    )
                                     / length
                                 )
                         if pool_position < 10:
                             if side == BUY:
                                 quantity = int(
                                     (self.q_max - abs(self.position[asset_id]))
-                                    * (0.5 + 0.5 * random_value(self))
+                                    * (
+                                        0.5
+                                        + 0.5
+                                        * random_value(
+                                            self, purpose="rebalance_quantity", asset_id=asset_id
+                                        )
+                                    )
                                     / length
                                 )
 
                     spread = self.spread  # maybe some other spread should be put here
                     # TODO: some rebalance spread parameter?
                     price = market.last_traded_price + Price(
-                        0.05 * spread * (random_value(self) - 0.5)
+                        0.05
+                        * spread
+                        * (random_value(self, purpose="price_offset", asset_id=asset_id) - 0.5)
                     )
 
                     if price > 0 and quantity > 0:
                         order = Order(
+                            order_id=self.next_order_id(),
                             price=price,
                             quantity=quantity,
                             agent_id=self.agent_id,

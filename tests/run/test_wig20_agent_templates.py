@@ -26,7 +26,8 @@ AGENT_NAMES = (
 
 def test_wig20_loads_one_template_per_group():
     cfg = scenario_config.load_config("wig20.yaml")
-    assert tuple(cfg["agents"]) == AGENT_NAMES
+    # Experimental groups may be appended, but must not renumber the baseline.
+    assert tuple(cfg["agents"])[: len(AGENT_NAMES)] == AGENT_NAMES
     directory = scenario_config.INPUT_DIR / "templates" / "agents"
     for group_name in AGENT_NAMES:
         group = cfg["agents"][group_name]
@@ -37,6 +38,37 @@ def test_wig20_loads_one_template_per_group():
     assert template["number"] == 1
     assert cfg["agents"]["regime_traders"]["number"] == 0
     assert cfg["agents"]["option_market_makers"]["config"]["option_quote_untraded"]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_append_control_preserves_baseline_groups(tmp_path: Path, monkeypatch, enabled):
+    directory = tmp_path / "input"
+    templates = directory / "templates" / "agents"
+    templates.mkdir(parents=True)
+    (templates / "noise.yaml").write_text("agent_class: NoiseAgent\nnumber: 2\n", encoding="utf-8")
+    (templates / "makers.yaml").write_text("agent_class: MMZOHAgent\nnumber: 1\n", encoding="utf-8")
+    (templates / "wig20_agents.yaml").write_text(
+        "noise: !include noise.yaml\nmakers: !include makers.yaml\n", encoding="utf-8"
+    )
+    control = {"agent_class": "PassiveAgent", "number": 1, "markets": "ALL"}
+    (templates / "passive_control.yaml").write_text(yaml.safe_dump(control), encoding="utf-8")
+    base = "agents: !include templates/agents/wig20_agents.yaml\n"
+    (directory / "baseline.yaml").write_text(base, encoding="utf-8")
+    override = "  passive_control: !include templates/agents/passive_control.yaml\n"
+    if not enabled:
+        override = "  #" + override.lstrip()
+    (directory / "experiment.yaml").write_text(
+        "agents: !include\n  path: templates/agents/wig20_agents.yaml\n" + override,
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(scenario_config, "INPUT_DIR", directory)
+    baseline = scenario_config.load_config("baseline.yaml")["agents"]
+    experiment = scenario_config.load_config("experiment.yaml")["agents"]
+    assert tuple(baseline) == ("noise", "makers")
+    expected = {**baseline, "passive_control": control} if enabled else baseline
+    assert tuple(experiment) == tuple(expected)
+    assert experiment == expected
+    assert scenario_config.load_config("baseline.yaml")["agents"] == baseline
 
 
 def test_overrides_only_requested_fields(tmp_path: Path, monkeypatch):

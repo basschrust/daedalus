@@ -51,6 +51,7 @@ def write_post_run_backtests(
     apl_christoffersen.to_csv(directory / "christoffersen_1d_apl.csv", index=False)
 
     symbol = str(settings.get("symbol", "WIG20")).upper().strip()
+
     if symbol not in historical:
         raise ValueError(f"Historical benchmark {symbol} missing from Ikaros prices")
     history = historical[symbol]

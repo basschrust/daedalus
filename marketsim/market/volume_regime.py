@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 
-import numpy as np
+from marketsim.utils.seed import counter_rng, philox_rng
 
 
 class VolumeRegime:
@@ -35,7 +35,9 @@ class VolumeRegime:
             if not math.isfinite(value) or not -1 < value < 1:
                 raise ValueError(f"{name} must be between -1 and 1")
 
-        self.rng = np.random.default_rng(seed)
+        self.seed = int(seed)
+        # Compatibility attribute; actual draws are keyed by day and asset.
+        self.rng = philox_rng(self.seed)
         self.market_sigma = float(market_sigma)
         self.stock_sigma = float(stock_sigma)
         self.market_persistence = float(market_persistence)
@@ -53,7 +55,7 @@ class VolumeRegime:
                 previous = self._market_z.get(d - 1, 0.0)
                 rho = self.market_persistence
                 self._market_z[d] = rho * previous + math.sqrt(1 - rho * rho) * float(
-                    self.rng.standard_normal()
+                    counter_rng(self.seed, "volume_market", "shared", d).standard_normal()
                 )
                 self._market_history[d] = math.exp(
                     self.market_sigma * self._market_z[d] - 0.5 * self.market_sigma**2
@@ -68,7 +70,7 @@ class VolumeRegime:
                 previous = self._stock_z.get((d - 1, asset_id), 0.0)
                 rho = self.stock_persistence
                 self._stock_z[key] = rho * previous + math.sqrt(1 - rho * rho) * float(
-                    self.rng.standard_normal()
+                    counter_rng(self.seed, "volume_stock", asset_id, d).standard_normal()
                 )
                 self._stock_history[key] = math.exp(
                     self.stock_sigma * self._stock_z[key] - 0.5 * self.stock_sigma**2

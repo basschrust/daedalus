@@ -7,6 +7,7 @@ from .market_maker_zoh import MMZOHAgent
 from .momentum import MomentumAgent
 from .noise_agent import NoiseAgent
 from .option_market_maker_zoh import OptionMMZOHAgent
+from .passive_agent import PassiveAgent
 from .relative_momentum_agent import RelativeMomentumAgent
 from .spoofing import SpoofingAgent
 from .washtrading import WashTradingAgent
@@ -24,4 +25,5 @@ __all__ = [
     "NoiseAgent",
     "OptionMMZOHAgent",
     "RelativeMomentumAgent",
+    "PassiveAgent",
 ]

@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 import pandas as pd
+import pytest
 
 from marketsim.agent import Agent
 from marketsim.database.connectors.duckdb_storage import Repository
@@ -10,6 +11,15 @@ EXPECTED_TABLES = {
     "eod_option_greeks",
     "eod_agent_option_greeks",
     "eod_instrument_liquidity",
+    "eod_chk_legs",
+    "eod_chk_vol",
+    "eod_chk_ids",
+    "eod_chk_qty",
+    "eod_chk_balance",
+    "eod_chk_vwap",
+    "eod_chk_seq",
+    "eod_chk_ticks",
+    "v_eod_chk_status",
     "eod_derivative_open_interest",
     "eod_agent_var_parametric",
     "eod_agent_var_historical",
@@ -40,6 +50,7 @@ EXPECTED_TABLES = {
     "eod_future_rates",
     "market_orders",
     "market_trades",
+    "market_executions",
     "market_option_expiration",
     "l1_group_flows",
     "l1_eod_group_flows",
@@ -369,7 +380,107 @@ def test_save_orders(repository: Repository):
     ret = repository.connection.execute("""SELECT *
                     FROM market_orders""").fetchdf()
 
-    assert ret.shape == (0, 17)
+    assert ret.shape == (0, 19)
+
+
+def test_save_orders_preserves_root_and_parent_ids(repository: Repository):
+    row = pd.DataFrame(
+        [
+            {
+                "day": 0,
+                "price": 100.0,
+                "order_type": 1,
+                "quantity": 6,
+                "agent_id": 11,
+                "time": 4,
+                "order_id": 102,
+                "asset_id": 7,
+                "executed_price": None,
+                "executed_mode": None,
+                "parent_id": 101,
+                "root_order_id": 100,
+                "matched_with": None,
+                "valid_until": None,
+                "status": "UNMATCHED",
+                "cancel_reason": None,
+                "cancel_time": None,
+                "executed_quantity": 0,
+            }
+        ]
+    )
+    repository.save_orders(orders_df=row)
+    actual = repository.connection.execute(
+        "SELECT order_id, parent_id, root_order_id FROM market_orders"
+    ).fetchone()
+    assert actual == (102, 101, 100)
+    assert repository.connection.execute(
+        "SELECT seq_num FROM market_orders WHERE order_id = 102"
+    ).fetchone() == (None,)
+
+
+def test_save_executions(repository: Repository):
+    ret = repository.connection.execute("SELECT * FROM market_executions").fetchdf()
+    assert ret.shape == (0, 14)
+
+
+def test_save_executions_roundtrip_and_primary_key(repository: Repository):
+    from pytest import raises
+
+    row = pd.DataFrame(
+        [
+            {
+                "day": 0,
+                "time_tick": 4,
+                "event_seq": 3,
+                "arrival_seq": 2,
+                "asset_id": 7,
+                "price": 102.5,
+                "quantity": 6,
+                "buy_order_id": 101,
+                "sell_order_id": 102,
+                "buy_agent_id": 11,
+                "sell_agent_id": 12,
+                "aggressor_side": "SELL",
+                "trading_phase": "continuous",
+            }
+        ]
+    )
+    repository.save_executions(executions_df=row)
+    frame = repository.connection.execute("SELECT * FROM market_executions").fetchdf()
+    assert len(frame) == 1
+    assert int(frame.iloc[0]["execution_id"]) == 1
+    assert frame.iloc[0]["aggressor_side"] == "SELL"
+    assert frame.iloc[0]["quantity"] == 6
+    assert frame.iloc[0]["event_seq"] == 3
+    # Idempotency is enforced by the unique exchange-event identity, not
+    # by a caller-provided execution ID.
+    with raises(Exception):
+        repository.save_executions(executions_df=row)
+
+
+def test_execution_id_increments_across_assets(repository: Repository):
+    def execution(asset_id, day, seq):
+        return {
+            "day": day,
+            "time_tick": 4,
+            "event_seq": seq,
+            "arrival_seq": 2,
+            "asset_id": asset_id,
+            "price": 100.0,
+            "quantity": 5,
+            "buy_order_id": asset_id * 100 + 1,
+            "sell_order_id": asset_id * 100 + 2,
+            "buy_agent_id": 11,
+            "sell_agent_id": 12,
+            "aggressor_side": "BUY",
+            "trading_phase": "continuous",
+        }
+
+    repository.save_executions(executions_df=pd.DataFrame([execution(7, 0, 3), execution(8, 0, 3)]))
+    ids = repository.connection.execute(
+        "SELECT execution_id FROM market_executions ORDER BY execution_id"
+    ).fetchall()
+    assert ids == [(1,), (2,)]
 
 
 def test_save_trades(repository: Repository):
@@ -413,3 +524,107 @@ def test_save_portfolio_value_history_large_negative(repository):
         1234567.89,
         -987654.32,
     ]
+
+
+def _check_data(day=0, asset_id=7):
+    from marketsim.database.order_flow_check_schema import CHECK_SPECS, columns
+
+    data = {name: [] for name in CHECK_SPECS}
+    for table in CHECK_SPECS:
+        row = dict.fromkeys(columns(table), 0)
+        row.update(day=day, asset_id=asset_id, passed=True)
+        if "lineage_ok" in row:
+            row["lineage_ok"] = True
+        if "parent_id" in row:
+            row["parent_id"] = None
+        if "stored_vwap" in row:
+            row.update(stored_vwap=100.25, calc_vwap=100.25, price_diff=0.0, abs_diff=0.0)
+        if "order_id" in row:
+            row["order_id"] = 101
+        if "root_order_id" in row:
+            row["root_order_id"] = 101
+        if "time_tick" in row:
+            row["time_tick"] = 4
+        data[table].append(row)
+    return data
+
+
+def test_eod_check_tables_have_integer_pk_and_natural_unique_keys(repository: Repository):
+    from marketsim.database.order_flow_check_schema import CHECK_SPECS
+
+    checks = _check_data()
+    repository.save_order_flow_checks(checks)
+    for table, spec in CHECK_SPECS.items():
+        rows = repository.connection.execute(f"SELECT id, day, asset_id FROM {table}").fetchall()
+        assert len(rows) == 1
+        assert isinstance(rows[0][0], int) and rows[0][0] > 0
+        assert rows[0][1:] == (0, 7)
+        # Natural uniqueness must be enforced independently of the generated PK.
+        with pytest.raises(Exception):
+            repository.save_order_flow_checks({table: checks[table]})
+
+
+def test_dashboard_view_reports_all_eight_checks(repository: Repository):
+    repository.save_order_flow_checks(_check_data())
+    rows = repository.connection.execute(
+        "SELECT check_name, status, checked_rows, failed_rows "
+        "FROM v_eod_chk_status WHERE day = 0 AND asset_id = 7 ORDER BY check_name"
+    ).fetchall()
+    assert len(rows) == 8
+    assert all(
+        status == "PASS" and checked == 1 and failed == 0 for _, status, checked, failed in rows
+    )
+    assert {name for name, *_ in rows} == {
+        "legs",
+        "vol",
+        "ids",
+        "qty",
+        "balance",
+        "vwap",
+        "seq",
+        "ticks",
+    }
+
+
+def test_dashboard_reports_failures_and_not_applicable_checks(repository: Repository):
+    checks = _check_data(day=5)
+    checks["eod_chk_balance"][0].update(passed=False, difference=3)
+    checks["eod_chk_qty"] = []
+    repository.save_order_flow_checks(checks)
+    values = repository.connection.execute(
+        "SELECT check_name, status, max_abs_diff FROM v_eod_chk_status "
+        "WHERE day = 5 AND asset_id = 7"
+    ).fetchall()
+    by_name = {name: (status, error) for name, status, error in values}
+    assert by_name["balance"] == ("FAIL", 3.0)
+    assert by_name["qty"][0] == "N/A"
+
+
+def test_missing_id_check_is_not_reported_as_pass(repository: Repository):
+    checks = _check_data(day=6)
+    checks["eod_chk_ids"] = []
+    repository.save_order_flow_checks(checks)
+    status = repository.connection.execute(
+        "SELECT status FROM v_eod_chk_status WHERE day = 6 AND asset_id = 7 AND check_name = 'ids'"
+    ).fetchone()[0]
+    assert status == "MISSING"
+
+
+def test_reconciliation_writes_with_unfinished_shared_connection_result(repository: Repository):
+    repository.connection.execute("SELECT i FROM range(1000) AS r(i)")
+    assert repository.connection.fetchone() == (0,)
+    repository.save_order_flow_checks(_check_data(day=7))
+    assert repository.connection.execute(
+        "SELECT COUNT(*) FROM eod_chk_legs WHERE day = 7"
+    ).fetchall() == [(1,)]
+
+
+def test_execution_id_metrics_after_verification(repository: Repository):
+    assert repository.verify_execution_ids(day=8, asset_id=7, expected_count=0)[0]
+    metrics = repository.execution_id_metrics(day=8, asset_id=7, expected_count=0)
+    assert metrics["passed"]
+    assert metrics["distinct_ids"] == 0
+    repository.save_order_flow_checks({"eod_chk_ids": [metrics]})
+    assert repository.connection.execute(
+        "SELECT count_diff FROM eod_chk_ids WHERE day = 8"
+    ).fetchone() == (0,)

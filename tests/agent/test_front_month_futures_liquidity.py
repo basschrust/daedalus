@@ -13,6 +13,7 @@ from marketsim.agent.noise_agent import (
 )
 from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY
+from marketsim.utils.distributed_ids import OwnedOrderIds
 
 
 def _future(asset_id, expiration):
@@ -67,6 +68,7 @@ def _agent(*, first=101, explicit=None, with_history=True):
         sim_time=40,
         group="noise_medium",
         agent_id=800,
+        next_order_id=OwnedOrderIds(owner_id=800).next_root,
         current_day=0,
         volume_regime=None,
         q_max=10000,

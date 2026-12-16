@@ -49,7 +49,9 @@ class Security(ABC):
         price_rule_set: str | None = None,
         price_rule_band: str | int | None = None,
     ) -> None:
-        self.asset_id = id_generator.next()
+        self.asset_id = id_generator.next_market()
+        # Persist for the ENTIRE simulation, not once per day.
+        self.child_ids = id_generator.child_ids_for(self.asset_id)
         self.instrument_class = instrument_class
         self.is_tradable = True
         # Price-rule metadata belongs to every Security, not just equities.
@@ -80,9 +82,17 @@ class Security(ABC):
         # A market may receive orders before the first SoD (e.g. isolated
         # option market maker actions). SoD resets this daily ledger.
         self.submitted_orders = []
+        self._submitted_order_records = {}
+        self._executions = []
+        self._order_arrivals = []
+        self._exchange_event_seq = 0
+        self._arrival_seq = 0
+        self._execution_seq = 0
         self._order_remainders = {}
         self._order_cancellations = {}
         self._order_audit_tick = None
+        # Set once by the simulation entry point. Pickled with checkpoints.
+        self.reconcile_order_flow = False
 
         self.market_type = (
             market_type  # "discrete" or "continuous" # TODO: what if two phased? or more phased :)
@@ -246,9 +256,43 @@ class Security(ABC):
             "executed_price": None,
             "executed_mode": None,
             "parent_id": order.parent_id,
+            "root_order_id": getattr(order, "root_order_id", order.order_id),
+            "seq_num": getattr(order, "seq_num", None),
             "matched_with": None,
             "valid_until": order.valid_until,
         }
+
+    def _record_execution(
+        self,
+        arriving: Order,
+        resting: Order,
+        price,
+        quantity: int,
+        arrival_seq: int | None,
+        trading_phase: str,
+    ) -> None:
+        """One execution per match. Never mutate the orders or the matching book."""
+        self._execution_seq += 1
+        self._exchange_event_seq += 1
+        buying = arriving if arriving.order_type == 1 else resting
+        selling = arriving if arriving.order_type == -1 else resting
+        self._executions.append(
+            {
+                "day": self.current_day,
+                "time_tick": self._order_audit_tick,
+                "event_seq": self._exchange_event_seq,
+                "arrival_seq": arrival_seq,
+                "asset_id": self.asset_id,
+                "price": float(price),
+                "quantity": int(quantity),
+                "buy_order_id": buying.order_id,
+                "sell_order_id": selling.order_id,
+                "buy_agent_id": buying.agent_id,
+                "sell_agent_id": selling.agent_id,
+                "aggressor_side": "BUY" if arriving.order_type == 1 else "SELL",
+                "trading_phase": trading_phase,
+            }
+        )
 
     def _record_order_audit(
         self, event: str, order: Order, reason: str | None = None, tick: int | None = None
@@ -262,6 +306,7 @@ class Security(ABC):
                 (
                     reason or "AGENT_WITHDRAWAL",
                     tick if tick is not None else self._order_audit_tick,
+                    int(order.quantity),
                 ),
             )
 
@@ -274,17 +319,56 @@ class Security(ABC):
         rows = [dict(record) for record in self.submitted_orders]
         rows.extend(dict(record) for record in self._order_remainders.values())
         indexed = {record["order_id"]: record for record in rows}
+
+        # All original submissions and internally generated remainders share
+        # the same root. Derive it from the *complete* day ledger rather than
+        # mutating or adding fields to orders in the matching engine.
+        roots: dict[int, int] = {}
+
+        def find_root(order_id: int) -> int:
+            if order_id in roots:
+                return roots[order_id]
+            chain: list[int] = []
+            seen: set[int] = set()
+            current = order_id
+            while current in indexed and current not in seen:
+                if current in roots:
+                    current = roots[current]
+                    break
+                seen.add(current)
+                chain.append(current)
+                parent_id = indexed[current]["parent_id"]
+                if parent_id is None or parent_id not in indexed:
+                    break
+                current = parent_id
+            else:
+                # A cycle would mean corrupted lineage. Avoid an infinite
+                # loop while retaining a deterministic identifier.
+                if current in seen:
+                    raise ValueError(f"Cycle in order parent_id chain: {order_id}")
+            root_id = current
+            for child_id in chain:
+                roots[child_id] = root_id
+            return root_id
+
+        for record in rows:
+            record["root_order_id"] = find_root(record["order_id"])
+
         fills: dict[int, int] = {}
+        notional: dict[int, Decimal] = {}
         for matched in self.matched_orders:
             order_id = matched.order.order_id
             executed = int(matched.volume)
             seen: set[int] = set()
             while order_id in indexed and order_id not in seen:
                 fills[order_id] = fills.get(order_id, 0) + executed
+                notional[order_id] = notional.get(order_id, Decimal(0)) + executed * Decimal(
+                    str(matched.price)
+                )
                 seen.add(order_id)
                 order_id = indexed[order_id]["parent_id"]
 
-        cancellations: dict[int, tuple[str, int | None]] = {}
+        cancellations: dict[int, tuple[str, int | None, int]] = {}
         for order_id, cancellation in self._order_cancellations.items():
             seen: set[int] = set()
             while order_id in indexed and order_id not in seen:
@@ -297,6 +381,9 @@ class Security(ABC):
             executed = fills.get(order_id, 0)
             cancelled = cancellations.get(order_id)
             record["executed_quantity"] = executed
+            # Order-level executed_price is VWAP; individual fill prices
+            # and taker/provider roles remain in market_executions.
+            record["executed_price"] = float(notional[order_id] / executed) if executed else None
             record["cancel_reason"] = cancelled[0] if cancelled else None
             record["cancel_time"] = cancelled[1] if cancelled else None
             if executed > 0 and executed >= int(record["quantity"]):
@@ -311,9 +398,15 @@ class Security(ABC):
 
     def add_orders(self, orders: list[Order]) -> None:
         for order in orders:
-            # Preserve the submitted quantity before matching alters the order.
-            self.submitted_orders.append(self._order_record(order))
+            # Validate/seal before recording: no phantom submissions on rejection.
             self.event_queue.schedule_activity(order)
+            # The record is mutable only for the queue position assigned later;
+            # the submitted quantity remains the original pre-match value.
+            record = self._order_record(order)
+            self.submitted_orders.append(record)
+            if not hasattr(self, "_submitted_order_records"):
+                self._submitted_order_records = {}  # isolated legacy test fixtures
+            self._submitted_order_records[order.order_id] = record
             if order.order_type == 1:
                 self.orders_by_agent_type[self.agents[order.agent_id].group]["count_buy"] += 1
                 self.orders_by_agent_type[self.agents[order.agent_id].group]["volume_buy"] += (
@@ -372,7 +465,15 @@ class Security(ABC):
                     }
 
         # taking the orders from queue to LOB:
+        # All agents have submitted before the simulator calls market.step().
+        # get_activities atomically seals the tick; late submissions fail.
         orders = self.event_queue.get_activities(current_time=current_time)
+        records = getattr(self, "_submitted_order_records", None)
+        if records is not None:
+            for order in orders:
+                record = records.get(order.order_id)
+                if record is not None:
+                    record["seq_num"] = order.seq_num
         self.buy_init_volume, self.sell_init_volume = 0, 0
         newly_matched_orders = []
         self.bid_ask_history.setdefault(
@@ -404,6 +505,12 @@ class Security(ABC):
                     f"order={order}"
                 )
             self.logger.info(f"Inserting order: {order}")
+            # Count actual LOB arrivals *after* EventQueue's seeded shuffle,
+            # not scheduled submissions. One exchange timeline per market/day.
+            self._exchange_event_seq += 1
+            self._arrival_seq = self._exchange_event_seq
+            self._order_arrivals.append((current_time, self._arrival_seq, order.order_id))
+            self.order_book.current_arrival_seq = self._arrival_seq
             self.order_book.insert(order)
             # if we are in continuous mode we should clear the market here, after entering each order
             # let's see what happens ...
@@ -427,7 +534,7 @@ class Security(ABC):
 
     def reset(self) -> None:
         self.logger.info("Resetting market...")
-        self.order_book = FourHeap(plus_one=True, market=self)
+        self.order_book = self._create_order_book()
         self.event_queue = EventQueue()
         self.matched_orders = []
 
@@ -853,6 +960,12 @@ class Security(ABC):
             self.bid_ask_history = {}
             self.realized_volatility = {0: 0}
             self.submitted_orders = []
+            self._submitted_order_records = {}
+            self._executions = []
+            self._order_arrivals = []
+            self._exchange_event_seq = 0
+            self._arrival_seq = 0
+            self._execution_seq = 0
             self._order_remainders = {}
             self._order_cancellations = {}
             self._order_audit_tick = 0
@@ -936,6 +1049,40 @@ class Security(ABC):
             self.traded_prices_df["asset_id"] = self.asset_id
             self.traded_prices_df["day"] = self.current_day - 1  #
 
+            # Reading process configuration at every EoD is unnecessary.
+            # The entry point resolves .env/CLI once, then freezes this value
+            # on each market; old checkpoints without the attribute default off.
+            reconcile_enabled = getattr(self, "reconcile_order_flow", False)
+            reconciliation_checks = None
+            order_audit_rows = None
+            if reconcile_enabled:
+                from time import perf_counter
+
+                from marketsim.market.order_flow_reconciliation import (
+                    reconcile_order_flow,
+                    summarize_failures,
+                )
+
+                check_started = perf_counter()
+                order_audit_rows = self._build_order_audit_rows()
+                reconciliation_checks = reconcile_order_flow(
+                    self, day=self.current_day - 1, order_rows=order_audit_rows
+                )
+                failures = summarize_failures(reconciliation_checks)
+                self.logger.info(
+                    "Order flow reconciliation asset={} day={} compute_s={:.3f}",
+                    self.asset_id,
+                    self.current_day - 1,
+                    perf_counter() - check_started,
+                )
+                if failures:
+                    # Persist the typed failing facts before aborting EoD.
+                    self.repository.save_order_flow_checks(reconciliation_checks)
+                    raise ValueError(
+                        f"Order-flow reconciliation failed for asset={self.asset_id}, "
+                        f"day={self.current_day - 1}: " + "; ".join(failures)
+                    )
+
             if self.instrument_class == "stock":
                 self.logger.info(f"Traded_prices_df: {self.traded_prices_df.head()}")
 
@@ -967,8 +1114,11 @@ class Security(ABC):
 
             # All submitted orders are persisted, including fully executed and
             # expired/cancelled orders. Trades are persisted separately below.
+            order_rows = (
+                order_audit_rows if order_audit_rows is not None else self._build_order_audit_rows()
+            )
             orders_df = pd.DataFrame(
-                self._build_order_audit_rows(),
+                order_rows,
                 columns=[
                     "day",
                     "price",
@@ -981,6 +1131,8 @@ class Security(ABC):
                     "executed_price",
                     "executed_mode",
                     "parent_id",
+                    "root_order_id",
+                    "seq_num",
                     "matched_with",
                     "valid_until",
                     "status",
@@ -989,6 +1141,12 @@ class Security(ABC):
                     "executed_quantity",
                 ],
             )
+            # Build nullable references from the original Python integers;
+            # float64 inference would round distinct child IDs above 2**53.
+            for id_column in ("order_id", "parent_id", "root_order_id", "matched_with", "seq_num"):
+                orders_df[id_column] = pd.array(
+                    [row.get(id_column) for row in order_rows], dtype="Int64"
+                )
             orders_df["day"] = self.current_day - 1
             self.repository.save_orders(orders_df=orders_df)
 
@@ -1027,14 +1185,18 @@ class Security(ABC):
                     "day",
                 ],
             )
-            # adding conversion to powerful numbers to avoid exceeding range in DuckDB:
+            for id_column in ("order_id", "matched_with"):
+                matched_orders_df[id_column] = pd.array(
+                    [row.get(id_column) for row in matched_orders], dtype="Int64"
+                )
+            # Keep large integer IDs exact rather than letting float64 round them.
             matched_orders_df = matched_orders_df.astype(
                 {
                     "asset_id": "int64",
                     "agent_id": "int64",
                     "order_id": "int64",
                     "order_side": "int64",
-                    "matched_with": "int64",
+                    "matched_with": "Int64",
                     "executed_mode": "object",
                     "executed_price": "float64",
                     "executed_time": "int64",
@@ -1045,6 +1207,58 @@ class Security(ABC):
                 }
             )
             self.repository.save_trades(trades_df=matched_orders_df)
+
+            # Canonical exchange executions: exactly one row per match.
+            # Persist at EoD like the existing market_trades ledger.
+            if hasattr(self.repository, "save_executions"):
+                self.repository.save_executions(
+                    executions_df=pd.DataFrame(
+                        self._executions,
+                        columns=[
+                            "day",
+                            "time_tick",
+                            "event_seq",
+                            "arrival_seq",
+                            "asset_id",
+                            "price",
+                            "quantity",
+                            "buy_order_id",
+                            "sell_order_id",
+                            "buy_agent_id",
+                            "sell_agent_id",
+                            "aggressor_side",
+                            "trading_phase",
+                        ],
+                    )
+                )
+
+            # The eighth check verifies database-generated IDs only when
+            # reconciliation is enabled. Skip both its query and all fact writes
+            # during regular fast simulation runs.
+            if reconciliation_checks is not None:
+                from time import perf_counter
+
+                write_started = perf_counter()
+                id_metrics = self.repository.execution_id_metrics(
+                    day=self.current_day - 1,
+                    asset_id=self.asset_id,
+                    expected_count=len(self._executions),
+                )
+                reconciliation_checks["eod_chk_ids"].append(id_metrics)
+                self.repository.save_order_flow_checks(reconciliation_checks)
+                self.logger.info(
+                    "Order flow reconciliation asset={} day={} persist_s={:.3f}",
+                    self.asset_id,
+                    self.current_day - 1,
+                    perf_counter() - write_started,
+                )
+                if not id_metrics["passed"]:
+                    raise ValueError(
+                        f"Execution ID reconciliation failed for asset={self.asset_id}, "
+                        f"day={self.current_day - 1}: "
+                        f"stored={id_metrics['stored']}, expected={id_metrics['expected']}, "
+                        f"distinct={id_metrics['distinct_ids']}, null={id_metrics['null_ids']}"
+                    )
 
             # EOD liquidity diagnostics: all submitted orders (not just unmatched),
             # actual executions, and per-market-maker limits.
@@ -1134,11 +1348,17 @@ class Security(ABC):
         self.trade_history_by_groups = None
 
     def _create_order_book(self) -> FourHeap:
+        # Support checkpoints captured before the child-ID migration. Existing
+        # legacy IDs were below CHILD_FLAG, so the new namespace is disjoint.
+        if not hasattr(self, "child_ids"):
+            self.child_ids = id_generator.child_ids_for(self.asset_id)
         book = FourHeap(
             plus_one=True,
             market_id=self.asset_id,
+            child_ids=self.child_ids,
         )
         book.order_audit_callback = self._record_order_audit
+        book.execution_audit_callback = self._record_execution
         return book
 
     def get_theoretical_history(self) -> pd.Series | None:

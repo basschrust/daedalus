@@ -13,9 +13,10 @@ request order, agent order, or extending the maximum holding horizon.
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
-from hashlib import sha256
 
 import numpy as np
+
+from marketsim.utils.seed import counter_rng
 
 
 class SharedGaussianPaths:
@@ -57,8 +58,7 @@ class SharedGaussianPaths:
     def _daily_shock(self, day: int) -> np.ndarray:
         # Do not include the requested horizon in the seed. This guarantees that
         # expanding the horizon set does not change shorter-horizon paths.
-        digest = sha256(f"{self.calibration_id}|{self.seed}|day={day}".encode()).digest()
-        rng = np.random.default_rng(int.from_bytes(digest[:8], "big"))
+        rng = counter_rng(self.seed, "monte_carlo", self.calibration_id, day)
         return self.mean + rng.standard_normal((self.scenarios, self.mean.size)) @ self.factor.T
 
     def at(self, stop: int) -> np.ndarray:

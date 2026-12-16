@@ -224,6 +224,7 @@ class MMZOHAgent(InstrumentLimitMixin, Agent):
                     ):
                         orders.append(
                             Order(
+                                order_id=self.next_order_id(),
                                 price=price_bid,
                                 quantity=buy_volume,
                                 agent_id=self.agent_id,
@@ -243,6 +244,7 @@ class MMZOHAgent(InstrumentLimitMixin, Agent):
                     ):
                         orders.append(
                             Order(
+                                order_id=self.next_order_id(),
                                 price=price_ask,
                                 quantity=sell_volume,
                                 agent_id=self.agent_id,

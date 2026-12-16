@@ -77,7 +77,8 @@ class Agent(ABC):
         #         "Agent sim_time must be initialized by Simulator"
         #     )
         self.sim_time = sim_time
-        self.agent_id = id_generator.next()
+        self.agent_id = id_generator.next_agent()
+        self.order_ids = id_generator.root_ids_for(self.agent_id)
         self.rng: np.random.Generator | None = None  # injected by Simulator.add_agents
 
         self.group = group  # previously group_name
@@ -162,6 +163,13 @@ class Agent(ABC):
     @abstractmethod
     def get_id(self) -> int:
         return self.agent_id
+
+    def next_order_id(self) -> int:
+        """Allocate a root ID from this agent's lifetime-local sequence."""
+        if not hasattr(self, "order_ids"):
+            # Standalone fixtures may bypass Agent.__init__.
+            self.order_ids = id_generator.root_ids_for(self.agent_id)
+        return self.order_ids.next_root()
 
     @abstractmethod
     def take_action(self, current_time: int) -> None:
@@ -1041,7 +1049,7 @@ class Agent(ABC):
         if mean <= 0:
             return 0
 
-        quantity = int(poisson(self, mean))
+        quantity = int(poisson(self, mean, purpose="order_quantity", asset_id=asset_id))
 
         if max_quantity is not None:
             quantity = min(quantity, int(max_quantity))

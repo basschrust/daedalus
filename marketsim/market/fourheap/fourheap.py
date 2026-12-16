@@ -10,6 +10,8 @@ from loguru import logger
 from marketsim.market.fourheap import constants
 from marketsim.market.fourheap.order_queue import OrderQueue
 from marketsim.market.price import Price
+from marketsim.utils.distributed_ids import MarketChildIds
+from marketsim.utils.id_generator import id_generator
 
 if TYPE_CHECKING:
     from marketsim.market.fourheap import MatchedOrder, Order
@@ -25,9 +27,20 @@ class FourHeap:
         self,
         plus_one: bool = False,
         market_id: int | None = None,
+        child_ids: MarketChildIds | None = None,
     ):
         self.plus_one = plus_one
         self.market_id = market_id
+        # Ownership is the logical market, never the agent or calling worker.
+        self.child_ids = (
+            child_ids
+            if child_ids is not None
+            else id_generator.child_ids_for(market_id)
+            if market_id is not None
+            else None  # legacy standalone FourHeap fixtures
+        )
+        if self.child_ids is not None and self.child_ids.market_id != market_id:
+            raise ValueError("Child order allocator belongs to another market")
         self.logger = logger.bind(market_id=market_id)
 
         self.buy_matched = OrderQueue(is_max_heap=False, is_matched=True, logger=self.logger)
@@ -38,6 +51,9 @@ class FourHeap:
         self.heaps = [self.buy_matched, self.buy_unmatched, self.sell_matched, self.sell_unmatched]
         self.agent_id_map = defaultdict(list)
         self.order_audit_callback = None
+        self.execution_audit_callback = None
+        self.current_arrival_seq: int | None = None
+        self.current_trading_phase = "continuous"
 
         self.midprices = defaultdict(Price)  # [] # AK: well, it should be tied to the time slots
 
@@ -46,6 +62,19 @@ class FourHeap:
     ) -> None:
         if self.order_audit_callback is not None:
             self.order_audit_callback(event, order, reason, tick)
+
+    def _notify_execution_audit(
+        self, arriving: Order, resting: Order, price, quantity: int
+    ) -> None:
+        if self.execution_audit_callback is not None:
+            self.execution_audit_callback(
+                arriving,
+                resting,
+                price,
+                quantity,
+                self.current_arrival_seq,
+                self.current_trading_phase,
+            )
 
     def handle_new_order(self, order: Order) -> None:
         self.logger.debug("handle_new_order order_id={}", order.order_id)
@@ -86,13 +115,17 @@ class FourHeap:
             # the current object becomes the executed quantity;
             # the returned object contains the remainder.
             if order.quantity > executed_quantity:
-                remaining_order = order.copy_and_decrease(executed_quantity)
+                remaining_order = order.copy_and_decrease(
+                    executed_quantity, child_ids=self.child_ids
+                )
                 self._notify_order_audit("remainder", remaining_order)
             else:
                 remaining_order = None
 
             if to_match.quantity > executed_quantity:
-                excess_order = to_match.copy_and_decrease(executed_quantity)
+                excess_order = to_match.copy_and_decrease(
+                    executed_quantity, child_ids=self.child_ids
+                )
                 self._notify_order_audit("remainder", excess_order)
                 counter_unmatched.add_order(excess_order)
 
@@ -108,6 +141,9 @@ class FourHeap:
                 executed_mode="waited",
                 matched_with=order.order_id,
             )
+            # One immutable exchange execution, not two participant-side records.
+            # The legacy two-leg market_trades persistence is unchanged.
+            self._notify_execution_audit(order, to_match, executed_price, executed_quantity)
 
             if remaining_order is None:
                 break
@@ -131,11 +167,11 @@ class FourHeap:
                 unmatched.add_order(replaced)
             elif replaced_quantity > q_order:
                 matched.add_order(order, executed_mode="replaced2")
-                matched_s = replaced.copy_and_decrease(q_order)
+                matched_s = replaced.copy_and_decrease(q_order, child_ids=self.child_ids)
                 matched.add_order(matched_s, executed_mode="replaced3")
                 unmatched.add_order(replaced)
             elif replaced_quantity < q_order:
-                new_order = order.copy_and_decrease(replaced_quantity)
+                new_order = order.copy_and_decrease(replaced_quantity, child_ids=self.child_ids)
                 matched.add_order(order, executed_mode="replaced4")
                 unmatched.add_order(replaced)
                 self.insert(new_order)
@@ -149,6 +185,7 @@ class FourHeap:
                 f"market_id={self.market_id}"
             )
         self.logger.debug(f"fourheap.insert {order}, trading_phase: {trading_phase}")
+        self.current_trading_phase = trading_phase
         if trading_phase == "continuous":
             self.agent_id_map[order.agent_id].append(order.order_id)
             if order.order_type == constants.SELL:

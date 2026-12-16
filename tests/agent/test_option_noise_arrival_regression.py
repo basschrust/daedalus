@@ -8,6 +8,7 @@ from marketsim.agent import noise_agent as noise_module
 from marketsim.agent.noise_agent import NoiseAgent
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.price import Price
+from marketsim.utils.distributed_ids import OwnedOrderIds
 
 
 class Book:
@@ -48,6 +49,7 @@ class NoiseFixture:
         self.markets = {7: market}
         self.group = "noise_wide"
         self.agent_id = 1
+        self.next_order_id = OwnedOrderIds(owner_id=self.agent_id).next_root
         self.validity_period = 20
         self.current_day = 0
         self.sim_time = 40
@@ -77,12 +79,12 @@ class NoiseFixture:
 def _stub_random(monkeypatch, first=0.0, second=0.0):
     seen = []
 
-    def draw(_agent):
+    def draw(_agent, **kwargs):
         seen.append(1)
         return first if len(seen) == 1 else second
 
     monkeypatch.setattr(noise_module, "random_value", draw)
-    monkeypatch.setattr(noise_module, "choice", lambda _agent, choices: BUY)
+    monkeypatch.setattr(noise_module, "choice", lambda _agent, choices, **kwargs: BUY)
     monkeypatch.setattr(noise_module, "normal", lambda _agent, **kwargs: 0.0)
     return seen
 

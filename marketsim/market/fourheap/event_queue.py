@@ -1,36 +1,172 @@
-"""Order-arrival scheduling with isolated, reproducible queue randomization.
+"""Insertion-invariant, tick-isolated order scheduling with an explicit close barrier.
 
-Production queues are assigned a scenario/market/day seed by Simulator.sod()
-after Security.sod() creates them, before order processing starts. An unseeded
-standalone queue uses a deterministic placeholder rather than global RNG state
-or OS entropy; pass rand_seed explicitly for distinct standalone streams.
+The simulator already collects agent actions before it calls market.step(). The
+queue atomically seals a tick before handing its batch to matching. Distributed
+orchestrators must await all expected producer completions BEFORE sealing; a
+late submission for a sealed tick is an error, never silently deferred.
 """
 
 from __future__ import annotations
 
-import random
+import hashlib
 from collections import defaultdict
+from threading import Lock
 from typing import TYPE_CHECKING, List
+
+from marketsim.utils.seed import counter_rng, philox_rng
 
 if TYPE_CHECKING:
     from marketsim.market.fourheap.order import Order
 
 
+class _TrackedRandom:
+    """Legacy queue.rand API backed entirely by Philox, not Mersenne Twister.
+
+    This is a seed/state compatibility facade. Order priorities use addressed
+    Philox counters, so calling random() here does not affect a tick.
+    """
+
+    def __init__(self, seed: int = 0) -> None:
+        self.seed(seed)
+
+    def seed(self, a: int | None = None, version: int = 2) -> None:
+        del version  # signature compatible with random.Random.seed
+        self.seed_value = 0 if a is None else int(a)
+        self._rng = philox_rng(self.seed_value)
+
+    def random(self) -> float:
+        return float(self._rng.random())
+
+    def getstate(self) -> tuple:
+        state = self._rng.bit_generator.state
+        return (
+            self.seed_value,
+            tuple(int(v) for v in state["state"]["counter"]),
+            tuple(int(v) for v in state["state"]["key"]),
+            tuple(int(v) for v in state["buffer"]),
+            int(state["buffer_pos"]),
+            int(state["has_uint32"]),
+            int(state["uinteger"]),
+        )
+
+
 class EventQueue:
     def __init__(self, rand_seed: int | None = None):
-        # Never consume or depend on the process-global random generator.
-        # Simulator.sod() supplies the derived market/day seed before trading.
-        self.rand = random.Random(0 if rand_seed is None else rand_seed)
+        # Simulator.sod() sets an independent market/day seed on this object.
+        self.rand = _TrackedRandom(0 if rand_seed is None else rand_seed)
         self.scheduled_activities = defaultdict(list)
+        self._closed_through = -1
+        self._lock = Lock()
+        # Smallest useful checkpoint/debug record: just the most recent batch.
+        self.last_batch: dict | None = None
 
     def schedule_activity(self, order: Order):
-        t = order.time
-        self.scheduled_activities[t].append(order)
+        tick = int(order.time)
+        with self._lock:
+            if tick <= self._closed_through:
+                raise RuntimeError(
+                    f"Cannot submit order {getattr(order, 'order_id', None)} "
+                    f"for sealed tick {tick}; last sealed tick={self._closed_through}"
+                )
+            self.scheduled_activities[tick].append(order)
+
+    def seal_tick(self, current_time: int) -> None:
+        """Declare that all producers have finished submitting for this tick.
+
+        The caller must enforce the producer-completion barrier. This is a local
+        atomic close, *not* an interprocess coordination primitive.
+        """
+        with self._lock:
+            self._closed_through = max(self._closed_through, current_time)
 
     def step(self) -> List[Order]:
-        raise
+        raise NotImplementedError
+
+    @staticmethod
+    def _canonical_order_key(order: Order) -> tuple:
+        """Stable ordering independent of concurrent queue append timing."""
+        valid_until = getattr(order, "valid_until", None)
+        parent_id = getattr(order, "parent_id", None)
+        return (
+            int(getattr(order, "day", 0)),
+            int(order.time),
+            int(getattr(order, "agent_id", -1)),
+            int(getattr(order, "asset_id", -1)),
+            int(getattr(order, "order_type", 0)),
+            getattr(order, "price", 0),
+            int(getattr(order, "quantity", 0)),
+            -1 if valid_until is None else int(valid_until),
+            -1 if parent_id is None else int(parent_id),
+            int(getattr(order, "order_id", getattr(order, "number", 0))),
+        )
+
+    def _tick_seed(self, current_time: int) -> int:
+        # Its base is already derived from simulation seed, logical market and
+        # day by Simulator.sod(). Never use hash(), clock, process or RNG state.
+        payload = (f"daedalus-event-tick-v1|{self.rand.seed_value}|{current_time}").encode("utf-8")
+        return int.from_bytes(hashlib.sha256(payload).digest()[:16], "big")
+
+    @staticmethod
+    def _order_identity(order: Order) -> int:
+        # The number fallback supports existing lightweight queue test fixtures.
+        # Production orders carry a globally unique, signed-BIGINT order_id.
+        return int(getattr(order, "order_id", getattr(order, "number", None)))
+
+    @staticmethod
+    def _order_priority(tick_seed: int, order_id: int) -> int:
+        """Address an order directly, without consuming a shared random stream."""
+        rng = counter_rng(tick_seed, "event_queue_priority", "order", order_id)
+        return int(rng.bit_generator.random_raw())
 
     def get_activities(self, current_time: int) -> list[Order]:
-        activities = self.scheduled_activities.pop(current_time, [])
-        self.rand.shuffle(activities)
+        # Atomic seal and removal: no producer can append after the batch opens.
+        with self._lock:
+            self._closed_through = max(self._closed_through, current_time)
+            activities = self.scheduled_activities.pop(current_time, [])
+
+        activities.sort(key=self._canonical_order_key)
+        canonical_ids = tuple(self._order_identity(order) for order in activities)
+        tick_seed = self._tick_seed(current_time)
+
+        def priority_key(order: Order) -> tuple[int, int]:
+            order_id = self._order_identity(order)
+            return self._order_priority(tick_seed, order_id), order_id
+
+        # Inserting/removing any other order leaves these keys unchanged.
+        # The unique order ID provides a deterministic tie-break on collision.
+        activities.sort(key=priority_key)
+        for seq_num, order in enumerate(activities, start=1):
+            # This sequence is the actual post-priority processing position.
+            # Order.copy_and_decrease() passes it to partial-fill remainders.
+            order.seq_num = seq_num
+        self.last_batch = {
+            "tick": current_time,
+            "seed": tick_seed,
+            "canonical_ids": canonical_ids,
+            "shuffled_ids": tuple(self._order_identity(order) for order in activities),
+        }
         return activities
+
+    def debug_snapshot(self) -> dict:
+        """Portable snapshot sufficient to inspect/reconstruct the last batch."""
+        return dict(self.last_batch) if self.last_batch is not None else {}
+
+    def __getstate__(self) -> dict:
+        with self._lock:
+            state = self.__dict__.copy()
+            state["scheduled_activities"] = defaultdict(
+                list,
+                {tick: list(orders) for tick, orders in self.scheduled_activities.items()},
+            )
+        state.pop("_lock", None)
+        # Persist the seed explicitly for independently keyed per-tick streams.
+        # The Philox state is serialized by its NumPy Generator.
+        state["_saved_base_seed"] = self.rand.seed_value
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        base_seed = state.pop("_saved_base_seed", None)
+        self.__dict__.update(state)
+        if base_seed is not None:
+            self.rand.seed_value = base_seed
+        self._lock = Lock()

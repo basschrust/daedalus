@@ -261,13 +261,13 @@ class NoiseAgent(Agent):
                     raise ValueError("Invalid volume activity multiplier bounds")
                 activity *= min(upper, max(lower, factor**sensitivity))
             activity = min(1.0, max(0.0, activity))
-            if random_value(self) >= activity:
+            if random_value(self, purpose="activity", asset_id=asset_id) >= activity:
                 continue
 
             if self.withdraw_old:
                 market.withdraw_all(agent_id=self.agent_id)
 
-            side = choice(self, [BUY, SELL])
+            side = choice(self, [BUY, SELL], purpose="order_side", asset_id=asset_id)
 
             if market.instrument_class == "option" and option_flow:
                 # One native contract per arrival, irrespective of how much
@@ -317,7 +317,14 @@ class NoiseAgent(Agent):
                     if expected_orders <= 0:
                         continue
                     quantity = min(
-                        int(poisson(self, budget / expected_orders)),
+                        int(
+                            poisson(
+                                self,
+                                budget / expected_orders,
+                                purpose="order_quantity",
+                                asset_id=asset_id,
+                            )
+                        ),
                         remaining,
                         self.q_max,
                     )
@@ -383,7 +390,10 @@ class NoiseAgent(Agent):
                     )
                     if "future_max_order_contracts" not in self.future_explicit_limits:
                         max_order = max(max_order, math.ceil(3 * mean_contracts))
-                quantity = min(int(poisson(self, mean_contracts)), max_order)
+                quantity = min(
+                    int(poisson(self, mean_contracts, purpose="order_quantity", asset_id=asset_id)),
+                    max_order,
+                )
                 position = int(self.futures_position.get(asset_id, 0))
                 max_position = int(self.configuration["future_max_position_contracts"])
                 if (
@@ -453,7 +463,15 @@ class NoiseAgent(Agent):
                 asset_id,
                 fallback=float(self.mean_spread),
             )
-            raw_offset = float(normal(self, loc=0.0, scale=max(0.0, offset_std)))
+            raw_offset = float(
+                normal(
+                    self,
+                    loc=0.0,
+                    scale=max(0.0, offset_std),
+                    purpose="price_offset",
+                    asset_id=asset_id,
+                )
+            )
             if market.instrument_class == "stock" and offset_std > 0:
                 # Evaluate the entire proposed order at the actual filled inventory.
                 # Inventory aversion is monotone, while the persistent private
@@ -471,7 +489,10 @@ class NoiseAgent(Agent):
             max_offset = reference * max_deviation
             offset = max(-max_offset, min(max_offset, raw_offset))
             price = reference + offset
-            if option_flow and random_value(self) < 0.65:
+            if (
+                option_flow
+                and random_value(self, purpose="option_liquidity_take", asset_id=asset_id) < 0.65
+            ):
                 # Take resting option liquidity at most 15% away from model value;
                 # don't force matching at arbitrary prices, including stale marks.
                 opposing = best_ask if side == BUY else best_bid
@@ -486,7 +507,7 @@ class NoiseAgent(Agent):
                 and self.future_historical_volume.get(asset_id) is not None
                 and offset_std > 0
                 and "future_lam_multiplier" not in self.future_explicit_limits
-                and random_value(self)
+                and random_value(self, purpose="future_liquidity_take", asset_id=asset_id)
                 < (
                     _FRONT_FUTURE_TAKE_PROBABILITY
                     if future_liquidity_tier == 0
@@ -515,6 +536,7 @@ class NoiseAgent(Agent):
                 continue
 
             order = Order(
+                order_id=self.next_order_id(),
                 price=order_price,
                 quantity=quantity,
                 agent_id=self.agent_id,

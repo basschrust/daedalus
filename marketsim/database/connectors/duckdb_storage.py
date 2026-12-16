@@ -6,6 +6,12 @@ from typing import TYPE_CHECKING
 import duckdb
 import pandas as pd
 
+from marketsim.database.order_flow_check_schema import (
+    CHECK_SPECS,
+    columns as check_columns,
+    status_view_sql,
+    validate_checks,
+)
 from marketsim.database.queries.execution_volumes import EXECUTION_VOLUME_SQL
 from marketsim.database.queries.group_flows import (
     EOD_GROUP_FLOW_INSERT_SQL,
@@ -79,6 +85,22 @@ class Repository:
             position INTEGER, delta DOUBLE, delta_equivalent DOUBLE,
             multiplier DOUBLE
         )""")
+
+        # Typed reconciliation facts, grouped by the check they represent.
+        # Each table has both a fast surrogate PK and a natural uniqueness key.
+        for table, spec in CHECK_SPECS.items():
+            sequence = f"seq_{table}"
+            self.connection.execute(f"CREATE SEQUENCE IF NOT EXISTS {sequence} START 1")
+            typed = ", ".join(
+                f"{name} {sql_type}" for name, sql_type in check_columns(table).items()
+            )
+            unique = ", ".join(spec["key"])
+            self.connection.execute(
+                f"CREATE TABLE IF NOT EXISTS {table} ("
+                f"id BIGINT PRIMARY KEY DEFAULT nextval('{sequence}'), "
+                f"{typed}, UNIQUE ({unique}))"
+            )
+        self.connection.execute(f"CREATE OR REPLACE VIEW v_eod_chk_status AS {status_view_sql()}")
 
         self.connection.execute("""CREATE TABLE IF NOT EXISTS eod_instrument_liquidity (
             day INTEGER, asset_id INTEGER, instrument_class VARCHAR,
@@ -371,17 +393,44 @@ class Repository:
                         quantity INTEGER,
                         agent_id INTEGER,
                         time INTEGER,
-                        order_id INTEGER,
+                        order_id BIGINT,
                         asset_id INTEGER,
                         executed_price DOUBLE,
                         executed_mode STRING,
-                        parent_id INTEGER,
-                        matched_with INTEGER,
+                        parent_id BIGINT,
+                        root_order_id BIGINT,
+                        seq_num INTEGER,
+                        matched_with BIGINT,
                         valid_until INTEGER,
                         status STRING,
                         cancel_reason STRING,
                         cancel_time INTEGER,
                         executed_quantity INTEGER,
+                    )
+                """)
+
+        # Canonical match: exactly one row per execution, independent of
+        # the two participant legs still stored in market_trades.
+        self.connection.execute("""
+                    CREATE SEQUENCE IF NOT EXISTS market_execution_id_seq START 1
+                """)
+        self.connection.execute("""
+                    CREATE TABLE IF NOT EXISTS market_executions (
+                        execution_id BIGINT PRIMARY KEY DEFAULT nextval('market_execution_id_seq'),
+                        day INTEGER NOT NULL,
+                        time_tick INTEGER NOT NULL,
+                        event_seq BIGINT NOT NULL,
+                        arrival_seq BIGINT,
+                        asset_id INTEGER NOT NULL,
+                        price DOUBLE NOT NULL,
+                        quantity BIGINT NOT NULL,
+                        buy_order_id BIGINT NOT NULL,
+                        sell_order_id BIGINT NOT NULL,
+                        buy_agent_id BIGINT NOT NULL,
+                        sell_agent_id BIGINT NOT NULL,
+                        aggressor_side VARCHAR NOT NULL CHECK (aggressor_side IN ('BUY', 'SELL')),
+                        trading_phase VARCHAR NOT NULL,
+                        UNIQUE (asset_id, day, event_seq)
                     )
                 """)
 
@@ -391,17 +440,39 @@ class Repository:
                         day INTEGER,
                         asset_id INTEGER,
                         agent_id INTEGER,
-                        matched_with INTEGER,
+                        matched_with BIGINT,
                         executed_mode STRING,
                         executed_time INTEGER,
                         executed_price DOUBLE,
-                        order_id INTEGER,
+                        order_id BIGINT,
                         order_side INTEGER,
                         executed_volume INTEGER,
                         cash DOUBLE,
                         phase STRING,
                     )
                 """)
+
+        # Existing run databases may still have 32-bit order columns. Widen them
+        # before any child IDs (>2**62) are persisted. Preserve prior rows.
+        for table, names in (
+            ("market_orders", ("order_id", "parent_id", "matched_with")),
+            ("market_trades", ("order_id", "matched_with")),
+        ):
+            schema = {
+                row[1].lower(): row[2].upper()
+                for row in self.connection.execute(f"PRAGMA table_info('{table}')").fetchall()
+            }
+            for name in names:
+                if schema.get(name) != "BIGINT":
+                    self.connection.execute(
+                        f"ALTER TABLE {table} ALTER COLUMN {name} SET DATA TYPE BIGINT"
+                    )
+        order_columns = {
+            row[1].lower()
+            for row in self.connection.execute("PRAGMA table_info('market_orders')").fetchall()
+        }
+        if "seq_num" not in order_columns:
+            self.connection.execute("ALTER TABLE market_orders ADD COLUMN seq_num INTEGER")
 
         self.connection.execute("""
                 CREATE TABLE IF NOT EXISTS market_option_expiration (
@@ -737,10 +808,20 @@ class Repository:
         self.connection.unregister("eod_prices_df")
 
     def save_orders(self, orders_df: pd.DataFrame) -> None:
-        # with duckdb.connect(self.localdb) as conn:
+        # Legacy callers may supply pre-sequence audit rows. Preserve the new
+        # schema while treating their unrecorded queue position as SQL NULL.
+        if "seq_num" not in orders_df.columns:
+            orders_df = orders_df.assign(
+                seq_num=pd.Series(pd.NA, index=orders_df.index, dtype="Int64")
+            )
         self.connection.register("orders_df", orders_df)
         self.connection.execute("""
-            INSERT INTO market_orders
+            INSERT INTO market_orders (
+                day, price, order_type, quantity, agent_id, time, order_id,
+                asset_id, executed_price, executed_mode, parent_id,
+                root_order_id, seq_num, matched_with, valid_until, status,
+                cancel_reason, cancel_time, executed_quantity
+            )
             SELECT  day,
                     price,
                     order_type,
@@ -752,6 +833,8 @@ class Repository:
                     executed_price,
                     executed_mode,
                     parent_id,
+                    root_order_id,
+                    seq_num,
                     matched_with,
                     valid_until,
                     status,
@@ -761,6 +844,96 @@ class Repository:
             FROM orders_df
         """)
         self.connection.unregister("orders_df")
+
+    def save_order_flow_checks(self, checks: dict[str, list[dict]]) -> None:
+        """Insert typed facts without registering frames on a busy DuckDB connection."""
+        validate_checks(checks)
+        cursor = self.connection.cursor()
+        try:
+            for table, records in checks.items():
+                if not records:
+                    continue
+                names = tuple(check_columns(table))
+                fields = ", ".join(names)
+                if len(records) < 50:
+                    placeholders = ", ".join("?" for _ in names)
+                    sql = f"INSERT INTO {table} ({fields}) VALUES ({placeholders})"
+                    cursor.executemany(sql, [tuple(row[c] for c in names) for row in records])
+                    continue
+
+                # The order/tick facts can contain thousands of records. A
+                # DataFrame + INSERT SELECT executes as a bulk DuckDB operation
+                # instead of one INSERT per row. Use this *cursor* rather than
+                # the shared connection: other EoD queries may leave results
+                # pending on the shared connection.
+                frame = pd.DataFrame.from_records(records, columns=names)
+                temporary_name = "_eod_check_batch"
+                cursor.register(temporary_name, frame)
+                try:
+                    cursor.execute(
+                        f"INSERT INTO {table} ({fields}) SELECT {fields} FROM {temporary_name}"
+                    )
+                    # Consume the command result before unregistering the frame.
+                    cursor.fetchall()
+                finally:
+                    cursor.unregister(temporary_name)
+        finally:
+            cursor.close()
+
+    def execution_id_metrics(self, *, day: int, asset_id: int, expected_count: int) -> dict:
+        """Return independently verified database-generated ID metrics."""
+        cursor = self.connection.cursor()
+        try:
+            stored, distinct_ids, null_ids = cursor.execute(
+                """SELECT COUNT(*), COUNT(DISTINCT execution_id),
+                          COUNT(*) FILTER (WHERE execution_id IS NULL)
+                   FROM market_executions WHERE day = ? AND asset_id = ?""",
+                [day, asset_id],
+            ).fetchall()[0]
+        finally:
+            cursor.close()
+        return {
+            "day": day,
+            "asset_id": asset_id,
+            "expected": expected_count,
+            "stored": stored,
+            "distinct_ids": distinct_ids,
+            "null_ids": null_ids,
+            "duplicate_ids": stored - distinct_ids - null_ids,
+            "count_diff": stored - expected_count,
+            "passed": stored == distinct_ids == expected_count and null_ids == 0,
+        }
+
+    def verify_execution_ids(
+        self, *, day: int, asset_id: int, expected_count: int
+    ) -> tuple[bool, str]:
+        # Retained for compatibility with the earlier repository tests.
+        row = self.execution_id_metrics(day=day, asset_id=asset_id, expected_count=expected_count)
+        return row["passed"], (
+            f"stored={row['stored']}, distinct_ids={row['distinct_ids']}, "
+            f"expected={row['expected']}, null_ids={row['null_ids']}"
+        )
+
+    def save_executions(self, executions_df: pd.DataFrame) -> None:
+        """Write one canonical row per execution; empty sessions are valid."""
+        if executions_df.empty:
+            return
+        self.connection.register("executions_df", executions_df)
+        try:
+            self.connection.execute("""
+                INSERT INTO market_executions (
+                    day, time_tick, event_seq, arrival_seq,
+                    asset_id, price, quantity, buy_order_id, sell_order_id,
+                    buy_agent_id, sell_agent_id, aggressor_side, trading_phase
+                )
+                SELECT
+                    day, time_tick, event_seq, arrival_seq,
+                    asset_id, price, quantity, buy_order_id, sell_order_id,
+                    buy_agent_id, sell_agent_id, aggressor_side, trading_phase
+                FROM executions_df
+            """)
+        finally:
+            self.connection.unregister("executions_df")
 
     def save_trades(self, trades_df: pd.DataFrame) -> None:
         # matched_orders aka trades

@@ -85,12 +85,12 @@ def _save_random_state(simulator=None) -> dict[str, Any]:
     # Production random streams and IDs live in the pickled Simulator graph.
     # Only legacy standalone fixtures require process-global state snapshots.
     if simulator is not None and hasattr(simulator, "id_generator"):
-        return {"simulator_next_id": simulator.id_generator.peek_next_id()}
+        return {"simulator_ids": simulator.id_generator.snapshot()}
 
     rng: dict[str, Any] = {
         "python": random.getstate(),
         "numpy_legacy": np.random.get_state(),
-        "next_id": id_generator.peek_next_id(),
+        "ids": id_generator.snapshot(),
     }
     if "torch" in sys.modules:
         import torch
@@ -103,8 +103,8 @@ def _save_random_state(simulator=None) -> dict[str, Any]:
 
 def _restore_random_state(rng: dict[str, Any], simulator=None) -> None:
     if simulator is not None and hasattr(simulator, "id_generator"):
-        expected = rng.get("simulator_next_id")
-        if expected is None or simulator.id_generator.peek_next_id() != int(expected):
+        expected = rng.get("simulator_ids")
+        if expected is None or simulator.id_generator.snapshot() != expected:
             raise CheckpointError("Simulator ID allocator disagrees with checkpoint")
         return  # Do not modify another simulation's global RNG or IDs.
     if "torch_cpu" in rng:
@@ -117,7 +117,7 @@ def _restore_random_state(rng: dict[str, Any], simulator=None) -> None:
             torch.cuda.set_rng_state_all(rng["torch_cuda"])
     random.setstate(rng["python"])
     np.random.set_state(rng["numpy_legacy"])
-    id_generator.restore_next_id(int(rng["next_id"]))
+    id_generator.restore_snapshot(rng["ids"])
 
 
 def _all_markets(simulator: DailyCalibratedSimulator) -> list[Any]:

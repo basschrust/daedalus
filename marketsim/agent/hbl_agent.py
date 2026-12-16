@@ -833,7 +833,7 @@ class HBLAgent(Agent):
         """
         try:
             for asset_id, market in self.markets.items():
-                side = choice(self, [BUY, SELL])  # TODO: why random?
+                side = choice(self, [BUY, SELL], purpose="order_side", asset_id=asset_id)
                 # TODO: estimate = self.estimate_fundamental(current_time=current_time) # AK: last trade?
                 estimate = market.last_traded_price
                 spread = self.shade[1] - self.shade[0]
@@ -854,6 +854,7 @@ class HBLAgent(Agent):
                     # TODO: add some special class for volume management?
                     quantity = max(int(self.q_max / 10), 1)
                     order = Order(
+                        order_id=self.next_order_id(),
                         price=Price(opt_price),
                         quantity=quantity,  # TODO: AK well, let's make it bigger to make some profits (Poisson?)
                         agent_id=self.agent_id,
@@ -868,7 +869,10 @@ class HBLAgent(Agent):
                 else:
                     # ZI Agent # AK - if there is not enough trades to fill the L memory then behavior the same as ZI
                     # AK - but we have changed their behavior already - so let's reuse, and rely on last traded price
-                    valuation_offset = spread * random_value(self) + self.shade[0]
+                    valuation_offset = (
+                        spread * random_value(self, purpose="price_offset", asset_id=asset_id)
+                        + self.shade[0]
+                    )
                     if side == BUY:
                         price = estimate + Price(
                             self.pv.value_for_exchange(self.position, BUY) - valuation_offset
@@ -879,6 +883,7 @@ class HBLAgent(Agent):
                         )
 
                     order = Order(
+                        order_id=self.next_order_id(),
                         price=Price(price),
                         quantity=1,
                         agent_id=self.agent_id,

@@ -8,6 +8,7 @@ import numpy as np
 from marketsim.agent.noise_agent import NoiseAgent
 from marketsim.agent.option_market_maker_zoh import OptionMMZOHAgent
 from marketsim.market.fourheap.constants import BUY
+from marketsim.utils.distributed_ids import OwnedOrderIds
 
 
 class Book:
@@ -61,6 +62,7 @@ def noise_stub(market, daily):
         sim_time=40,
         group="noise_wide",
         agent_id=8,
+        next_order_id=OwnedOrderIds(owner_id=8).next_root,
         current_day=0,
         position={7: 0},
         withdraw_old=False,
@@ -118,6 +120,7 @@ def test_option_mm_concentrates_thin_book_and_derives_spread_from_option_risk():
     mm = SimpleNamespace(
         option_markets={7: market},
         agent_id=11,
+        next_order_id=OwnedOrderIds(owner_id=11).next_root,
         logger=logger,
         current_day=0,
         configuration={

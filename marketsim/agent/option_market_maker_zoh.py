@@ -263,6 +263,7 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
                     if price_bid > 0 and buy_volume > 0:
                         orders.append(
                             Order(
+                                order_id=self.next_order_id(),
                                 price=price_bid,
                                 quantity=buy_volume,  # 7,#1, # we ćould raise the quantity in each ladder step...
                                 agent_id=self.agent_id,
@@ -275,6 +276,7 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
                     if sell_volume > 0:
                         orders.append(
                             Order(
+                                order_id=self.next_order_id(),
                                 price=Price(st + (k + 1) * self.xi),
                                 quantity=sell_volume,  # 7,#1,
                                 agent_id=self.agent_id,
@@ -423,6 +425,7 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
         if adjustment == 0:
             return
         order = Order(
+            order_id=self.next_order_id(),
             price=market.last_traded_price,
             quantity=abs(adjustment),
             agent_id=self.agent_id,
