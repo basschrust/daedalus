@@ -9,8 +9,8 @@ from unittest.mock import Mock
 import pytest
 from loguru import logger
 
+from marketsim.agent.helpers.rng import logical_tick, run_agent_action
 from marketsim.agent.option_market_maker_zoh import OptionMMZOHAgent
-from marketsim.agent.rng import logical_tick, run_agent_action
 from marketsim.market.fourheap.event_queue import EventQueue
 from marketsim.market.fourheap.exchange_events import CancelAllOrders
 from marketsim.market.fourheap.order import Order

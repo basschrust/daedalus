@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from marketsim.agent.rng import (
+from marketsim.agent.helpers.rng import (
     choice,
     current_logical_time,
     logical_tick,

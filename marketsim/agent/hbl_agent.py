@@ -10,7 +10,7 @@ import numpy as np
 import scipy as sp
 
 from marketsim.agent.agent import Agent
-from marketsim.agent.rng import choice, random_value
+from marketsim.agent.helpers.rng import choice, random_value
 from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
@@ -905,20 +905,8 @@ class HBLAgent(Agent):
                         f"HBL opt_price, opt_price_est_surplus: {opt_price}, {opt_price_est_surplus}"
                     )
 
-                    # TODO: add some special class for volume management?
+                    price = opt_price
                     quantity = max(int(self.q_max / 10), 1)
-                    order = Order(
-                        order_id=self.next_order_id(),
-                        price=Price(opt_price),
-                        quantity=quantity,  # TODO: AK well, let's make it bigger to make some profits (Poisson?)
-                        agent_id=self.agent_id,
-                        day=self.current_day,
-                        time=current_time,
-                        order_type=1 if side == BUY else -1,
-                        asset_id=asset_id,
-                    )
-                    # return [order]
-                    market.add_orders([order])
 
                 else:
                     # ZI Agent # AK - if there is not enough trades to fill the L memory then behavior the same as ZI
@@ -942,17 +930,32 @@ class HBLAgent(Agent):
                             + valuation_offset
                         )
 
-                    order = Order(
-                        order_id=self.next_order_id(),
-                        price=Price(price),
-                        quantity=1,
-                        agent_id=self.agent_id,
-                        day=self.current_day,
-                        time=current_time,
-                        order_type=1 if side == BUY else -1,
-                        asset_id=asset_id,
+                    quantity = 1
+
+                # A private valuation can imply that no positive limit price
+                # is acceptable. Do not invent a minimum-price order. Validate
+                # the rounded price before allocating an ID or submitting it.
+                price = Price(price)
+                if price <= 0:
+                    self.logger.debug(
+                        "Skipping non-positive HBL quote: asset_id={}, side={}, price={}",
+                        asset_id,
+                        side,
+                        price,
                     )
-                    market.add_orders([order])
+                    continue
+
+                order = Order(
+                    order_id=self.next_order_id(),
+                    price=price,
+                    quantity=quantity,
+                    agent_id=self.agent_id,
+                    day=self.current_day,
+                    time=current_time,
+                    order_type=1 if side == BUY else -1,
+                    asset_id=asset_id,
+                )
+                market.add_orders([order])
         except TypeError:
             self.logger.exception("TypeError in HBLAgent")
             self.logger.info("TypeError in HBLAgent catched!")

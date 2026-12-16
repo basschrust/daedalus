@@ -22,8 +22,8 @@ from marketsim.agent import (
     WashTradingAgent,
     ZIAgentNotInformed,
 )
+from marketsim.agent.helpers.rng import logical_tick, run_agent_action
 from marketsim.agent.regime_trader import RegimeTraderAgent
-from marketsim.agent.rng import logical_tick, run_agent_action
 from marketsim.agent.washtrading import WashTradingPool
 from marketsim.analysis.report import MarketRealismReport
 from marketsim.database.market_fingerprint import market_outcome_fingerprints

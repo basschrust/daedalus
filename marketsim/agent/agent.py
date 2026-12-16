@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pandas as pd
 
-from marketsim.agent.rng import poisson
-from marketsim.agent.stock_volume_calibration import calibrated_mean_order_size
+from marketsim.agent.helpers.rng import poisson
+from marketsim.agent.helpers.stock_volume_calibration import calibrated_mean_order_size
 from marketsim.database.agent_execution_activity import load_agent_daily_trade_value
 from marketsim.loggers.basic import setup_agent_logger
 from marketsim.market import FXRateProvider

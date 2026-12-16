@@ -1,7 +1,7 @@
 from unittest.mock import patch
 
+from marketsim.agent.helpers.rng import run_agent_action
 from marketsim.agent.option_market_maker_zoh import OptionMMZOHAgent
-from marketsim.agent.rng import run_agent_action
 
 
 def test_option_mm_handles_empty_order_book(

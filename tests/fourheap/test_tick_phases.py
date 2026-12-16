@@ -8,8 +8,8 @@ from unittest.mock import Mock
 import pytest
 
 from marketsim.agent.hbl_agent import HBLAgent
+from marketsim.agent.helpers.rng import logical_tick
 from marketsim.agent.regime_trader import RegimeTraderAgent
-from marketsim.agent.rng import logical_tick
 from marketsim.market.fourheap.event_queue import EventQueue
 from marketsim.market.fourheap.order import Order
 from marketsim.market.instruments.security import Security

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from marketsim.agent.rng import choice, logical_tick, normal, poisson, random_value
+from marketsim.agent.helpers.rng import choice, logical_tick, normal, poisson, random_value
 from marketsim.market.private_values.private_values import PrivateValues
 from marketsim.utils.seed import LogicalTimeStreams, derive_seed
 

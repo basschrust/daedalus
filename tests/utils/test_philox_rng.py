@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from marketsim.agent.rng import choice, normal, poisson, random_value
+from marketsim.agent.helpers.rng import choice, normal, poisson, random_value
 from marketsim.market.fourheap.event_queue import EventQueue
 from marketsim.market.fundamental_return_regime import FundamentalReturnRegime
 from marketsim.market.volume_regime import VolumeRegime

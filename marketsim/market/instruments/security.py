@@ -232,7 +232,7 @@ class Security(ABC):
         TickContext.require_owner(agent_id, tick=current_time)
         if self.status != "active" or not self.is_tradable:
             return
-        from marketsim.agent.rng import current_logical_time
+        from marketsim.agent.helpers.rng import current_logical_time
 
         address = current_logical_time()
         if address is not None:

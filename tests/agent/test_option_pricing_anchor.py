@@ -3,8 +3,8 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from marketsim.agent.helpers.rng import run_agent_action
 from marketsim.agent.noise_agent import NoiseAgent
-from marketsim.agent.rng import run_agent_action
 from marketsim.market import Price
 from marketsim.market.fourheap.exchange_events import CancelAllOrders
 from marketsim.market.fourheap.order import Order

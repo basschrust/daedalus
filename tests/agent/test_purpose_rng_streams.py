@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from marketsim.agent.rng import choice, normal, poisson, random_value
+from marketsim.agent.helpers.rng import choice, normal, poisson, random_value
 from marketsim.utils.seed import PurposeStreams, derive_seed, philox_rng
 
 

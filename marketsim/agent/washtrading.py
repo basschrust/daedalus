@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np  # noqa: F401 - legacy test patch target
 
 from marketsim.agent.agent import Agent
-from marketsim.agent.rng import choice, poisson, random_value
+from marketsim.agent.helpers.rng import choice, poisson, random_value
 from marketsim.market import FXRateProvider, Price
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order

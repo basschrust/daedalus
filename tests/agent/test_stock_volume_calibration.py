@@ -1,7 +1,7 @@
 import pandas as pd
 import pytest
 
-from marketsim.agent.stock_volume_calibration import calibrated_mean_order_size
+from marketsim.agent.helpers.stock_volume_calibration import calibrated_mean_order_size
 
 
 def sizing(volumes, **kwargs):

@@ -9,7 +9,7 @@ import numpy as np  # noqa: F401 - legacy test patch target
 import pandas as pd
 
 from marketsim.agent.agent import Agent
-from marketsim.agent.rng import poisson, random_value
+from marketsim.agent.helpers.rng import poisson, random_value
 from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order

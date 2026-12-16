@@ -7,8 +7,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from marketsim.agent.helpers.option_liquidity import option_otm_distance, otm_penalty
+from marketsim.agent.helpers.rng import run_agent_action
 from marketsim.agent.noise_agent import NoiseAgent
-from marketsim.agent.rng import run_agent_action
 from marketsim.market import Price
 
 
