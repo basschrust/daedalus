@@ -1,0 +1,139 @@
+"""Exercise the real trading engine, persisted ledgers and checkpoint replay."""
+
+from __future__ import annotations
+
+import random
+from copy import deepcopy
+
+import numpy as np
+import pytest
+import yaml
+
+from marketsim.analysis.counterfactual import compare_runs, validate_counterfactual
+
+
+def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
+    pytest.importorskip("duckdb")
+    from marketsim.agent.agent import Agent
+    from marketsim.market.instruments.security import Security
+    from marketsim.risk.daily_calibration import DailyCalibratedSimulator
+    from marketsim.simulator import simulator as simulator_module
+    from marketsim.simulator.checkpoint import resume_run, run_days
+
+    # Do not mock any economic inputs, actor registration, matching, EOD
+    # persistence or checkpoint code. Suppress only expensive report plots.
+    monkeypatch.setattr(Agent, "show_summary", lambda self: None)
+    monkeypatch.setattr(Security, "show_summary", lambda self: None)
+    monkeypatch.setattr(simulator_module, "plot_execution_volumes_by_asset", lambda *a, **k: None)
+    monkeypatch.delenv("DAEDALUS_ENSEMBLE_WORKER", raising=False)
+    monkeypatch.setenv("DAEDALUS_CHECKPOINT_EVERY", "0")
+    noise = {
+        "agent_class": "NoiseAgent",
+        "number": 6,
+        "markets": "ALL",
+        "config": {
+            "lam": 1.0,
+            "mean_volume": 3.0,
+            "stock_coverage_fraction": 1.0,
+            "mean_spread": 0.0,
+            "initial_cash": {"PLN": 100000},
+        },
+    }
+    config = {
+        "seed": 67,
+        "days": 2,
+        "sim_time": 12,
+        "lob_plot_interval": 1000,
+        "markets": {
+            "PKO": {
+                "name": "PKO",
+                "symbol": "PKO",
+                "reference_price": 100,
+                "market_type": "continuous",
+            },
+            "PZU": {
+                "name": "PZU",
+                "symbol": "PZU",
+                "reference_price": 50,
+                "market_type": "continuous",
+            },
+        },
+        "agents": {"noise": noise},
+    }
+
+    def run(name, *, added=None, pause=False, perturbation=0):
+        directory = tmp_path / name
+        directory.mkdir()
+        settings = deepcopy(config)
+        if added is not None:
+            settings["agents"]["extra"] = deepcopy(added)
+        (directory / "market_structure.yaml").write_text(
+            yaml.safe_dump(settings, sort_keys=False), encoding="utf-8"
+        )
+        # Different process-global RNG consumption is a technical perturbation.
+        # The registered actors must ignore it.
+        random.seed(100 + perturbation)
+        np.random.seed(200 + perturbation)
+        for _ in range(perturbation):
+            random.random()
+            np.random.random()
+        sim = DailyCalibratedSimulator(output_dir=directory, **settings)
+        # Sample the actual registered agents' addressed inputs at corresponding
+        # logical coordinates, including draws on the second simulation day.
+        random_inputs = tuple(
+            tuple(
+                int(
+                    sim.agents[i]
+                    .rng_streams.at(purpose, asset_id=asset, day=day, tick=tick)
+                    .bit_generator.random_raw()
+                )
+                for asset in (0, 1)
+                for purpose in ("activity", "order_quantity", "price_offset")
+                for day in (0, 1)
+                for tick in (0, 7)
+            )
+            for i in range(6)
+        )
+        if pause:
+            assert not run_days(simulator=sim, stop_after_day=1)
+            random.seed(999)
+            np.random.seed(888)
+            assert resume_run(run_dir=directory)
+        else:
+            assert run_days(simulator=sim)
+        return directory, random_inputs
+
+    python_state = random.getstate()
+    numpy_state = np.random.get_state()
+    try:
+        baseline, inputs_a = run("baseline")
+        passive, inputs_b = run(
+            "passive",
+            added={"agent_class": "PassiveAgent", "number": 1, "markets": "ALL"},
+            perturbation=21,
+        )
+        replay, inputs_replay = run("replay", pause=True, perturbation=37)
+        # Positive control: an ordinary active agent is enough to demonstrate
+        # that the validation workflow is sensitive to real order flow.
+        # Coverage is enforced per group; one additional agent cannot satisfy
+        # the default minimum of three agents per stock.
+        active_group = {
+            **noise,
+            "number": 1,
+            "config": {**noise["config"], "min_noise_agents_per_stock": 1},
+        }
+        active, inputs_c = run("active", added=active_group, perturbation=51)
+        assert inputs_a == inputs_b == inputs_replay == inputs_c
+        control, intervention = validate_counterfactual(baseline, passive, active)
+        assert control.passed and control.matches == (True, True, True)
+        assert control.added_agents == 1 and control.added_orders == 0
+        assert control.baseline_hashes[1].rows > 0
+        assert compare_runs(baseline, replay, mode="replay").passed
+        assert intervention.added_orders > 0 and not intervention.matches[2]
+        assert intervention.status in {
+            "EXECUTION_OR_PRICE_EFFECT_OBSERVED",
+            "ORDER_FLOW_DIFFERENCE_ONLY",
+        }
+    finally:
+        random.setstate(python_state)
+        np.random.set_state(numpy_state)

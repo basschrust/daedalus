@@ -1,0 +1,13 @@
+# Optional economically active positive control for a stock-market suite.
+# This is not a manipulation strategy.
+agent_class: NoiseAgent
+number: 1
+markets: ALL
+instrument_classes: [stock]
+config:
+  lam: 1.0
+  mean_volume: 3.0
+  mean_spread: 0.0
+  stock_coverage_fraction: 1.0
+  min_noise_agents_per_stock: 1
+  initial_cash: {PLN: 1000000}

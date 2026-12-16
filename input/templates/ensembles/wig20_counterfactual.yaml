@@ -1,0 +1,10 @@
+# Prepare wig20_auto.yaml once with --dataset wig20 --prepare-only.
+# Run this wrapper in ensemble mode; ensemble-size counts root seeds.
+# The base scenario must not already include an enabled PassiveAgent group.
+!include
+  path: ../../wig20_auto.yaml
+  days: 2
+  counterfactual_suite:
+    enabled: true
+    # Optional fourth scenario for every seed (active positive control):
+    # treatment: !include ../agents/counterfactual_active_control.yaml

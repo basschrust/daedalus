@@ -24,6 +24,13 @@ from pathlib import Path
 
 import yaml
 
+from marketsim.ensemble.counterfactual_suite import (
+    REPORT_NAME,
+    suite_from_scenario,
+    suite_pairs,
+    validate_suite,
+)
+
 MAX_SEED = 2**32 - 1
 
 # A running worker writes a carriage-return progress bar to worker_console.log.
@@ -186,10 +193,10 @@ def prepare_members(
     count: int,
     base_seed: int,
 ) -> tuple[Path, list[dict]]:
-    """Freeze a validated scenario, changing only the root seed per member.
+    """Freeze independent members, or paired counterfactual roles per seed.
 
     Saved member YAMLs remain directly runnable by run.simulation_main.
-    Other than the seed, every member receives the identical resolved config.
+    Ordinary ensembles vary only the seed; suites append control groups.
     """
     if type(count) is not int or count < 1:
         raise ValueError("ensemble-size must be a positive integer")
@@ -202,9 +209,15 @@ def prepare_members(
     if not isinstance(scenario.get("markets"), dict) or not scenario["markets"]:
         raise ValueError("An ensemble needs a prepared, nonempty market configuration")
 
+    suite = suite_from_scenario(scenario)
+    roles = suite.roles if suite is not None else (None,)
+    if suite is not None and count * len(roles) > 999999:
+        raise ValueError("Counterfactual suite exceeds the member namespace")
+
     # Verify inputs before creating output folders; never fetch or regenerate in workers.
     prepared = copy.deepcopy(scenario)
     prepared.pop("output_dir", None)
+    prepared.pop("counterfactual_suite", None)
     history = prepared.get("historical_prices") or {}
     original_history = None
     if history.get("enabled", False):
@@ -227,16 +240,21 @@ def prepare_members(
 
         members: list[dict] = []
         for index in range(count):
-            member_id = f"member_{index + 1:06d}"
             seed = base_seed + index
-            yaml_path = source / f"{member_id}.yaml"
-            member_config = copy.deepcopy(prepared)
-            member_config["seed"] = seed
-            yaml_path.write_text(yaml.safe_dump(member_config, sort_keys=False), encoding="utf-8")
-            target = output / member_id
-            target.mkdir(exist_ok=False)
-            members.append(
-                {
+            for role in roles:
+                member_id = f"member_{len(members) + 1:06d}"
+                yaml_path = source / f"{member_id}.yaml"
+                if suite is None:
+                    member_config = copy.deepcopy(prepared)
+                    member_config["seed"] = seed
+                else:
+                    member_config = suite.config_for(prepared, role=role, seed=seed)
+                yaml_path.write_text(
+                    yaml.safe_dump(member_config, sort_keys=False), encoding="utf-8"
+                )
+                target = output / member_id
+                target.mkdir(exist_ok=False)
+                member = {
                     "member": member_id,
                     "seed": seed,
                     "config": str(yaml_path.relative_to(root / "input")).replace("\\", "/"),
@@ -244,7 +262,11 @@ def prepare_members(
                     "run_dir": str(target.resolve()),
                     "status": "pending",
                 }
-            )
+                if suite is not None:
+                    member.update(role=role, pair_index=index)
+                    if role == "replay":
+                        member["pause_after_day"] = suite.pause_after_day
+                members.append(member)
 
         _write_json(
             output / "manifest.json",
@@ -253,9 +275,14 @@ def prepare_members(
                 "source_root": str(root.resolve()),
                 "historical_sha256": shared_hash,
                 "created_utc": datetime.now(timezone.utc).isoformat(),
-                "seed_policy": "base_seed + zero_based_member_index",
+                "seed_policy": (
+                    "base_seed + zero_based_pair_index"
+                    if suite is not None
+                    else "base_seed + zero_based_member_index"
+                ),
                 "base_seed": base_seed,
                 "members": members,
+                **({"counterfactual_suite": suite.manifest(count)} if suite is not None else {}),
             },
         )
         return output, members
@@ -284,6 +311,11 @@ def _execute_member(*, root: Path, member: dict, python: str) -> tuple[str, int]
             member["run_dir"],
             "--recover-checkpoint",
         ]
+    # The replay crosses a real EOD checkpoint in a new interpreter.
+    # Recovery of an already-paused member uses the existing resume path above.
+    pause = member.get("pause_after_day") if not member.get("_resume_from_checkpoint") else None
+    if pause is not None:
+        command.extend(["--stop-after-day", str(pause)])
     environment = os.environ.copy()
     environment["DAEDALUS_ENSEMBLE_WORKER"] = "1"
     environment["DAEDALUS_CHECKPOINT_EVERY"] = str(member.get("_checkpoint_every", 10))
@@ -310,14 +342,36 @@ def _execute_member(*, root: Path, member: dict, python: str) -> tuple[str, int]
                 stderr=subprocess.STDOUT,
                 check=False,
             )
+            code = result.returncode
+            if code == 0 and pause is not None:
+                pointer = _checkpoint_pointer(Path(member["run_dir"]))
+                if (
+                    not pointer
+                    or pointer.get("status") != "paused"
+                    or pointer.get("next_day") != pause
+                ):
+                    log.write("\nReplay failed: expected the planned paused EOD checkpoint.\n")
+                    code = 126
+                else:
+                    log.write(f"\n--- Counterfactual replay: resuming after EoD {pause} ---\n")
+                    log.flush()
+                    result = subprocess.run(
+                        [python, "-m", "run.simulation_main", "--continue", member["run_dir"]],
+                        cwd=root,
+                        env=environment,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        check=False,
+                    )
+                    code = result.returncode
         _write_json(
             Path(member["run_dir"]) / "worker_timing.json",
             {
                 "wall_seconds": round(time.monotonic() - process_started, 6),
-                "exit_code": result.returncode,
+                "exit_code": code,
             },
         )
-        return member["member"], result.returncode
+        return member["member"], code
     except OSError as exc:
         log_path.write_text(f"Worker could not start: {exc}\n", encoding="utf-8")
         return member["member"], 127
@@ -349,16 +403,22 @@ def run_ensemble(
         raise ValueError("workers must be a positive integer")
     if type(size) is not int or size < 1:
         raise ValueError("ensemble-size must be a positive integer")
-    if workers > size:
-        raise ValueError("workers cannot exceed ensemble-size")
-
     root = Path(root).resolve()
     scenario = load_config(config_file)
+    suite = suite_from_scenario(scenario)
+    role_count = len(suite.roles) if suite is not None else 1
+    if workers > size * role_count:
+        raise ValueError(
+            "workers cannot exceed ensemble member count"
+            if suite is not None
+            else "workers cannot exceed ensemble-size"
+        )
     # Inputs are validated in the orchestrator and never regenerated in workers.
     load_historical_prices(scenario, root / "input")
     load_simulation_dates(scenario)
     seed = scenario.get("seed", 67) if base_seed is None else base_seed
     output, members = prepare_members(root=root, scenario=scenario, count=size, base_seed=seed)
+    total_members = len(members)
     manifest_path = output / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["workers"] = workers
@@ -379,8 +439,9 @@ def run_ensemble(
     }
     started = time.monotonic()
     print(
-        f"Ensemble {output.name}: {size} members, {workers} worker process(es), "
-        f"seeds {seed}..{seed + size - 1}",
+        f"Ensemble {output.name}: {total_members} members, {workers} worker process(es), "
+        f"seeds {seed}..{seed + size - 1}"
+        + (f" ({size} counterfactual seed groups)" if suite is not None else ""),
         flush=True,
     )
     print(f"Progress updates every 5 seconds; worker details: {output}", flush=True)
@@ -447,12 +508,23 @@ def run_ensemble(
         _display_progress(
             output=output, members=members, tracks=tracks, started=started, final=True
         )
+    suite_status = _finish_suite(output, manifest)
     if failures:
         raise RuntimeError(
-            f"Ensemble {output.name}: {len(failures)}/{size} members failed. "
+            f"Ensemble {output.name}: {len(failures)}/{total_members} members failed. "
             f"Inspect {output / 'manifest.json'} and member worker_console.log files."
         )
+    if suite_status not in (None, "PASS"):
+        raise RuntimeError(f"Counterfactual suite {suite_status}: {output / REPORT_NAME}")
     return output
+
+
+def _finish_suite(output: Path, manifest: dict) -> str | None:
+    status = validate_suite(output, manifest)
+    if status is not None:
+        manifest["counterfactual_validation"] = {"status": status, "report": REPORT_NAME}
+        _write_json(output / "manifest.json", manifest)
+    return status
 
 
 def _public_member(member: dict) -> dict:
@@ -547,6 +619,7 @@ def _validate_recovery(root: Path, output: Path, manifest: dict) -> list[dict]:
     """Check every frozen YAML and source snapshot before modifying any run."""
     if not isinstance(manifest.get("members"), list) or not manifest["members"]:
         raise ValueError("Manifest has no ensemble members")
+    suite_pairs(manifest)
     expected_source = (root / "input" / "ensembles" / output.name).resolve()
     historical = expected_source / "historical_ohlcv.csv"
     expected_hash = manifest.get("historical_sha256")
@@ -572,6 +645,8 @@ def _validate_recovery(root: Path, output: Path, manifest: dict) -> list[dict]:
         loaded = yaml.safe_load(config.read_text(encoding="utf-8"))
         if loaded["seed"] != member["seed"]:
             raise ValueError(f"Frozen seed disagrees with manifest: {name}")
+        if member.get("role") == "replay" and not 0 < member["pause_after_day"] < loaded["days"]:
+            raise ValueError(f"Invalid replay pause boundary: {name}")
     return members
 
 
@@ -639,10 +714,16 @@ def resume_ensemble(
     manifest["workers"] = workers
     manifest["checkpoint_every"] = interval
     manifest["members"] = [_public_member(m) for m in members]
+    if todo and "counterfactual_suite" in manifest:
+        manifest.pop("counterfactual_validation", None)
+        (output / REPORT_NAME).unlink(missing_ok=True)
     _write_json(path, manifest)
     if not todo:
         _write_timing_summary(output, members)
         print(f"Ensemble {output.name}: all {len(members)} members already complete.", flush=True)
+        suite_status = _finish_suite(output, manifest)
+        if suite_status not in (None, "PASS"):
+            raise RuntimeError(f"Counterfactual suite {suite_status}: {output / REPORT_NAME}")
         return output
     tracks = {
         m["member"]: _WorkerProgress(
@@ -705,8 +786,11 @@ def resume_ensemble(
                     print()
                 print(f"Recovered {name}: {member['status']} (exit={code})", flush=True)
     _display_progress(output=output, members=todo, tracks=tracks, started=started, final=True)
+    suite_status = _finish_suite(output, manifest)
     if failures:
         raise RuntimeError(
             f"Ensemble recovery: {len(failures)} member(s) failed: {', '.join(failures)}"
         )
+    if suite_status not in (None, "PASS"):
+        raise RuntimeError(f"Counterfactual suite {suite_status}: {output / REPORT_NAME}")
     return output
