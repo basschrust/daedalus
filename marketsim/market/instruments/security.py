@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from abc import ABC
 from collections import defaultdict
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from itertools import accumulate
@@ -14,6 +15,12 @@ import pandas as pd
 from marketsim.loggers.basic import setup_market_logger
 from marketsim.market.fourheap import FourHeap
 from marketsim.market.fourheap.event_queue import EventQueue
+from marketsim.market.fourheap.exchange_events import (
+    COMMAND_TYPES,
+    Command,
+    CommandResult,
+    apply_command,
+)
 from marketsim.market.historical_volume import historical_volume
 from marketsim.market.price import Price
 from marketsim.plot.candle import plot_candlestick
@@ -85,6 +92,7 @@ class Security(ABC):
         self._submitted_order_records = {}
         self._executions = []
         self._order_arrivals = []
+        self._exchange_command_results: list[CommandResult] = []
         self._exchange_event_seq = 0
         self._arrival_seq = 0
         self._execution_seq = 0
@@ -396,27 +404,61 @@ class Security(ABC):
                 record["status"] = "UNMATCHED"
         return rows
 
+    def _register_order_submission(self, order: Order) -> None:
+        """Record an accepted submission, including a replacement at arrival."""
+        # Preserve the pre-match quantity, even when the exchange later splits
+        # the mutable order. A replacement has its own new root and snapshot.
+        record = self._order_record(order)
+        self.submitted_orders.append(record)
+        if not hasattr(self, "_submitted_order_records"):
+            self._submitted_order_records = {}  # isolated legacy test fixtures
+        self._submitted_order_records[order.order_id] = record
+        if order.order_type == 1:
+            self.orders_by_agent_type[self.agents[order.agent_id].group]["count_buy"] += 1
+            self.orders_by_agent_type[self.agents[order.agent_id].group]["volume_buy"] += (
+                order.quantity
+            )
+        elif order.order_type == -1:
+            self.orders_by_agent_type[self.agents[order.agent_id].group]["count_sell"] += 1
+            self.orders_by_agent_type[self.agents[order.agent_id].group]["volume_sell"] += (
+                order.quantity
+            )
+
     def add_orders(self, orders: list[Order]) -> None:
         for order in orders:
             # Validate/seal before recording: no phantom submissions on rejection.
             self.event_queue.schedule_activity(order)
-            # The record is mutable only for the queue position assigned later;
-            # the submitted quantity remains the original pre-match value.
-            record = self._order_record(order)
-            self.submitted_orders.append(record)
-            if not hasattr(self, "_submitted_order_records"):
-                self._submitted_order_records = {}  # isolated legacy test fixtures
-            self._submitted_order_records[order.order_id] = record
-            if order.order_type == 1:
-                self.orders_by_agent_type[self.agents[order.agent_id].group]["count_buy"] += 1
-                self.orders_by_agent_type[self.agents[order.agent_id].group]["volume_buy"] += (
-                    order.quantity
-                )
-            elif order.order_type == -1:
-                self.orders_by_agent_type[self.agents[order.agent_id].group]["count_sell"] += 1
-                self.orders_by_agent_type[self.agents[order.agent_id].group]["volume_sell"] += (
-                    order.quantity
-                )
+            Security._register_order_submission(self, order)
+
+    def submit_command(self, command: Command) -> None:
+        """Enqueue a cancellation/modification without touching the live LOB.
+
+        time denotes the exchange arrival tick, within the current session.
+        Legacy immediate withdrawals are unchanged until the agent migration.
+        """
+        if not isinstance(command, COMMAND_TYPES):
+            raise TypeError("Unsupported exchange command")
+        if (command.asset_id, command.day) != (self.asset_id, self.current_day):
+            raise ValueError("Exchange command belongs to another market or day")
+        if self.status != "active" or not self.is_tradable:
+            raise ValueError("Cannot submit command to a non-tradable market")
+        self.event_queue.schedule_command(command)
+
+    def _execute_exchange_command(
+        self, command: Command, *, current_time: int, batch_seq: int
+    ) -> Order | None:
+        result, replacement = apply_command(self, command, tick=current_time)
+        self._exchange_event_seq += 1
+        result = replace(result, event_seq=self._exchange_event_seq)
+        if not hasattr(self, "_exchange_command_results"):
+            self._exchange_command_results = []
+        self._exchange_command_results.append(result)
+        if replacement is not None:
+            # The sealed inbox must not be re-opened. Register the new root and
+            # let the existing arrival/matching loop insert it immediately.
+            replacement.seq_num = batch_seq
+            self._register_order_submission(replacement)
+        return replacement
 
     def cancel_outdated_orders(self, current_time: int | None = None):
         if current_time is None:
@@ -471,6 +513,8 @@ class Security(ABC):
         records = getattr(self, "_submitted_order_records", None)
         if records is not None:
             for order in orders:
+                if isinstance(order, COMMAND_TYPES):
+                    continue
                 record = records.get(order.order_id)
                 if record is not None:
                     record["seq_num"] = order.seq_num
@@ -495,7 +539,13 @@ class Security(ABC):
         self.logger.info(f"The LOB buy orders: {self.order_book.buy_unmatched.heap}")
         self.logger.info(f"The LOB sell orders: {self.order_book.sell_unmatched.heap}")
 
-        for order in orders:
+        for batch_seq, order in enumerate(orders, start=1):
+            if isinstance(order, COMMAND_TYPES):
+                order = self._execute_exchange_command(
+                    order, current_time=current_time, batch_seq=batch_seq
+                )
+                if order is None:
+                    continue
             if order.quantity <= 0:
                 continue
             if order.executed_price is not None or order.matched_with is not None:
@@ -963,6 +1013,7 @@ class Security(ABC):
             self._submitted_order_records = {}
             self._executions = []
             self._order_arrivals = []
+            self._exchange_command_results = []
             self._exchange_event_seq = 0
             self._arrival_seq = 0
             self._execution_seq = 0
