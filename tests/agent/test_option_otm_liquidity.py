@@ -8,6 +8,7 @@ import pytest
 
 from marketsim.agent.helpers.option_liquidity import option_otm_distance, otm_penalty
 from marketsim.agent.noise_agent import NoiseAgent
+from marketsim.agent.rng import run_agent_action
 from marketsim.market import Price
 
 
@@ -121,14 +122,17 @@ def test_maker_quotes_wider_and_smaller_for_far_otm(agent_option_mm) -> None:
     market.add_orders = MagicMock()
 
     market.strike = Price(100)
-    maker.take_action(current_time=0)
+    run_agent_action(maker, day=maker.current_day, tick=0)
     atm_orders = market.add_orders.call_args.args[0]
     atm_bid = max(float(o.price) for o in atm_orders if o.order_type == 1)
     atm_ask = min(float(o.price) for o in atm_orders if o.order_type == -1)
     atm_qty = max(o.quantity for o in atm_orders)
 
+    # Quotes are mocked, but the withdrawal is a real exchange instruction.
+    # Drain the first decision batch and use a distinct logical tick.
+    market.event_queue.get_activities(current_time=0)
     market.strike = Price(125)
-    maker.take_action(current_time=0)
+    run_agent_action(maker, day=maker.current_day, tick=1)
     otm_orders = market.add_orders.call_args.args[0]
     otm_bid = max((float(o.price) for o in otm_orders if o.order_type == 1), default=0.0)
     otm_ask = min(float(o.price) for o in otm_orders if o.order_type == -1)

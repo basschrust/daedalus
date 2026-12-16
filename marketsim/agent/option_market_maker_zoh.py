@@ -11,6 +11,7 @@ from marketsim.agent.helpers.mm_instrument_limits import InstrumentLimitMixin, h
 from marketsim.agent.helpers.option_liquidity import option_otm_distance, otm_penalty
 from marketsim.market import FXRateProvider, Price, Security
 from marketsim.market.fourheap.constants import BUY, SELL
+from marketsim.market.fourheap.exchange_events import CancelAllOrders, OwnOrderObservation
 from marketsim.market.fourheap.order import Order
 from marketsim.market.valuation_libs.BlackScholes import BSCall, BSPut
 
@@ -351,57 +352,43 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
         self.logger.info(f"Position: {self.position}")
         self.logger.info(f"Greeks aggregated: {self.greeks_agg}")
 
-    def _pending_hedge_orders(self, market: Security, current_time: int) -> list[Order]:
-        """Own unfilled orders, both waiting in the book and awaiting this tick."""
-        pending: dict[int, Order] = {}
-        book = market.order_book
-        if book is not None:
-            for queue in (book.buy_unmatched, book.sell_unmatched):
-                for order in queue.order_dict.values():
-                    if order.agent_id == self.agent_id and (
-                        order.valid_until is None or order.valid_until >= current_time
-                    ):
-                        pending[order.order_id] = order
+    def _pending_hedge_orders(
+        self, market: Security, current_time: int
+    ) -> tuple[OwnOrderObservation, ...]:
+        """Observe own outstanding orders, never the exchange's mutable inbox."""
+        return market.own_open_orders(agent_id=self.agent_id, current_time=current_time)
 
-        for tick, activities in market.event_queue.scheduled_activities.items():
-            if tick < current_time:
-                continue
-            for order in activities:
-                if order.agent_id == self.agent_id and (
-                    order.valid_until is None or order.valid_until >= current_time
-                ):
-                    pending[order.order_id] = order
-        return list(pending.values())
+    def _cancel_pending_hedges(
+        self,
+        market: Security,
+        current_time: int,
+        *,
+        pending: tuple[OwnOrderObservation, ...] | None = None,
+    ) -> bool:
+        """Request cancellation and wait for execution/settlement before replacing.
 
-    def _cancel_pending_hedges(self, market: Security, current_time: int | None = None) -> None:
-        """Cancel unfilled hedge orders, including orders not yet in the book."""
-        activities = market.event_queue.scheduled_activities
-        for tick, orders in list(activities.items()):
-            retained = [order for order in orders if order.agent_id != self.agent_id]
-            cancelled = [order for order in orders if order.agent_id == self.agent_id]
-            for order in cancelled:
-                if hasattr(market, "_record_order_audit"):
-                    market._record_order_audit(
-                        "cancelled", order, "STRATEGY_REPLACED", current_time
-                    )
-            if retained:
-                activities[tick] = retained
-            else:
-                activities.pop(tick, None)
-        if market.order_book is not None:
-            # Inspect the actual unmatched queues: a partially filled order
-            # can acquire a new order ID absent from FourHeap.agent_id_map.
-            for queue in (
-                market.order_book.buy_unmatched,
-                market.order_book.sell_unmatched,
-            ):
-                for order_id, order in list(queue.order_dict.items()):
-                    if order.agent_id == self.agent_id:
-                        if hasattr(market, "_record_order_audit"):
-                            market._record_order_audit(
-                                "cancelled", order, "STRATEGY_REPLACED", current_time
-                            )
-                        market.order_book.remove(order_id)
+        Requests can lose the race with a fill or a not-yet-arrived order.
+        The following decision re-observes live quantities and settled positions.
+        Inactive/expired markets cannot execute further commands.
+        """
+        if market.status != "active" or not market.is_tradable:
+            return False
+        if pending is None:
+            pending = self._pending_hedge_orders(market, current_time)
+        if not pending:
+            return False
+        market.submit_command(
+            CancelAllOrders(
+                agent_id=self.agent_id,
+                asset_id=market.asset_id,
+                day=market.current_day,
+                time=current_time,
+                request_id="hedge-replace",
+                root_order_ids=tuple(sorted({order.root_order_id for order in pending})),
+                reason="STRATEGY_REPLACED",
+            )
+        )
+        return True
 
     def _submit_hedge_adjustment(
         self, *, market: Security, desired: int, current_time: int
@@ -418,8 +405,10 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
             or pending_gross != abs(pending_signed)
             or abs(pending_signed) > abs(desired)
         ):
-            self._cancel_pending_hedges(market, current_time=current_time)
-            pending_signed = 0
+            self._cancel_pending_hedges(market, current_time=current_time, pending=pending)
+            # Do not assume success or submit an opposing hedge in this tick.
+            # The old order can fill before its cancellation arrives.
+            return
 
         adjustment = desired - pending_signed
         if adjustment == 0:
@@ -464,7 +453,7 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
             if not active:
                 for future in matching:
                     if future.order_book is not None:
-                        self._cancel_pending_hedges(future)
+                        self._cancel_pending_hedges(future, current_time=current_time)
                 if abs(delta) > 0.5:
                     self.logger.warning(
                         f"No active future for index {underlying.short_name}; "
@@ -475,9 +464,14 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
             # Prefer the earliest expiration; other futures positions still
             # contribute to the total delta exposure, including across rolls.
             selected = min(active, key=lambda f: (int(f.expiration), f.asset_id))
+            waiting_for_roll = False
             for future in matching:
                 if future.asset_id != selected.asset_id and future.order_book is not None:
-                    self._cancel_pending_hedges(future)
+                    if self._cancel_pending_hedges(future, current_time=current_time):
+                        waiting_for_roll = True
+            if waiting_for_roll:
+                # Avoid simultaneously filling an old-series and new-series hedge.
+                continue
             futures_delta = sum(
                 self.futures_position.get(future.asset_id, 0) * float(future.multiplier)
                 for future in matching

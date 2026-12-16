@@ -17,8 +17,10 @@ from marketsim.market.fourheap import FourHeap
 from marketsim.market.fourheap.event_queue import EventQueue
 from marketsim.market.fourheap.exchange_events import (
     COMMAND_TYPES,
+    CancelAllOrders,
     Command,
     CommandResult,
+    OwnOrderObservation,
     apply_command,
 )
 from marketsim.market.historical_volume import historical_volume
@@ -204,8 +206,67 @@ class Security(ABC):
     def get_final_fundamental(self) -> float:
         return self.fundamental.get_final_fundamental()
 
-    def withdraw_all(self, agent_id: int) -> None:
-        self.order_book.withdraw_all(agent_id=agent_id)
+    def withdraw_all(self, agent_id: int, *, current_time: int | None = None) -> None:
+        """Request withdrawal of old quotes; never mutate the LOB in a decision.
+
+        The arrival-time cutoff identifies orders resting before this tick.
+        Split remainders retain the original arrival tick. New same-tick quotes
+        therefore survive even if their submission precedes this withdrawal.
+        The production dispatcher supplies the logical clock; standalone callers
+        can pass the tick explicitly. The scope is not a cancellation-first rule.
+        """
+        if self.status != "active" or not self.is_tradable:
+            return
+        from marketsim.agent.rng import current_logical_time
+
+        address = current_logical_time()
+        if address is not None:
+            day, tick = address
+            if day != self.current_day or (current_time is not None and current_time != tick):
+                raise ValueError("Withdrawal does not match the current logical tick")
+            current_time = tick
+        if current_time is None:
+            raise RuntimeError("Withdrawal requires logical dispatch or explicit current_time")
+        self.submit_command(
+            CancelAllOrders(
+                agent_id=agent_id,
+                asset_id=self.asset_id,
+                day=self.current_day,
+                time=current_time,
+                request_id="withdraw-old-quotes",
+                resting_before_tick=current_time,
+            )
+        )
+
+    def own_open_orders(
+        self, *, agent_id: int, current_time: int
+    ) -> tuple[OwnOrderObservation, ...]:
+        """Owner-scoped snapshot of resting and not-yet-arrived orders.
+
+        This transitional observation API never exposes queue or LOB objects.
+        It does not claim to enforce caller authentication; a future market view
+        will bind the owner at the decision boundary.
+        """
+        if self.status != "active" or not self.is_tradable:
+            return ()
+        pending = {
+            order.order_id: order
+            for order in self.event_queue.own_pending_orders(
+                agent_id=agent_id, current_time=current_time
+            )
+        }
+        if self.order_book is not None:
+            for queue in (self.order_book.buy_unmatched, self.order_book.sell_unmatched):
+                for order in queue.order_dict.values():
+                    if (
+                        order.agent_id == agent_id
+                        and order.quantity > 0
+                        and (order.valid_until is None or order.valid_until >= current_time)
+                    ):
+                        pending[order.order_id] = OwnOrderObservation.from_order(
+                            order, awaiting_arrival=False
+                        )
+        return tuple(pending[order_id] for order_id in sorted(pending))
 
     def clear_market(self, current_time: int) -> list[MatchedOrder]:
         newly_matched_orders = self.order_book.market_clear(
@@ -434,7 +495,6 @@ class Security(ABC):
         """Enqueue a cancellation/modification without touching the live LOB.
 
         time denotes the exchange arrival tick, within the current session.
-        Legacy immediate withdrawals are unchanged until the agent migration.
         """
         if not isinstance(command, COMMAND_TYPES):
             raise TypeError("Unsupported exchange command")

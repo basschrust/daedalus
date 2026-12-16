@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 from marketsim.agent.option_market_maker_zoh import OptionMMZOHAgent
 from marketsim.database.connectors.snowflake_storage import TABLES
-from marketsim.market.fourheap import FourHeap
+from marketsim.market.fourheap import EventQueue, FourHeap
 from marketsim.market.fourheap.constants import BUY, SELL
+from marketsim.market.fourheap.exchange_events import apply_command
 from marketsim.market.fourheap.order import Order
 from marketsim.market.instruments.security import Security
 from marketsim.market.price import Price
@@ -145,20 +144,40 @@ def test_expiration_is_cancellation_with_actual_expiry_tick():
     assert row["executed_quantity"] == 0
 
 
-def test_pending_option_hedge_cancellation_is_recorded_without_book_arrival():
+def test_pending_option_hedge_cancellation_cannot_erase_unarrived_order():
     market = _market()
+    market.asset_id = 7
+    market.current_day = 0
+    market.status = "active"
+    market.is_tradable = True
     order = _order(BUY, 3)
+    order.time = 5
+    market.agents = {order.agent_id: object()}
     market.submitted_orders.append(market._order_record(order))
-    market.event_queue = SimpleNamespace(scheduled_activities={5: [order]})
+    market.event_queue = EventQueue(rand_seed=67)
+    market.event_queue.schedule_activity(order)
 
-    hedger = SimpleNamespace(agent_id=order.agent_id)
-    OptionMMZOHAgent._cancel_pending_hedges(hedger, market, current_time=2)
-
-    assert market.event_queue.scheduled_activities == {}
+    hedger = object.__new__(OptionMMZOHAgent)
+    hedger.agent_id = order.agent_id
+    assert hedger._cancel_pending_hedges(market, current_time=2)
+    assert market.event_queue.scheduled_activities[5] == [order]
+    (command,) = market.event_queue.get_activities(2)
+    result, replacement = apply_command(market, command, tick=2)
+    assert replacement is None and result.status == "NO_OP"
+    assert _rows(market)[order.order_id]["status"] == "UNMATCHED"
+    assert _rows(market)[order.order_id]["cancel_time"] is None
+    # The original reaches the venue later; only then can a new request cancel it.
+    (arriving,) = market.event_queue.get_activities(5)
+    market.order_book.insert(arriving)
+    assert hedger._cancel_pending_hedges(market, current_time=6)
+    assert market.order_book.buy_unmatched.contains(order.order_id)
+    (command,) = market.event_queue.get_activities(6)
+    result, _ = apply_command(market, command, tick=6)
+    assert result.status == "APPLIED"
     row = _rows(market)[order.order_id]
     assert row["status"] == "CANCELLED"
     assert row["cancel_reason"] == "STRATEGY_REPLACED"
-    assert row["cancel_time"] == 2
+    assert row["cancel_time"] == 6
 
 
 def test_snowflake_order_schema_contains_all_audit_fields():

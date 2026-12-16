@@ -14,7 +14,7 @@ from json import dumps
 from threading import Lock
 from typing import TYPE_CHECKING
 
-from marketsim.market.fourheap.exchange_events import COMMAND_TYPES, Command
+from marketsim.market.fourheap.exchange_events import COMMAND_TYPES, Command, OwnOrderObservation
 from marketsim.utils.seed import counter_rng, philox_rng
 
 if TYPE_CHECKING:
@@ -88,6 +88,26 @@ class EventQueue:
             if command.identity in bucket:
                 raise ValueError(f"Duplicate exchange command identity: {command.identity}")
             bucket[command.identity] = command
+
+    def own_pending_orders(
+        self, *, agent_id: int, current_time: int
+    ) -> tuple[OwnOrderObservation, ...]:
+        """Return detached observations of only the requesting owner's orders.
+
+        The caller must enforce the decision/execution barrier; the lock guards
+        the inbox, not concurrently mutated LOB orders. No queue references leak.
+        An unarrived instruction remains a potential exposure until the venue
+        processes it; never infer that it has been cancelled from its validity.
+        """
+        with self._lock:
+            observations = tuple(
+                OwnOrderObservation.from_order(order, awaiting_arrival=True)
+                for tick, orders in self.scheduled_activities.items()
+                if tick >= current_time
+                for order in orders
+                if order.agent_id == agent_id and order.quantity > 0
+            )
+        return tuple(sorted(observations, key=lambda order: order.order_id))
 
     def seal_tick(self, current_time: int) -> None:
         """Declare that all producers have finished submitting for this tick.

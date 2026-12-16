@@ -59,11 +59,56 @@ class CancelOrder(ExchangeCommand):
 
 @dataclass(frozen=True, kw_only=True)
 class CancelAllOrders(ExchangeCommand):
-    """Cancel every order of this agent resting at the time of arrival.
+    """Cancel owned resting orders, optionally restricted to a decision scope.
 
-    Does not cancel future/unarrived instructions in the exchange's inbox.
-    May cancel an order submitted earlier in the very same execution batch.
+    Without a scope, cancel every owned order resting at arrival, including
+    same-tick submissions. ``resting_before_tick`` protects new quotes from
+    a withdrawal of old quotes. ``root_order_ids`` targets explicitly known
+    orders (including their split descendants). Never cancel unarrived orders.
     """
+
+    resting_before_tick: int | None = None
+    root_order_ids: tuple[int, ...] | None = None
+    reason: str = "AGENT_WITHDRAWAL"
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        cutoff = self.resting_before_tick
+        if cutoff is not None and (type(cutoff) is not int or not 0 <= cutoff <= self.time):
+            raise ValueError("Withdrawal cutoff must be an integer no later than arrival")
+        if self.root_order_ids is not None:
+            if not isinstance(self.root_order_ids, tuple):
+                raise TypeError("Withdrawal root IDs must be an immutable tuple")
+            for value in self.root_order_ids:
+                _root_id(value)
+            object.__setattr__(self, "root_order_ids", tuple(sorted(set(self.root_order_ids))))
+        if self.reason not in {"AGENT_WITHDRAWAL", "STRATEGY_REPLACED"}:
+            raise ValueError("Unsupported withdrawal reason")
+
+
+@dataclass(frozen=True)
+class OwnOrderObservation:
+    """Detached immutable view of an agent's own outstanding instruction."""
+
+    order_id: int
+    root_order_id: int
+    order_type: int
+    quantity: int
+    time: int
+    valid_until: int | None
+    awaiting_arrival: bool
+
+    @classmethod
+    def from_order(cls, order: Order, *, awaiting_arrival: bool) -> OwnOrderObservation:
+        return cls(
+            order_id=order.order_id,
+            root_order_id=order.root_order_id,
+            order_type=order.order_type,
+            quantity=int(order.quantity),
+            time=order.time,
+            valid_until=order.valid_until,
+            awaiting_arrival=awaiting_arrival,
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -146,7 +191,18 @@ def apply_command(market, command: Command, *, tick: int) -> tuple[CommandResult
         if order.agent_id == command.agent_id
     ]
     if isinstance(command, CancelAllOrders):
-        selected = sorted(live, key=lambda order: order.order_id)
+        roots = None if command.root_order_ids is None else set(command.root_order_ids)
+        selected = sorted(
+            (
+                order
+                for order in live
+                if (roots is None or order.root_order_id in roots)
+                and (
+                    command.resting_before_tick is None or order.time < command.resting_before_tick
+                )
+            ),
+            key=lambda order: order.order_id,
+        )
         if not selected:
             return CommandResult(command, "NO_OP", "NO_LIVE_ORDERS"), None
         result = CommandResult(
@@ -157,7 +213,7 @@ def apply_command(market, command: Command, *, tick: int) -> tuple[CommandResult
             sum(order.quantity for order in selected),
         )
         for order in selected:
-            book.remove(order.order_id, reason="AGENT_WITHDRAWAL", tick=tick)
+            book.remove(order.order_id, reason=command.reason, tick=tick)
         return result, None
 
     # A partial fill creates a child ID. Resolve via the stable root ID.

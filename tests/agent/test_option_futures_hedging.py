@@ -1,17 +1,22 @@
 """Index-option futures hedging and outstanding hedge-order reconciliation."""
 
-from collections import defaultdict
 from decimal import Decimal
 from types import SimpleNamespace
 
 from marketsim.agent.option_market_maker_zoh import OptionMMZOHAgent
 from marketsim.market.fourheap.constants import BUY, SELL
+from marketsim.market.fourheap.event_queue import EventQueue
+from marketsim.market.fourheap.exchange_events import COMMAND_TYPES, apply_command
 from marketsim.market.fourheap.order import Order
+from marketsim.market.instruments.security import Security
 from marketsim.simulator import Simulator
 
 
 class Market:
-    """Small market double exposing the real agent's queue/book interface."""
+    """Small book double using real queue, observation and command APIs."""
+
+    own_open_orders = Security.own_open_orders
+    submit_command = Security.submit_command
 
     def __init__(
         self, asset_id, kind, *, underlying=None, multiplier=1, expiration=40, tradable=True
@@ -31,40 +36,38 @@ class Market:
             sell_unmatched=SimpleNamespace(order_dict={}),
         )
 
-        def remove(order_id):
+        def remove(order_id, **kwargs):
             for queue in (self.order_book.buy_unmatched, self.order_book.sell_unmatched):
                 if order_id in queue.order_dict:
                     del queue.order_dict[order_id]
                     self.cancellations += 1
 
         self.order_book.remove = remove
-        self.event_queue = SimpleNamespace(scheduled_activities=defaultdict(list))
+        self.event_queue = EventQueue(rand_seed=67)
+        self.agents = {45: SimpleNamespace(group="hedger")}
+        self.command_results = []
         self.cancellations = 0
         self.new_orders = []
 
     def add_orders(self, orders):
         self.new_orders.extend(orders)
         for order in orders:
-            self.event_queue.scheduled_activities[order.time].append(order)
+            self.event_queue.schedule_activity(order)
 
-    def withdraw_all(self, agent_id):
-        self.cancellations += 1
-        for queue in (self.order_book.buy_unmatched, self.order_book.sell_unmatched):
-            for order_id, order in list(queue.order_dict.items()):
-                if order.agent_id == agent_id:
-                    del queue.order_dict[order_id]
-
-    def rest_orders(self):
-        """Move scheduled orders into the unmatched book like a previous tick."""
-        for tick, orders in list(self.event_queue.scheduled_activities.items()):
-            for order in orders:
-                queue = (
-                    self.order_book.buy_unmatched
-                    if order.order_type == BUY
-                    else self.order_book.sell_unmatched
-                )
-                queue.order_dict[order.order_id] = order
-            del self.event_queue.scheduled_activities[tick]
+    def rest_orders(self, tick=1):
+        """Execute a batch without matching; race tests use the real FourHeap."""
+        for event in self.event_queue.get_activities(tick):
+            if isinstance(event, COMMAND_TYPES):
+                result, replacement = apply_command(self, event, tick=tick)
+                assert replacement is None
+                self.command_results.append(result)
+                continue
+            queue = (
+                self.order_book.buy_unmatched
+                if event.order_type == BUY
+                else self.order_book.sell_unmatched
+            )
+            queue.order_dict[event.order_id] = event
 
 
 def hedger(index_delta=100, *, near_expiration=10, day=0):
@@ -136,19 +139,29 @@ def test_filled_order_rebalances_without_duplicate_fill():
 def test_target_reversal_cancels_unfilled_sell_before_buy():
     agent, index, near, _, _ = hedger(100)
     agent.hedge(current_time=1)
+    near.rest_orders()
     agent.greeks_agg[index.asset_id]["delta"] = -100
-    agent.hedge(current_time=1)
+    agent.hedge(current_time=2)
+    assert not pending(near)
+    assert len(near.order_book.sell_unmatched.order_dict) == 1
+    assert near.cancellations == 0
+    near.rest_orders(2)
+    assert near.command_results[-1].cancelled_quantity == 5
+    agent.hedge(current_time=3)
     assert [(o.order_type, o.quantity) for o in pending(near)] == [(BUY, 5)]
-    assert near.cancellations >= 0
 
 
 def test_excessive_unfilled_order_is_replaced():
     agent, index, near, _, _ = hedger(100)
     agent.hedge(current_time=1)
+    near.rest_orders()
     agent.greeks_agg[index.asset_id]["delta"] = 40  # need only two contracts
-    agent.hedge(current_time=1)
+    agent.hedge(current_time=2)
+    assert not pending(near)
+    near.rest_orders(2)
+    assert near.command_results[-1].cancelled_quantity == 5
+    agent.hedge(current_time=3)
     assert [(o.order_type, o.quantity) for o in pending(near)] == [(SELL, 2)]
-    assert near.cancellations >= 0
 
 
 def test_opposing_pending_orders_replaced_instead_of_netted():
@@ -175,9 +188,13 @@ def test_opposing_pending_orders_replaced_instead_of_netted():
             ),
         ]
     )
-    agent.hedge(current_time=1)
+    near.rest_orders()
+    agent.hedge(current_time=2)
+    assert not pending(near)
+    near.rest_orders(2)
+    assert near.command_results[-1].cancelled_quantity == 11
+    agent.hedge(current_time=3)
     assert [(o.order_type, o.quantity) for o in pending(near)] == [(SELL, 5)]
-    assert near.cancellations >= 0
 
 
 def test_partially_filled_resting_remainder_is_actually_cancelled():
@@ -199,11 +216,17 @@ def test_partially_filled_resting_remainder_is_actually_cancelled():
     )
     near.order_book.sell_unmatched.order_dict.clear()
     near.order_book.sell_unmatched.order_dict[remainder.order_id] = remainder
+    agent.futures_position[near.asset_id] = -2  # two contracts already filled
     agent.greeks_agg[index.asset_id]["delta"] = -100
     agent.hedge(current_time=2)
+    assert remainder.order_id in near.order_book.sell_unmatched.order_dict
+    assert not pending(near)
+    near.rest_orders(2)
     assert not near.order_book.sell_unmatched.order_dict
-    assert [(o.order_type, o.quantity) for o in pending(near)] == [(BUY, 5)]
+    assert near.command_results[-1].cancelled_order_ids == (remainder.order_id,)
     assert near.cancellations == 1
+    agent.hedge(current_time=3)
+    assert [(o.order_type, o.quantity) for o in pending(near)] == [(BUY, 7)]
 
 
 def test_nearest_expiry_rolls_and_accounts_for_positions_on_other_series():
@@ -229,7 +252,12 @@ def test_older_series_open_orders_cancelled_when_hedging_moves_to_new_series():
             )
         ]
     )
-    agent.hedge(current_time=1)
+    near.rest_orders()
+    agent.hedge(current_time=2)
+    assert not pending(far)
+    assert len(near.order_book.sell_unmatched.order_dict) == 1
+    near.rest_orders(2)
+    agent.hedge(current_time=3)
     assert not pending(near)
     assert [(o.order_type, o.quantity) for o in pending(far)] == [(SELL, 5)]
 

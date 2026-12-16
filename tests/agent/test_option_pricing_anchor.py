@@ -4,7 +4,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from marketsim.agent.noise_agent import NoiseAgent
+from marketsim.agent.rng import run_agent_action
 from marketsim.market import Price
+from marketsim.market.fourheap.exchange_events import CancelAllOrders
+from marketsim.market.fourheap.order import Order
 from marketsim.market.instruments.option import Option
 from marketsim.market.instruments.security import Security
 
@@ -81,8 +84,14 @@ def test_zero_history_option_mm_submits_real_orders(option, repository, monkeypa
     option.sod()
     monkeypatch.setattr(maker, "calculate_greeks", lambda: None)
     monkeypatch.setattr(maker, "hedge", lambda *, current_time: None)
-    maker.take_action(current_time=0)
-    orders = option.event_queue.get_activities(current_time=0)
+    run_agent_action(maker, day=maker.current_day, tick=0)
+    events = option.event_queue.get_activities(current_time=0)
+    orders = [event for event in events if isinstance(event, Order)]
+    withdrawals = [event for event in events if isinstance(event, CancelAllOrders)]
+    assert len(events) == len(orders) + len(withdrawals)
+    assert len(withdrawals) == 1
+    assert withdrawals[0].agent_id == maker.agent_id
+    assert withdrawals[0].resting_before_tick == 0
     assert {order.order_type for order in orders} == {1, -1}
     assert all(order.quantity == 2 for order in orders)
     assert all(order.agent_id == maker.agent_id for order in orders)
