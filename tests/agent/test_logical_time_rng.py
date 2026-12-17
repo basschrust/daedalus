@@ -220,11 +220,18 @@ def test_simulator_dispatches_with_day_and_tick():
     actor.take_action = lambda current_time: seen.append((current_logical_time(), bundle(actor)))
     actor.sod = Mock()
     actor.record_valuation = Mock()
-    sim = SimpleNamespace(agents={17: actor}, markets={}, logger=Mock(), day=0, current_time=99)
+    # Exercise the actual Simulator, including its read-only market_views property,
+    # without creating repositories, markets or configured agents.
+    sim = object.__new__(Simulator)
+    sim.agents = {17: actor}
+    sim.markets = {}
+    sim.logger = Mock()
+    sim.day = 0
+    sim.current_time = 99
     for day in (2, 3):
-        Simulator.sod(sim, day=day)
-        Simulator.step(sim)
-        Simulator.step(sim)
+        sim.sod(day=day)
+        sim.step()
+        sim.step()
     assert [address for address, _ in seen] == [(2, 0), (2, 1), (3, 0), (3, 1)]
     assert [result for _, result in seen] == [at(actor, *address) for address, _ in seen]
 

@@ -32,8 +32,10 @@ from marketsim.database.market_fingerprint import market_outcome_fingerprints
 from marketsim.database.repositories.factory import create_repository
 from marketsim.loggers.basic import terminal
 from marketsim.market import Future, FXRateProvider, Index, Option, Price, Security, Stock
+from marketsim.market.gateway.router import MarketMessageRouter
 from marketsim.market.knowledge import HistoricalMarketData, MarketKnowledge
-from marketsim.market.market_data import MarketView
+from marketsim.market.market_data import MarketView, ParticipantReports
+from marketsim.market.market_data.participant_publisher import ParticipantViewPublisher
 from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.volume_regime import VolumeRegime
 from marketsim.plot.execution_volumes import plot_execution_volumes_by_asset
@@ -113,6 +115,7 @@ class Simulator:
         self.current_time = 0  # TODO: needed in Market, here probably not?
         self.markets = {}  # [] # each market serves single security, keys are asset_ids
         self._market_views: dict[int, MarketView] = {}
+        self._gateway_final_reports: dict[int, ParticipantReports] = {}
         self.market_map = {}  # { yaml_id: asset_id }
         self.asset_names_map = {}  # { asset_id: {"name": name, "short_name": short_name, "ticker": ticker }
 
@@ -805,10 +808,34 @@ class Simulator:
 
         # DECISION: all agents see the same completed exchange state. They can
         # enqueue their own commands, but cannot execute or read peer inboxes.
+        gateway_agents = []
+        public_views = self.market_views
         with controller.phase(TickPhase.DECISION):
             for agent_id, agent in self.agents.items():
                 with controller.actor(agent_id):
-                    run_agent_action(agent, day=self.day, tick=tick)
+                    # Class-level opt-in avoids interpreting dynamic Mock attributes
+                    # as a new strategy interface. Legacy agents are not migrated yet.
+                    if callable(getattr(type(agent), "decide_with_gateway", None)):
+                        gateway_agents.append(agent_id)
+                        with logical_tick(day=self.day, tick=tick):
+                            MarketMessageRouter.dispatch(
+                                agent,
+                                self.markets,
+                                public_views,
+                                agent_id=agent_id,
+                                day=self.day,
+                                tick=tick,
+                                session_ticks=self.sim_time,
+                                previous_session_reports=(
+                                    getattr(self, "_gateway_final_reports", {}).get(agent_id)
+                                    if tick == 0
+                                    else None
+                                ),
+                            )
+                    else:
+                        run_agent_action(agent, day=self.day, tick=tick)
+        if tick == 0:
+            self._gateway_final_reports = {}
 
         # SEAL: the barrier spans every market, not merely the next market to run.
         with controller.phase(TickPhase.SEAL):
@@ -849,6 +876,15 @@ class Simulator:
         with controller.phase(TickPhase.VALUATION):
             for agent in self.agents.values():
                 agent.record_valuation(current_time=tick)
+            # Keep only opt-in agents' final-tick reports across SoD's ledger
+            # reset. Immutable records are checkpoint-safe; no live objects.
+            if gateway_agents and tick == self.sim_time - 1:
+                self._gateway_final_reports = {
+                    agent_id: ParticipantViewPublisher.completed_reports(
+                        self.markets, agent_id=agent_id, day=self.day, tick=tick
+                    )
+                    for agent_id in gateway_agents
+                }
         self.current_time += 1
 
     @simulation_ids

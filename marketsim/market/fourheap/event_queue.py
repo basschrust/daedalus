@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import defaultdict
+from dataclasses import replace
 from json import dumps
 from threading import Lock
 from typing import TYPE_CHECKING
@@ -129,6 +130,19 @@ class EventQueue:
                 if order.agent_id == agent_id and order.quantity > 0
             )
         return tuple(sorted(observations, key=lambda order: order.order_id))
+
+    def own_pending_commands(self, *, agent_id: int, current_time: int) -> tuple[Command, ...]:
+        """Owner-scoped copies of control requests awaiting exchange arrival."""
+        TickContext.require_owner(agent_id, tick=current_time)
+        with self._lock:
+            commands = tuple(
+                replace(command)
+                for tick, bucket in self._scheduled_commands.items()
+                if tick >= current_time
+                for command in bucket.values()
+                if command.agent_id == agent_id
+            )
+        return tuple(sorted(commands, key=lambda command: (command.time, command.request_id)))
 
     def seal_tick(self, current_time: int) -> None:
         """Declare that all producers have finished submitting for this tick.

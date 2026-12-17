@@ -1,0 +1,151 @@
+"""Private, immutable decision observations; never expose another participant's data."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class OwnOrderView:
+    asset_id: int
+    order_id: int
+    root_order_id: int
+    order_type: int
+    price: Decimal
+    quantity: int
+    arrival_tick: int
+    valid_until: int | None
+    awaiting_arrival: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PendingCommandView:
+    asset_id: int
+    arrival_tick: int
+    request_id: str
+    command_type: str
+    root_order_id: int | None = None
+    replacement_order_id: int | None = None
+    new_price: Decimal | None = None
+    new_total_quantity: int | None = None
+    resting_before_tick: int | None = None
+    root_order_ids: tuple[int, ...] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OrderArrivalView:
+    """Confirmation that a root instruction actually reached the exchange book."""
+
+    asset_id: int
+    day: int
+    tick: int
+    event_seq: int
+    order_id: int
+    order_type: int
+    price: Decimal
+    quantity: int
+
+
+@dataclass(frozen=True, slots=True)
+class OwnExecutionView:
+    asset_id: int
+    day: int
+    tick: int
+    event_seq: int
+    order_id: int
+    root_order_id: int
+    order_type: int
+    price: Decimal
+    quantity: int
+
+
+@dataclass(frozen=True, slots=True)
+class CommandAcknowledgement:
+    asset_id: int
+    day: int
+    tick: int
+    request_id: str
+    command_type: str
+    status: str
+    reason: str
+    cancelled_order_ids: tuple[int, ...]
+    cancelled_quantity: int
+    replacement_order_id: int | None
+    replacement_quantity: int
+    event_seq: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class ParticipantReports:
+    """All private arrival, execution and control reports for one completed tick."""
+
+    agent_id: int
+    day: int
+    tick: int
+    arrivals: tuple[OrderArrivalView, ...]
+    executions: tuple[OwnExecutionView, ...]
+    acknowledgements: tuple[CommandAcknowledgement, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PositionView:
+    asset_id: int
+    quantity: int
+    futures_quantity: int
+    collateral: Decimal
+    unsettled_pnl: Decimal
+    average_initial_price: Decimal | None
+    settlement_price: Decimal | None
+
+
+@dataclass(frozen=True, slots=True)
+class CashBalanceView:
+    currency: str
+    amount: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class ParticipantView:
+    """Owner-scoped snapshot plus reports from the previous completed tick.
+
+    Final-tick reports are carried into the next session's first decision.
+    End-of-day exercise and financing are reflected in balances, not modelled
+    as intraday execution reports. This is not a durable external mailbox.
+    """
+
+    agent_id: int
+    day: int
+    tick: int
+    base_currency: str
+    positions: tuple[PositionView, ...]
+    cash_balances: tuple[CashBalanceView, ...]
+    open_orders: tuple[OwnOrderView, ...]
+    pending_commands: tuple[PendingCommandView, ...]
+    reports: ParticipantReports | None
+
+    @property
+    def arrivals(self) -> tuple[OrderArrivalView, ...]:
+        return self.reports.arrivals if self.reports is not None else ()
+
+    @property
+    def executions(self) -> tuple[OwnExecutionView, ...]:
+        return self.reports.executions if self.reports is not None else ()
+
+    @property
+    def acknowledgements(self) -> tuple[CommandAcknowledgement, ...]:
+        return self.reports.acknowledgements if self.reports is not None else ()
+
+    def orders_for(self, asset_id: int) -> tuple[OwnOrderView, ...]:
+        return tuple(order for order in self.open_orders if order.asset_id == asset_id)
+
+    def position_for(self, asset_id: int) -> PositionView | None:
+        return next(
+            (position for position in self.positions if position.asset_id == asset_id), None
+        )
+
+    def cash_for(self, currency: str) -> Decimal:
+        return next(
+            (balance.amount for balance in self.cash_balances if balance.currency == currency),
+            Decimal(0),
+        )
