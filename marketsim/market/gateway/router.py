@@ -10,6 +10,7 @@ from marketsim.market.gateway.market_gateway import MarketGateway
 from marketsim.market.gateway.messages import Instruction, OrderInstruction
 from marketsim.market.market_data.market_maker_publisher import MarketMakerInputsPublisher
 from marketsim.market.market_data.momentum_publisher import MomentumInputsPublisher
+from marketsim.market.market_data.option_maker_publisher import OptionMakerInputsPublisher
 from marketsim.market.market_data.participant_publisher import ParticipantViewPublisher
 from marketsim.market.market_data.participant_view import ParticipantReports
 from marketsim.market.market_data.strategy_inputs_publisher import StrategyInputsPublisher
@@ -201,6 +202,18 @@ class MarketMessageRouter:
                 participant = replace(
                     participant,
                     market_maker_inputs=MarketMakerInputsPublisher.capture(
+                        agent,
+                        markets,
+                        market_views,
+                        asset_ids=gateway.asset_ids,
+                        day=day,
+                        tick=tick,
+                    ),
+                )
+            if getattr(type(agent), "requires_option_maker_inputs", False) is True:
+                participant = replace(
+                    participant,
+                    option_maker_inputs=OptionMakerInputsPublisher.capture(
                         agent,
                         markets,
                         market_views,

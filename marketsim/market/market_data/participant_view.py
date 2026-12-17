@@ -191,6 +191,25 @@ class MarketMakerInputsView:
 
 
 @dataclass(frozen=True, slots=True)
+class OptionSeriesParametersView:
+    """Model inputs for one subscribed option; no live instrument reference."""
+
+    asset_id: int
+    rate: float
+    volatility: float
+    otm_distance: float
+
+
+@dataclass(frozen=True, slots=True)
+class OptionMakerInputsView:
+    """Subscriptions for underlying-level risk and series-level quotes."""
+
+    series: tuple[OptionSeriesParametersView, ...]
+    underlying_ids: tuple[int, ...]
+    hedge_future_ids: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class ParticipantView:
     """Owner-scoped snapshot plus reports from the previous completed tick.
 
@@ -213,6 +232,7 @@ class ParticipantView:
     relative_momentum_history: RelativeMomentumHistoryView | None = None
     strategy_inputs: tuple[StrategyInputsView, ...] = ()
     market_maker_inputs: MarketMakerInputsView | None = None
+    option_maker_inputs: OptionMakerInputsView | None = None
 
     @property
     def arrivals(self) -> tuple[OrderArrivalView, ...]:
