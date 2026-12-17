@@ -11,9 +11,9 @@ import math
 from dataclasses import dataclass
 
 from marketsim.agent.helpers.fundamental_signal import fundamental_reference
-from marketsim.agent.helpers.option_liquidity import option_otm_distance
 from marketsim.market.market_data.market_view import MarketView
 from marketsim.market.market_data.participant_view import TradingParametersView
+from marketsim.market.market_data.shared_observations import SharedObservations
 from marketsim.utils.tick_phases import TickContext
 
 
@@ -29,11 +29,21 @@ class TradingParametersPublisher:
 
     @classmethod
     def capture(
-        cls, agent, markets, market_views, *, asset_ids, day: int, tick: int
+        cls,
+        agent,
+        markets,
+        market_views,
+        *,
+        asset_ids,
+        day: int,
+        tick: int,
+        shared: SharedObservations | None = None,
     ) -> tuple[TradingParametersView, ...]:
         context = TickContext.require_owner(agent.agent_id, tick=tick)
         if context is None or context.day != day:
             raise RuntimeError("Trading parameters require the owner's decision context")
+        shared = shared if shared is not None else SharedObservations(day=day, tick=tick)
+        shared.require_tick(day=day, tick=tick)
         cache_day, daily = getattr(agent, "_trading_parameters_cache", (None, {}))
         if cache_day != day:
             daily = {}
@@ -53,12 +63,9 @@ class TradingParametersPublisher:
             kind = view.instrument_class
             group_size, group_slot = 1, 0
             if kind in ("future", "option"):
-                members = sorted(
-                    member.agent_id
-                    for member in market.agents.values()
-                    if member.group == agent.group
+                group_size, group_slot = shared.group_allocation(
+                    market, agent_id=agent.agent_id, group=agent.group
                 )
-                group_size, group_slot = len(members), members.index(agent.agent_id)
             index_option = kind == "option" and (
                 getattr(getattr(market, "underlying", None), "instrument_class", None) == "index"
             )
@@ -76,7 +83,7 @@ class TradingParametersPublisher:
                     volume_factor=calibration.volume_factor,
                     fundamental_price=calibration.fundamental_price,
                     index_option_flow=index_option,
-                    option_otm_distance=option_otm_distance(market) if active_otm_policy else 0.0,
+                    option_otm_distance=shared.otm_distance(market) if active_otm_policy else 0.0,
                 )
             )
         return tuple(result)

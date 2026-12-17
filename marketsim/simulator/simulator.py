@@ -35,8 +35,7 @@ from marketsim.market import Future, FXRateProvider, Index, Option, Price, Secur
 from marketsim.market.gateway.router import MarketMessageRouter
 from marketsim.market.knowledge import HistoricalMarketData, MarketKnowledge
 from marketsim.market.market_data import MarketView, ParticipantReports
-from marketsim.market.market_data.participant_publisher import ParticipantViewPublisher
-from marketsim.market.market_data.publisher import MarketViewPublisher
+from marketsim.market.market_data.observation_service import ObservationService
 from marketsim.market.volume_regime import VolumeRegime
 from marketsim.plot.execution_volumes import plot_execution_volumes_by_asset
 from marketsim.plot.group_flows import plot_group_flows
@@ -795,6 +794,7 @@ class Simulator:
         with timings.measure("tick.total"):
             tick = self.current_time
             controller = TickController(day=self.day, tick=tick)
+            observations = ObservationService(day=self.day, tick=tick, timings=timings)
             active_markets = [
                 market for market in self.markets.values() if market.status == "active"
             ]
@@ -810,10 +810,7 @@ class Simulator:
                     # All venues must finish preparation before any view is captured.
                     # Build a fresh batch and publish it atomically, once per tick.
                     with timings.measure("preparation.public_observations"):
-                        self._market_views = {
-                            asset_id: MarketViewPublisher.capture(market, day=self.day, tick=tick)
-                            for asset_id, market in self.markets.items()
-                        }
+                        self._market_views = observations.capture_public(self.markets)
 
             # DECISION: all agents see the same completed exchange state. They can
             # enqueue their own commands, but cannot execute or read peer inboxes.
@@ -835,7 +832,7 @@ class Simulator:
                                     day=self.day,
                                     tick=tick,
                                     session_ticks=self.sim_time,
-                                    timings=timings,
+                                    observations=observations,
                                     previous_session_reports=(
                                         getattr(self, "_gateway_final_reports", {}).get(agent_id)
                                         if tick == 0
@@ -901,8 +898,8 @@ class Simulator:
                 if gateway_agents and tick == self.sim_time - 1:
                     with timings.measure("valuation.final_reports"):
                         self._gateway_final_reports = {
-                            agent_id: ParticipantViewPublisher.completed_reports(
-                                self.markets, agent_id=agent_id, day=self.day, tick=tick
+                            agent_id: observations.completed_reports(
+                                self.markets, agent_id=agent_id
                             )
                             for agent_id in gateway_agents
                         }

@@ -2,21 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-
 from marketsim.market.fourheap.exchange_events import ModifyOrder
 from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.market_gateway import MarketGateway
 from marketsim.market.gateway.messages import Instruction, OrderInstruction
-from marketsim.market.market_data.arbitrage_publisher import ArbitrageInputsPublisher
-from marketsim.market.market_data.market_maker_publisher import MarketMakerInputsPublisher
-from marketsim.market.market_data.momentum_publisher import MomentumInputsPublisher
-from marketsim.market.market_data.option_maker_publisher import OptionMakerInputsPublisher
-from marketsim.market.market_data.order_flow_publisher import OrderFlowPublisher
-from marketsim.market.market_data.participant_publisher import ParticipantViewPublisher
+from marketsim.market.market_data.observation_service import ObservationService
 from marketsim.market.market_data.participant_view import ParticipantReports
-from marketsim.market.market_data.strategy_inputs_publisher import StrategyInputsPublisher
-from marketsim.market.market_data.trading_parameters_publisher import TradingParametersPublisher
 from marketsim.market.price import Price
 from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.tick_phases import TickContext
@@ -132,12 +123,18 @@ class MarketMessageRouter:
         session_ticks: int,
         previous_session_reports: ParticipantReports | None = None,
         timings: PhaseTimings | None = None,
+        observations: ObservationService | None = None,
     ) -> None:
         """Opt-in strategy dispatch, while legacy take_action remains unchanged."""
         context = TickContext.require_owner(agent_id, tick=tick)
         if context is None or context.day != day or agent.agent_id != agent_id:
             raise RuntimeError("Gateway dispatch requires the authenticated participant")
-        timings = timings if timings is not None else PhaseTimings()
+        if observations is None:
+            observations = ObservationService(day=day, tick=tick, timings=timings)
+        elif timings is not None and timings is not observations.timings:
+            raise ValueError("Router and observation service must share one timing accumulator")
+        observations.require_tick(day=day, tick=tick)
+        timings = observations.timings
         # All public views are visible; trading authorization is a separate concern.
         with timings.measure("decision.gateway_setup"):
             gateway = MarketGateway(
@@ -148,121 +145,14 @@ class MarketMessageRouter:
                 session_ticks=session_ticks,
             )
         try:
-            with timings.measure("decision.observations"):
-                with timings.measure("decision.observations.participant"):
-                    participant = ParticipantViewPublisher.capture(
-                        agent,
-                        markets,
-                        agent_id=agent_id,
-                        day=day,
-                        tick=tick,
-                        previous_session_reports=previous_session_reports,
-                    )
-                if getattr(type(agent), "requires_trading_parameters", False) is True:
-                    with timings.measure("decision.observations.trading_parameters"):
-                        participant = replace(
-                            participant,
-                            trading_parameters=TradingParametersPublisher.capture(
-                                agent,
-                                markets,
-                                market_views,
-                                asset_ids=gateway.asset_ids,
-                                day=day,
-                                tick=tick,
-                            ),
-                        )
-                if getattr(type(agent), "requires_momentum_parameters", False) is True:
-                    with timings.measure("decision.observations.momentum_parameters"):
-                        participant = replace(
-                            participant,
-                            momentum_parameters=MomentumInputsPublisher.capture_momentum(
-                                agent,
-                                markets,
-                                market_views,
-                                asset_ids=gateway.asset_ids,
-                                day=day,
-                                tick=tick,
-                            ),
-                        )
-                if getattr(type(agent), "requires_relative_momentum_history", False) is True:
-                    with timings.measure("decision.observations.relative_momentum_history"):
-                        participant = replace(
-                            participant,
-                            relative_momentum_history=MomentumInputsPublisher.capture_relative(
-                                agent,
-                                markets,
-                                market_views,
-                                asset_ids=gateway.asset_ids,
-                                day=day,
-                                tick=tick,
-                            ),
-                        )
-                if getattr(type(agent), "requires_strategy_inputs", False) is True:
-                    with timings.measure("decision.observations.strategy_inputs"):
-                        participant = replace(
-                            participant,
-                            strategy_inputs=StrategyInputsPublisher.capture(
-                                agent,
-                                markets,
-                                market_views,
-                                asset_ids=gateway.asset_ids,
-                                day=day,
-                                tick=tick,
-                            ),
-                        )
-                if getattr(type(agent), "requires_market_maker_inputs", False) is True:
-                    with timings.measure("decision.observations.market_maker_inputs"):
-                        participant = replace(
-                            participant,
-                            market_maker_inputs=MarketMakerInputsPublisher.capture(
-                                agent,
-                                markets,
-                                market_views,
-                                asset_ids=gateway.asset_ids,
-                                day=day,
-                                tick=tick,
-                            ),
-                        )
-                if getattr(type(agent), "requires_option_maker_inputs", False) is True:
-                    with timings.measure("decision.observations.option_maker_inputs"):
-                        participant = replace(
-                            participant,
-                            option_maker_inputs=OptionMakerInputsPublisher.capture(
-                                agent,
-                                markets,
-                                market_views,
-                                asset_ids=gateway.asset_ids,
-                                day=day,
-                                tick=tick,
-                            ),
-                        )
-                if getattr(type(agent), "requires_arbitrage_inputs", False) is True:
-                    with timings.measure("decision.observations.arbitrage_inputs"):
-                        participant = replace(
-                            participant,
-                            arbitrage_inputs=ArbitrageInputsPublisher.capture(
-                                agent,
-                                markets,
-                                market_views,
-                                asset_ids=gateway.asset_ids,
-                                day=day,
-                                tick=tick,
-                            ),
-                        )
-                if getattr(type(agent), "requires_order_flow", False) is True:
-                    with timings.measure("decision.observations.order_flow"):
-                        participant = replace(
-                            participant,
-                            order_flow=OrderFlowPublisher.capture_subscriptions(
-                                agent,
-                                markets,
-                                market_views,
-                                asset_ids=gateway.asset_ids,
-                                day=day,
-                                tick=tick,
-                                lookback=agent.order_flow_lookback,
-                            ),
-                        )
+            participant = observations.capture_participant(
+                agent,
+                markets,
+                market_views,
+                agent_id=agent_id,
+                asset_ids=gateway.asset_ids,
+                previous_session_reports=previous_session_reports,
+            )
             with timings.measure("decision.strategy"):
                 with timings.measure(f"decision.strategy.{type(agent).__name__}"):
                     agent.decide_with_gateway(

@@ -2,22 +2,31 @@
 
 from __future__ import annotations
 
-from marketsim.agent.helpers.option_liquidity import option_otm_distance
 from marketsim.market.market_data.participant_view import (
     OptionMakerInputsView,
     OptionSeriesParametersView,
 )
+from marketsim.market.market_data.shared_observations import SharedObservations
 from marketsim.utils.tick_phases import TickContext
 
 
 class OptionMakerInputsPublisher:
     @staticmethod
     def capture(
-        agent, markets, market_views, *, asset_ids, day: int, tick: int
+        agent,
+        markets,
+        market_views,
+        *,
+        asset_ids,
+        day: int,
+        tick: int,
+        shared: SharedObservations | None = None,
     ) -> OptionMakerInputsView:
         context = TickContext.require_owner(agent.agent_id, tick=tick)
         if context is None or context.day != day:
             raise RuntimeError("Option maker inputs require the owner's decision context")
+        shared = shared if shared is not None else SharedObservations(day=day, tick=tick)
+        shared.require_tick(day=day, tick=tick)
         underlying_ids = tuple(agent.underlying_markets)
         future_ids = tuple(agent.hedge_futures)
         series = []
@@ -52,13 +61,14 @@ class OptionMakerInputsPublisher:
                 if agent.position.get(asset_id, 0):
                     raise RuntimeError("Expired option still carries a position")
                 continue
+            rate, volatility = shared.option_model(market)
             series.append(
                 OptionSeriesParametersView(
                     asset_id=asset_id,
-                    rate=float(market.r),
-                    volatility=float(market.volatility),
+                    rate=rate,
+                    volatility=volatility,
                     otm_distance=(
-                        option_otm_distance(market) if active_otm and asset_id in asset_ids else 0.0
+                        shared.otm_distance(market) if active_otm and asset_id in asset_ids else 0.0
                     ),
                 )
             )
