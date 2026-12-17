@@ -12,6 +12,7 @@ from marketsim.market.market_data.arbitrage_publisher import ArbitrageInputsPubl
 from marketsim.market.market_data.market_maker_publisher import MarketMakerInputsPublisher
 from marketsim.market.market_data.momentum_publisher import MomentumInputsPublisher
 from marketsim.market.market_data.option_maker_publisher import OptionMakerInputsPublisher
+from marketsim.market.market_data.order_flow_publisher import OrderFlowPublisher
 from marketsim.market.market_data.participant_publisher import ParticipantViewPublisher
 from marketsim.market.market_data.participant_view import ParticipantReports
 from marketsim.market.market_data.strategy_inputs_publisher import StrategyInputsPublisher
@@ -233,6 +234,19 @@ class MarketMessageRouter:
                         asset_ids=gateway.asset_ids,
                         day=day,
                         tick=tick,
+                    ),
+                )
+            if getattr(type(agent), "requires_order_flow", False) is True:
+                participant = replace(
+                    participant,
+                    order_flow=OrderFlowPublisher.capture_subscriptions(
+                        agent,
+                        markets,
+                        market_views,
+                        asset_ids=gateway.asset_ids,
+                        day=day,
+                        tick=tick,
+                        lookback=agent.order_flow_lookback,
                     ),
                 )
             agent.decide_with_gateway(

@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 
+from marketsim.market.market_data.order_flow_view import OrderFlowView
+
 
 @dataclass(frozen=True, slots=True)
 class OwnOrderView:
@@ -251,6 +253,8 @@ class ParticipantView:
     market_maker_inputs: MarketMakerInputsView | None = None
     option_maker_inputs: OptionMakerInputsView | None = None
     arbitrage_inputs: ArbitrageInputsView | None = None
+    # Optional public order-level history, requested by the strategy.
+    order_flow: tuple[OrderFlowView, ...] = ()
 
     @property
     def arrivals(self) -> tuple[OrderArrivalView, ...]:

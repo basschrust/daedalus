@@ -8,6 +8,12 @@ from marketsim.market.market_data.market_view import (
     TradeView,
 )
 from marketsim.market.market_data.order_book_view import OrderBookView, PriceLevel
+from marketsim.market.market_data.order_flow_view import (
+    OrderFlowCancellation,
+    OrderFlowFill,
+    OrderFlowOrder,
+    OrderFlowView,
+)
 from marketsim.market.market_data.participant_view import (
     ArbitrageInputsView,
     CashBalanceView,
@@ -50,6 +56,10 @@ __all__ = [
     "OptionSeriesParametersView",
     "OrderArrivalView",
     "OrderBookView",
+    "OrderFlowCancellation",
+    "OrderFlowFill",
+    "OrderFlowOrder",
+    "OrderFlowView",
     "OwnExecutionView",
     "OwnOrderView",
     "ParticipantReports",

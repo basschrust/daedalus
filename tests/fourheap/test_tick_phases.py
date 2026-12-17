@@ -7,12 +7,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from marketsim.agent.hbl_agent import HBLAgent
 from marketsim.agent.helpers.rng import logical_tick
 from marketsim.agent.regime_trader import RegimeTraderAgent
 from marketsim.market.fourheap.event_queue import EventQueue
 from marketsim.market.fourheap.order import Order
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.order_flow_publisher import OrderFlowPublisher
 from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.price import Price
 from marketsim.utils.distributed_ids import MarketChildIds
@@ -83,9 +83,6 @@ def test_decision_visibility_and_matching(agent_order):
         market.prepare_tick(1)
         view = MarketViewPublisher.capture(market, day=0, tick=1)
         assert view.best_bid is None  # The expired order is absent from the published book.
-    hbl = object.__new__(HBLAgent)
-    hbl.markets = {7: market}
-    hbl.L = 5
     seen = []
     with controller.phase(TickPhase.DECISION):
         for agent in agent_order:
@@ -111,11 +108,16 @@ def test_decision_visibility_and_matching(agent_order):
                     market.add_orders([order(3 - agent, 1)])
                 with pytest.raises(RuntimeError):
                     market.event_queue.schedule_activity(order(agent, 1))
-                assert hbl.get_order_list(current_time=1, asset_id=7)[0] == [arrival]
-                seen.append(arrival)
+                flow = OrderFlowPublisher.capture(market, day=0, tick=1, lookback=5)
+                (public_order,) = flow.orders
+                assert public_order.price == arrival.price
+                assert public_order.quantity == arrival.quantity
+                assert not hasattr(public_order, "agent_id")
+                assert not hasattr(public_order, "order_id")
+                seen.append(flow)
                 market.add_orders([order(agent, 1, side=1 if agent == 1 else -1)])
                 assert len(market.own_open_orders(agent_id=agent, current_time=1)) == 1
-    assert seen[0] == seen[1]
+    assert seen[0] is seen[1]
     with controller.phase(TickPhase.SEAL):
         market.event_queue.seal_tick(1)
     with controller.phase(TickPhase.EXECUTION, asset_id=7):
