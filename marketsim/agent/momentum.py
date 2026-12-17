@@ -14,6 +14,7 @@ from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
 from marketsim.market.price import Price
+from marketsim.utils.tick_phases import TickContext
 
 if TYPE_CHECKING:
     from database.connectors.duckdb_storage import Repository
@@ -25,6 +26,8 @@ class MomentumAgent(Agent):
     ### Momentum Agent -
     # Momentum Agent trades using moving average to catch the market trend
     ###
+    requires_momentum_parameters = True
+
     def __init__(
         self,
         *,
@@ -75,11 +78,12 @@ class MomentumAgent(Agent):
     def get_id(self) -> int:
         return self.agent_id
 
-    def get_daily_momentum(self, market, lookback: int = 10) -> float:
+    def daily_close_pair(self, market, lookback: int = 10) -> tuple[float, float] | None:
+        """Trusted history adapter; never called by the managed strategy."""
         historical = market.historical_ohlcv
 
         if historical is None or historical.empty:
-            return 0.0
+            return None
 
         history = historical.copy()
 
@@ -99,12 +103,49 @@ class MomentumAgent(Agent):
         closes.extend(market.completed_daily_closes)
 
         if len(closes) <= lookback:
-            return 0.0
+            return None
 
-        return closes[-1] / closes[-1 - lookback] - 1.0
+        return float(closes[-1]), float(closes[-1 - lookback])
+
+    def get_daily_momentum(self, market, lookback: int = 10) -> float:
+        pair = self.daily_close_pair(market, lookback)
+        return pair[0] / pair[1] - 1.0 if pair is not None else 0.0
 
     def take_action(self, current_time: int) -> None:
-        for asset_id, market in self.markets.items():
+        """Standalone compatibility; managed decisions use the gateway."""
+        if TickContext.current() is not None:
+            raise RuntimeError("Managed MomentumAgent decisions must use MarketGateway")
+        self._decide(
+            current_time=current_time,
+            day=self.current_day,
+            markets=self.markets,
+            positions=self.position,
+        )
+
+    def decide_with_gateway(self, *, market_views, participant_view, gateway) -> None:
+        if (participant_view.agent_id, participant_view.day, participant_view.tick) != (
+            self.agent_id,
+            gateway.day,
+            gateway.tick,
+        ) or gateway.agent_id != self.agent_id:
+            raise RuntimeError("Momentum decision observations belong to another actor or tick")
+        parameters = {p.asset_id: p for p in participant_view.momentum_parameters}
+        # The publisher preserves the agent's subscription order, not the set
+        # traversal order of gateway.asset_ids.
+        views = {asset_id: market_views[asset_id] for asset_id in parameters}
+        self._decide(
+            current_time=gateway.tick,
+            day=gateway.day,
+            markets=views,
+            positions={p.asset_id: p.quantity for p in participant_view.positions},
+            parameters=parameters,
+            gateway=gateway,
+        )
+
+    def _decide(
+        self, *, current_time, day, markets, positions, parameters=None, gateway=None
+    ) -> None:
+        for asset_id, market in markets.items():
             if market.instrument_class == "index":
                 # TODO: it just should check whether the instrument is tradable
                 continue
@@ -115,14 +156,18 @@ class MomentumAgent(Agent):
             current_price = float(market.last_traded_price)
             mode = self.configuration.get("momentum_mode", "intraday")
 
-            if mode == "daily":
-                lookback = self.daily_lookback
-
-                momentum = self.get_daily_momentum(
-                    market,
-                    lookback=lookback,
-                )
-
+            if gateway is not None:
+                observation = parameters[asset_id]
+                if mode == "daily":
+                    pair = observation.daily_closes
+                    momentum = pair[0] / pair[1] - 1.0 if pair is not None else 0.0
+                else:
+                    previous_price = observation.previous_close
+                    if previous_price is None or previous_price <= 0:
+                        continue
+                    momentum = current_price / previous_price - 1.0
+            elif mode == "daily":
+                momentum = self.get_daily_momentum(market, lookback=self.daily_lookback)
             else:
                 if current_time < self.period:
                     continue
@@ -146,7 +191,7 @@ class MomentumAgent(Agent):
             else:
                 continue
 
-            position = self.position[asset_id]
+            position = positions[asset_id]
 
             # Genuine maximum net position, allowing short positions.
             capacity = self.q_max - position if side == BUY else self.q_max + position
@@ -154,10 +199,15 @@ class MomentumAgent(Agent):
             if capacity <= 0:
                 continue
 
-            mean_volume = self.get_order_mean_volume(
-                asset_id,
-                fallback=float(self.configuration.get("mean_volume", 300)),
+            mean_volume = (
+                parameters[asset_id].mean_order_quantity
+                if gateway is not None
+                else self.get_order_mean_volume(
+                    asset_id, fallback=float(self.configuration.get("mean_volume", 300))
+                )
             )
+            if mean_volume is None:
+                raise RuntimeError("Missing momentum order-size observation")
 
             quantity = min(
                 max(
@@ -166,7 +216,9 @@ class MomentumAgent(Agent):
                 capacity,
             )
 
-            if side == BUY:
+            if gateway is not None:
+                opposing = market.best_ask if side == BUY else market.best_bid
+            elif side == BUY:
                 opposing = market.order_book.get_best_ask()
             else:
                 opposing = market.order_book.get_best_bid()
@@ -203,8 +255,23 @@ class MomentumAgent(Agent):
             if order_price <= 0:
                 continue
 
-            market.withdraw_all(agent_id=self.agent_id)
+            if gateway is not None:
+                gateway.cancel_all(
+                    asset_id=asset_id,
+                    request_id="withdraw-old-quotes",
+                    resting_before_tick=current_time,
+                )
+                gateway.submit_order(
+                    asset_id=asset_id,
+                    order_id=self.next_order_id(),
+                    price=order_price,
+                    quantity=int(quantity),
+                    order_type=side,
+                    valid_until=current_time + 3,
+                )
+                continue
 
+            market.withdraw_all(agent_id=self.agent_id)
             market.add_orders(
                 [
                     Order(
@@ -212,7 +279,7 @@ class MomentumAgent(Agent):
                         price=order_price,
                         quantity=quantity,
                         agent_id=self.agent_id,
-                        day=self.current_day,
+                        day=day,
                         time=current_time,
                         order_type=side,
                         asset_id=asset_id,

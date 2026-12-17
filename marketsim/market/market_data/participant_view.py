@@ -126,6 +126,38 @@ class TradingParametersView:
 
 
 @dataclass(frozen=True, slots=True)
+class MomentumParametersView:
+    """Exact configured lag or daily close pair, plus calibrated order size."""
+
+    asset_id: int
+    previous_close: float | None
+    daily_closes: tuple[float, float] | None
+    mean_order_quantity: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class DailyMomentumBar:
+    date: str | None
+    close: float | None
+    volume: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class DailyMomentumHistory:
+    asset_id: int
+    symbol: str
+    bars: tuple[DailyMomentumBar, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RelativeMomentumHistoryView:
+    """Completed historical and simulated daily observations at rebalance time."""
+
+    as_of: str
+    histories: tuple[DailyMomentumHistory, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class ParticipantView:
     """Owner-scoped snapshot plus reports from the previous completed tick.
 
@@ -144,6 +176,8 @@ class ParticipantView:
     pending_commands: tuple[PendingCommandView, ...]
     reports: ParticipantReports | None
     trading_parameters: tuple[TradingParametersView, ...] = ()
+    momentum_parameters: tuple[MomentumParametersView, ...] = ()
+    relative_momentum_history: RelativeMomentumHistoryView | None = None
 
     @property
     def arrivals(self) -> tuple[OrderArrivalView, ...]:

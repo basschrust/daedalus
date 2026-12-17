@@ -11,6 +11,9 @@ from marketsim.market.market_data.order_book_view import OrderBookView, PriceLev
 from marketsim.market.market_data.participant_view import (
     CashBalanceView,
     CommandAcknowledgement,
+    DailyMomentumBar,
+    DailyMomentumHistory,
+    MomentumParametersView,
     OrderArrivalView,
     OwnExecutionView,
     OwnOrderView,
@@ -18,6 +21,7 @@ from marketsim.market.market_data.participant_view import (
     ParticipantView,
     PendingCommandView,
     PositionView,
+    RelativeMomentumHistoryView,
     TradingParametersView,
 )
 
@@ -25,9 +29,12 @@ __all__ = [
     "BarView",
     "CashBalanceView",
     "CommandAcknowledgement",
+    "DailyMomentumBar",
+    "DailyMomentumHistory",
     "IndexComponentView",
     "InstrumentView",
     "MarketView",
+    "MomentumParametersView",
     "OrderArrivalView",
     "OrderBookView",
     "OwnExecutionView",
@@ -37,6 +44,7 @@ __all__ = [
     "PendingCommandView",
     "PositionView",
     "PriceLevel",
+    "RelativeMomentumHistoryView",
     "TradeView",
     "TradingParametersView",
 ]
