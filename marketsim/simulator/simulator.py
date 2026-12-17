@@ -50,6 +50,7 @@ from marketsim.utils.id_generator import (
     initialize_simulation_ids,
     simulation_ids,
 )
+from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.seed import LogicalTimeStreams, derive_seed, philox_rng
 from marketsim.utils.tick_phases import TickController, TickPhase
 
@@ -788,171 +789,205 @@ class Simulator:
 
     @simulation_ids
     def step(self) -> None:
-        tick = self.current_time
-        controller = TickController(day=self.day, tick=tick)
-        active_markets = [market for market in self.markets.values() if market.status == "active"]
+        timings = PhaseTimings.for_simulator(self)
+        if timings.day != self.day:
+            timings.begin_day(self.day)
+        with timings.measure("tick.total"):
+            tick = self.current_time
+            controller = TickController(day=self.day, tick=tick)
+            active_markets = [
+                market for market in self.markets.values() if market.status == "active"
+            ]
 
-        # PREPARATION: every venue expires old orders before anyone observes it.
-        with controller.phase(TickPhase.PREPARATION):
-            with logical_tick(day=self.day, tick=tick):
+            # PREPARATION: every venue expires old orders before anyone observes it.
+            with timings.measure("preparation"), controller.phase(TickPhase.PREPARATION):
+                with logical_tick(day=self.day, tick=tick):
+                    with timings.measure("preparation.venue_state"):
+                        for market in active_markets:
+                            market.prepare_tick(current_time=tick)
+                            RegimeTraderAgent.prepare_market_sentiment(market, current_time=tick)
+
+                    # All venues must finish preparation before any view is captured.
+                    # Build a fresh batch and publish it atomically, once per tick.
+                    with timings.measure("preparation.public_observations"):
+                        self._market_views = {
+                            asset_id: MarketViewPublisher.capture(market, day=self.day, tick=tick)
+                            for asset_id, market in self.markets.items()
+                        }
+
+            # DECISION: all agents see the same completed exchange state. They can
+            # enqueue their own commands, but cannot execute or read peer inboxes.
+            gateway_agents = []
+            public_views = self.market_views
+            with timings.measure("decision"), controller.phase(TickPhase.DECISION):
+                for agent_id, agent in self.agents.items():
+                    with controller.actor(agent_id):
+                        # Class-level opt-in avoids interpreting dynamic Mock attributes
+                        # as a new strategy interface. Legacy agents are not migrated yet.
+                        if callable(getattr(type(agent), "decide_with_gateway", None)):
+                            gateway_agents.append(agent_id)
+                            with logical_tick(day=self.day, tick=tick):
+                                MarketMessageRouter.dispatch(
+                                    agent,
+                                    self.markets,
+                                    public_views,
+                                    agent_id=agent_id,
+                                    day=self.day,
+                                    tick=tick,
+                                    session_ticks=self.sim_time,
+                                    timings=timings,
+                                    previous_session_reports=(
+                                        getattr(self, "_gateway_final_reports", {}).get(agent_id)
+                                        if tick == 0
+                                        else None
+                                    ),
+                                )
+                        else:
+                            with timings.measure("decision.strategy_legacy"):
+                                run_agent_action(agent, day=self.day, tick=tick)
+            if tick == 0:
+                self._gateway_final_reports = {}
+
+            # SEAL: the barrier spans every market, not merely the next market to run.
+            with timings.measure("seal"), controller.phase(TickPhase.SEAL):
                 for market in active_markets:
-                    market.prepare_tick(current_time=tick)
-                    RegimeTraderAgent.prepare_market_sentiment(market, current_time=tick)
+                    market.event_queue.seal_tick(current_time=tick)
 
-                # All venues must finish preparation before any view is captured.
-                # Build a fresh batch and publish it atomically, once per tick.
-                self._market_views = {
-                    asset_id: MarketViewPublisher.capture(market, day=self.day, tick=tick)
-                    for asset_id, market in self.markets.items()
-                }
-
-        # DECISION: all agents see the same completed exchange state. They can
-        # enqueue their own commands, but cannot execute or read peer inboxes.
-        gateway_agents = []
-        public_views = self.market_views
-        with controller.phase(TickPhase.DECISION):
-            for agent_id, agent in self.agents.items():
-                with controller.actor(agent_id):
-                    # Class-level opt-in avoids interpreting dynamic Mock attributes
-                    # as a new strategy interface. Legacy agents are not migrated yet.
-                    if callable(getattr(type(agent), "decide_with_gateway", None)):
-                        gateway_agents.append(agent_id)
-                        with logical_tick(day=self.day, tick=tick):
-                            MarketMessageRouter.dispatch(
-                                agent,
-                                self.markets,
-                                public_views,
-                                agent_id=agent_id,
-                                day=self.day,
-                                tick=tick,
-                                session_ticks=self.sim_time,
-                                previous_session_reports=(
-                                    getattr(self, "_gateway_final_reports", {}).get(agent_id)
-                                    if tick == 0
-                                    else None
-                                ),
-                            )
-                    else:
-                        run_agent_action(agent, day=self.day, tick=tick)
-        if tick == 0:
-            self._gateway_final_reports = {}
-
-        # SEAL: the barrier spans every market, not merely the next market to run.
-        with controller.phase(TickPhase.SEAL):
+            # Preserve the existing market traversal and per-market settlement order.
+            # No agents decide between these local execution/settlement phases.
             for market in active_markets:
-                market.event_queue.seal_tick(current_time=tick)
-
-        # Preserve the existing market traversal and per-market settlement order.
-        # No agents decide between these local execution/settlement phases.
-        for market in active_markets:
-            with controller.phase(TickPhase.EXECUTION, asset_id=market.asset_id):
-                if tick > 0 and tick % self.lob_plot_interval == 0 and market.is_tradable:
-                    market.plot_lob(tick)
-                buy_matched_queue_length = (
-                    0 if market.order_book is None else len(market.order_book.buy_matched.heap)
-                )
-                sell_matched_queue_length = (
-                    0 if market.order_book is None else len(market.order_book.sell_matched.heap)
-                )
-                market.logger.info(
-                    "Starting orders execution, matched queues should be empty here: "
-                    f"{buy_matched_queue_length} {sell_matched_queue_length}"
-                )
-                new_orders_matched = market.step(current_time=tick)
-
-            with controller.phase(TickPhase.SETTLEMENT, asset_id=market.asset_id):
-                for matched_order in new_orders_matched:
-                    market.logger.info(f"Matched order {str(matched_order)}")
-                    market.record_trade(matched_order=matched_order)
-                market.logger.info(
-                    f"After clearing the market the last traded price is: {market.last_traded_price}"
-                )
-                market.logger.info(
-                    f"And the spread: {market.order_book.buy_unmatched.peek()} "
-                    f"{market.order_book.sell_unmatched.peek()}"
-                )
-
-        # VALUATION: every portfolio sees all settled markets of this tick.
-        with controller.phase(TickPhase.VALUATION):
-            for agent in self.agents.values():
-                agent.record_valuation(current_time=tick)
-            # Keep only opt-in agents' final-tick reports across SoD's ledger
-            # reset. Immutable records are checkpoint-safe; no live objects.
-            if gateway_agents and tick == self.sim_time - 1:
-                self._gateway_final_reports = {
-                    agent_id: ParticipantViewPublisher.completed_reports(
-                        self.markets, agent_id=agent_id, day=self.day, tick=tick
+                with (
+                    timings.measure("execution"),
+                    controller.phase(TickPhase.EXECUTION, asset_id=market.asset_id),
+                ):
+                    if tick > 0 and tick % self.lob_plot_interval == 0 and market.is_tradable:
+                        with timings.measure("execution.lob_plot"):
+                            market.plot_lob(tick)
+                    buy_matched_queue_length = (
+                        0 if market.order_book is None else len(market.order_book.buy_matched.heap)
                     )
-                    for agent_id in gateway_agents
-                }
-        self.current_time += 1
+                    sell_matched_queue_length = (
+                        0 if market.order_book is None else len(market.order_book.sell_matched.heap)
+                    )
+                    market.logger.info(
+                        "Starting orders execution, matched queues should be empty here: "
+                        f"{buy_matched_queue_length} {sell_matched_queue_length}"
+                    )
+                    with timings.measure("execution.market_step"):
+                        new_orders_matched = market.step(current_time=tick)
+
+                with (
+                    timings.measure("settlement"),
+                    controller.phase(TickPhase.SETTLEMENT, asset_id=market.asset_id),
+                ):
+                    for matched_order in new_orders_matched:
+                        market.logger.info(f"Matched order {str(matched_order)}")
+                        market.record_trade(matched_order=matched_order)
+                    market.logger.info(
+                        f"After clearing the market the last traded price is: {market.last_traded_price}"
+                    )
+                    market.logger.info(
+                        f"And the spread: {market.order_book.buy_unmatched.peek()} "
+                        f"{market.order_book.sell_unmatched.peek()}"
+                    )
+
+            # VALUATION: every portfolio sees all settled markets of this tick.
+            with timings.measure("valuation"), controller.phase(TickPhase.VALUATION):
+                with timings.measure("valuation.portfolios"):
+                    for agent in self.agents.values():
+                        agent.record_valuation(current_time=tick)
+                # Keep only opt-in agents' final-tick reports across SoD's ledger
+                # reset. Immutable records are checkpoint-safe; no live objects.
+                if gateway_agents and tick == self.sim_time - 1:
+                    with timings.measure("valuation.final_reports"):
+                        self._gateway_final_reports = {
+                            agent_id: ParticipantViewPublisher.completed_reports(
+                                self.markets, agent_id=agent_id, day=self.day, tick=tick
+                            )
+                            for agent_id in gateway_agents
+                        }
+            self.current_time += 1
 
     @simulation_ids
     def end_sim(self) -> None:
         """End the simulation and print summary"""
-        self.logger.info(f"\n\nSimulation ended. time: {self.current_time}")
+        timings = PhaseTimings.for_simulator(self, refresh=True)
+        timings.begin_day(-1)
+        with timings.measure("finalization.base"):
+            self.logger.info(f"\n\nSimulation ended. time: {self.current_time}")
 
-        # Final EOD has persisted the complete run; report before expensive plots.
-        for fingerprint in market_outcome_fingerprints(self.repository):
-            message = str(fingerprint)
-            self.logger.info(message)
-            terminal.write(f"\n{message}\n")
-        terminal.flush()
+            # Final EOD has persisted the complete run; report before expensive plots.
+            with timings.measure("finalization.fingerprints"):
+                for fingerprint in market_outcome_fingerprints(self.repository):
+                    message = str(fingerprint)
+                    self.logger.info(message)
+                    terminal.write(f"\n{message}\n")
+                terminal.flush()
 
-        # Always calculate and persist group flows in L1 table
-        self.logger.info("Calculating group flows...")
-        terminal.write("Calculating group flows...\n")
-        self.repository.calculate_group_flows()
-        self.repository.calculate_eod_group_flows()
+            # Always calculate and persist group flows in L1 table
+            self.logger.info("Calculating group flows...")
+            terminal.write("Calculating group flows...\n")
+            with timings.measure("finalization.group_flows"):
+                self.repository.calculate_group_flows()
+                self.repository.calculate_eod_group_flows()
 
-        labels_map = {asset_id: market.short_name for asset_id, market in self.markets.items()}
+            labels_map = {asset_id: market.short_name for asset_id, market in self.markets.items()}
 
-        # Plotting is optional because it can be expensive.
-        if self.plot_group_flows_enabled:
-            terminal.write("Plotting group flows...\n")
-            self.logger.info("Plotting group-level asset and cash flows...")
+            with timings.measure("finalization.plots"):
+                # Plotting is optional because it can be expensive.
+                if self.plot_group_flows_enabled:
+                    terminal.write("Plotting group flows...\n")
+                    self.logger.info("Plotting group-level asset and cash flows...")
 
-            plot_group_flows(
-                self.repository.get_all_eod_group_flows(),
-                output_dir=Path(self.output_dir) / "group_flows",
-                labels_map=labels_map,
-            )
+                    plot_group_flows(
+                        self.repository.get_all_eod_group_flows(),
+                        output_dir=Path(self.output_dir) / "group_flows",
+                        labels_map=labels_map,
+                    )
 
-        terminal.write("Plotting execution volumes...\n")
-        self.logger.info("Plotting execution volumes...")
-        plot_execution_volumes_by_asset(
-            self.repository.get_execution_volumes_by_group(),
-            output_dir=Path(self.output_dir) / "execution_volumes",
-            labels_map=labels_map,
-            filename_stems={
-                asset_id: market.candle_plot_stem() for asset_id, market in self.markets.items()
-            },
-            include_asset_ids=[
-                asset_id
-                for asset_id, market in self.markets.items()
-                if market.instrument_class == "option"
-            ],
-        )
+                terminal.write("Plotting execution volumes...\n")
+                self.logger.info("Plotting execution volumes...")
+                plot_execution_volumes_by_asset(
+                    self.repository.get_execution_volumes_by_group(),
+                    output_dir=Path(self.output_dir) / "execution_volumes",
+                    labels_map=labels_map,
+                    filename_stems={
+                        asset_id: market.candle_plot_stem()
+                        for asset_id, market in self.markets.items()
+                    },
+                    include_asset_ids=[
+                        asset_id
+                        for asset_id, market in self.markets.items()
+                        if market.instrument_class == "option"
+                    ],
+                )
 
-        terminal.write("Preparing agents summary...\n")
-        self.last_progress = -1
-        self.show_progress_bar(step=0, total=len(self.agents), step_name="Agents")
-        agent_steps = 0
-        for agent_key, agent in self.agents.items():
-            agent.show_summary()
+            with timings.measure("finalization.agent_reports"):
+                terminal.write("Preparing agents summary...\n")
+                self.last_progress = -1
+                self.show_progress_bar(step=0, total=len(self.agents), step_name="Agents")
+                agent_steps = 0
+                for agent_key, agent in self.agents.items():
+                    agent.show_summary()
 
-            self.show_progress_bar(step=agent_steps, total=len(self.agents), step_name="Agents")
-            agent_steps += 1
+                    self.show_progress_bar(
+                        step=agent_steps, total=len(self.agents), step_name="Agents"
+                    )
+                    agent_steps += 1
 
-        terminal.write("\n\nPreparing markets summary...\n")
-        self.last_progress = -1
-        self.show_progress_bar(step=0, total=len(self.markets), step_name="Markets")
-        market_steps = 0
-        for market_key, market in self.markets.items():
-            market.show_summary()
+            with timings.measure("finalization.market_reports"):
+                terminal.write("\n\nPreparing markets summary...\n")
+                self.last_progress = -1
+                self.show_progress_bar(step=0, total=len(self.markets), step_name="Markets")
+                market_steps = 0
+                for market_key, market in self.markets.items():
+                    market.show_summary()
 
-            self.show_progress_bar(step=market_steps, total=len(self.markets), step_name="Markets")
-            market_steps += 1
+                    self.show_progress_bar(
+                        step=market_steps, total=len(self.markets), step_name="Markets"
+                    )
+                    market_steps += 1
+        timings.persist(self)
 
     def show_progress_bar(
         self, step: int, total: int | None = None, step_name: str = "Steps"
@@ -975,60 +1010,71 @@ class Simulator:
 
     @simulation_ids
     def sod(self, day: int):
-        self.logger.info(f"\nStarting Start-of-Day procedure day: {day} ...")
+        timings = PhaseTimings.for_simulator(self, refresh=True)
+        timings.begin_day(day)
+        with timings.measure("start_of_day"):
+            self.logger.info(f"\nStarting Start-of-Day procedure day: {day} ...")
 
-        self.day = day
-        self.current_time = 0
-        self._market_views = {}
+            self.day = day
+            self.current_time = 0
+            self._market_views = {}
 
-        # drop expired securities
-        # expired_securities = [m_id for m_id, market in self.markets.items() if market.status == "expired"]
-        # or not "active" ?
-        # for m_id in expired_securities:
-        #     self.markets.pop(m_id)
+            # drop expired securities
+            # expired_securities = [m_id for m_id, market in self.markets.items() if market.status == "expired"]
+            # or not "active" ?
+            # for m_id in expired_securities:
+            #     self.markets.pop(m_id)
 
-        for market_key, market in self.markets.items():
-            market.sod()
-            # Security.sod() creates a fresh EventQueue. Give each market/day
-            # its own scenario-derived shuffle stream, independent of global
-            # random state and the order in which queues were instantiated.
-            queue = getattr(market, "event_queue", None)
-            if queue is not None and hasattr(queue, "rand"):
-                identity = getattr(market, "short_name", None) or str(market_key)
-                queue.rand.seed(derive_seed(self.seed, "event_queue", f"{identity}:{day}"))
+            for market_key, market in self.markets.items():
+                market.sod()
+                # Security.sod() creates a fresh EventQueue. Give each market/day
+                # its own scenario-derived shuffle stream, independent of global
+                # random state and the order in which queues were instantiated.
+                queue = getattr(market, "event_queue", None)
+                if queue is not None and hasattr(queue, "rand"):
+                    identity = getattr(market, "short_name", None) or str(market_key)
+                    queue.rand.seed(derive_seed(self.seed, "event_queue", f"{identity}:{day}"))
 
-        for agent_id, agent in self.agents.items():
-            agent.sod()
+            for agent_id, agent in self.agents.items():
+                agent.sod()
 
-        self.logger.info(f"\nStart-of-Day day: {day} procedure completed.")
+            self.logger.info(f"\nStart-of-Day day: {day} procedure completed.")
 
     @simulation_ids
     def eod(self, day: int):
-        self.logger.info(f"\nStarting End-of-Day procedure day: {day} ...")
-        # Decision snapshots are derived state; do not retain them in EOD checkpoints.
-        self._market_views = {}
+        timings = PhaseTimings.for_simulator(self)
+        if timings.day != day:
+            timings.begin_day(day)
+        with timings.measure("end_of_day.base"):
+            self.logger.info(f"\nStarting End-of-Day procedure day: {day} ...")
+            # Decision snapshots are derived state; do not retain them in EOD checkpoints.
+            self._market_views = {}
 
-        for market_key, market in self.markets.items():
-            market.eod()
-            knowledge = self.market_knowledge_by_asset.get(market_key)
+            with timings.measure("end_of_day.market_close_and_persistence"):
+                for market_key, market in self.markets.items():
+                    market.eod()
+                    knowledge = self.market_knowledge_by_asset.get(market_key)
 
-            if knowledge is None:
-                continue
+                    if knowledge is None:
+                        continue
 
-            knowledge.update_eod(
-                close=market.last_traded_price,
-                volume=market.trade_stats.get("volume_buy", 0)
-                + market.trade_stats.get("volume_sell", 0),
-            )
+                    knowledge.update_eod(
+                        close=market.last_traded_price,
+                        volume=market.trade_stats.get("volume_buy", 0)
+                        + market.trade_stats.get("volume_sell", 0),
+                    )
 
-        if self.risk_greeks.get("enabled", False):
-            write_eod_greeks(self, day, self.risk_greeks)
+            with timings.measure("end_of_day.greeks"):
+                if self.risk_greeks.get("enabled", False):
+                    write_eod_greeks(self, day, self.risk_greeks)
 
-        # markets first, then agents - so that the derivatives are already settled and cleared and exercised
-        for agent_id, agent in self.agents.items():
-            agent.eod()
+            # markets first, then agents - so that the derivatives are already settled and cleared and exercised
+            with timings.measure("end_of_day.agent_close_and_persistence"):
+                for agent_id, agent in self.agents.items():
+                    agent.eod()
 
-        self.logger.info(f"\nEnd-of-Day day: {day} procedure completed.")
+            self.logger.info(f"\nEnd-of-Day day: {day} procedure completed.")
+        timings.persist(self)
 
     @simulation_ids
     def run(self) -> None:
