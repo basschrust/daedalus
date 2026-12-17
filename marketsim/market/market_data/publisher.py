@@ -57,6 +57,9 @@ class MarketViewPublisher:
             order_book=depth,
             recent_trades=cls._trades(market, day=day, tick=tick) if active else (),
             recent_bars=cls._bars(market, tick=tick) if active else (),
+            theoretical_price=cls._theoretical_price(market)
+            if active and instrument.is_tradable
+            else None,
         )
 
     @staticmethod
@@ -64,6 +67,20 @@ class MarketViewPublisher:
         # Decimal itself is immutable. Do not retain Price subclass instances
         # (which can carry attributes), numpy scalars or binary-float artifacts.
         return Decimal(value) if isinstance(value, Decimal) else Decimal(str(value))
+
+    @classmethod
+    def _theoretical_price(cls, market: Security) -> Decimal | None:
+        """Evaluate the existing derivative model once for all agents in this tick."""
+        if market.instrument_class == "future":
+            model = getattr(market, "calculate_theoretical_value", None)
+        elif market.instrument_class == "option":
+            model = getattr(market, "get_theoretical_price", None)
+        else:
+            return None
+        # Standalone metadata-only market fixtures have no valuation model.
+        if not callable(model):
+            return None
+        return cls._decimal(model())
 
     @classmethod
     def _instrument(cls, market: Security) -> InstrumentView:

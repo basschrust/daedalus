@@ -18,6 +18,7 @@ from marketsim.market.market_data.participant_view import (
     ParticipantView,
     PendingCommandView,
     PositionView,
+    TradingParametersView,
 )
 
 __all__ = [
@@ -37,4 +38,5 @@ __all__ = [
     "PositionView",
     "PriceLevel",
     "TradeView",
+    "TradingParametersView",
 ]

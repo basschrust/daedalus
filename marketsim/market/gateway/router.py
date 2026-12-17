@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from marketsim.market.fourheap.exchange_events import ModifyOrder
 from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.market_gateway import MarketGateway
 from marketsim.market.gateway.messages import Instruction, OrderInstruction
 from marketsim.market.market_data.participant_publisher import ParticipantViewPublisher
 from marketsim.market.market_data.participant_view import ParticipantReports
+from marketsim.market.market_data.trading_parameters_publisher import TradingParametersPublisher
 from marketsim.market.price import Price
 from marketsim.utils.tick_phases import TickContext
 
@@ -143,6 +146,18 @@ class MarketMessageRouter:
             previous_session_reports=previous_session_reports,
         )
         try:
+            if getattr(type(agent), "requires_trading_parameters", False) is True:
+                participant = replace(
+                    participant,
+                    trading_parameters=TradingParametersPublisher.capture(
+                        agent,
+                        markets,
+                        market_views,
+                        asset_ids=gateway.asset_ids,
+                        day=day,
+                        tick=tick,
+                    ),
+                )
             agent.decide_with_gateway(
                 market_views=market_views, participant_view=participant, gateway=gateway
             )

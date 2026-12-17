@@ -70,6 +70,8 @@ class MarketView:
     order_book: OrderBookView
     recent_trades: tuple[TradeView, ...] = ()
     recent_bars: tuple[BarView, ...] = ()
+    # Model mark derived from prepared market inputs, not an execution price.
+    theoretical_price: Decimal | None = None
 
     @property
     def asset_id(self) -> int:

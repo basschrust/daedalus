@@ -106,6 +106,26 @@ class CashBalanceView:
 
 
 @dataclass(frozen=True, slots=True)
+class TradingParametersView:
+    """Owner-scoped sizing and pricing inputs, not public exchange data.
+
+    A group allocation is represented by its size and this actor's zero-based
+    budget slot, never a roster of peer identities. Fundamental prices are
+    provided only when the existing scenario grants the actor that signal.
+    """
+
+    asset_id: int
+    group_size: int
+    group_slot: int
+    mean_order_quantity: float | None
+    price_std: float
+    volume_factor: float | None
+    fundamental_price: float | None
+    index_option_flow: bool
+    option_otm_distance: float
+
+
+@dataclass(frozen=True, slots=True)
 class ParticipantView:
     """Owner-scoped snapshot plus reports from the previous completed tick.
 
@@ -123,6 +143,7 @@ class ParticipantView:
     open_orders: tuple[OwnOrderView, ...]
     pending_commands: tuple[PendingCommandView, ...]
     reports: ParticipantReports | None
+    trading_parameters: tuple[TradingParametersView, ...] = ()
 
     @property
     def arrivals(self) -> tuple[OrderArrivalView, ...]:
