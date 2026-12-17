@@ -22,6 +22,7 @@ from marketsim.market.market_data.participant_view import (
     PendingCommandView,
     PositionView,
     RelativeMomentumHistoryView,
+    StrategyInputsView,
     TradingParametersView,
 )
 
@@ -46,5 +47,6 @@ __all__ = [
     "PriceLevel",
     "RelativeMomentumHistoryView",
     "TradeView",
+    "StrategyInputsView",
     "TradingParametersView",
 ]

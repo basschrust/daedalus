@@ -1,25 +1,30 @@
 from __future__ import annotations
 
+import math
 import random  # noqa: F401 - legacy test patch target
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import numpy as np
+import numpy as np  # noqa: F401 - legacy test patch target
 
 from marketsim.agent.agent import Agent
 from marketsim.agent.helpers.rng import choice, poisson, random_value
 from marketsim.market import FXRateProvider, Price
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
+from marketsim.market.gateway.messages import OrderInstruction
 from marketsim.market.instruments.security import Security
 from marketsim.market.private_values.private_values import PrivateValues
+from marketsim.utils.tick_phases import TickContext
 
 if TYPE_CHECKING:
     from database.connectors.duckdb_storage import Repository
 
 
 class ZIAgentNotInformed(Agent):
+    requires_strategy_inputs = True
+
     def __init__(
         self,
         *,
@@ -70,8 +75,38 @@ class ZIAgentNotInformed(Agent):
         )
         return estimate
 
-    def take_action(self, current_time: int):
-        for asset_id, market in self.markets.items():
+    def take_action(self, current_time: int) -> None:
+        """Standalone compatibility; managed decisions use the gateway."""
+        if TickContext.current() is not None:
+            raise RuntimeError("Managed ZIAgentNotInformed decisions must use MarketGateway")
+        self._decide(
+            current_time=current_time,
+            day=self.current_day,
+            markets=self.markets,
+            positions=getattr(self, "position", {}),
+        )
+
+    def decide_with_gateway(self, *, market_views, participant_view, gateway) -> None:
+        if (participant_view.agent_id, participant_view.day, participant_view.tick) != (
+            self.agent_id,
+            gateway.day,
+            gateway.tick,
+        ) or gateway.agent_id != self.agent_id:
+            raise RuntimeError("Decision observations belong to another actor or tick")
+        inputs = {entry.asset_id: entry for entry in participant_view.strategy_inputs}
+        views = {asset_id: market_views[asset_id] for asset_id in inputs}
+        self._decide(
+            current_time=gateway.tick,
+            day=gateway.day,
+            markets=views,
+            positions={p.asset_id: p.quantity for p in participant_view.positions},
+            inputs=inputs,
+            gateway=gateway,
+        )
+
+    def _decide(self, *, current_time, day, markets, positions, inputs=None, gateway=None) -> None:
+        order_class = Order if gateway is None else OrderInstruction
+        for asset_id, market in markets.items():
             orders = []
             if random_value(self, purpose="activity", asset_id=asset_id) < self.lam:
                 side = choice(self, [BUY, SELL], purpose="order_side", asset_id=asset_id)
@@ -92,7 +127,7 @@ class ZIAgentNotInformed(Agent):
                 )
 
                 # Cache private value lookup (avoid duplicate computation when eta != 1.0)
-                pv_value = Price(self.pv.value_for_exchange(self.position[asset_id], side))
+                pv_value = Price(self.pv.value_for_exchange(positions[asset_id], side))
 
                 if side == BUY:
                     price = estimate + pv_value - valuation_offset
@@ -102,28 +137,32 @@ class ZIAgentNotInformed(Agent):
 
                 if self.eta != 1.0:
                     base_price = estimate + pv_value
-                    if side == BUY:
-                        best_price = market.order_book.get_best_ask()
-                        if (
-                            base_price - best_price
-                        ) > self.eta * valuation_offset and best_price != np.inf:
-                            price = best_price
-                    else:
-                        best_price = market.order_book.get_best_bid()
-                        if (
-                            best_price - base_price
-                        ) > self.eta * valuation_offset and best_price != np.inf:
+                    best_price = (
+                        market.order_book.get_best_ask()
+                        if side == BUY
+                        else market.order_book.get_best_bid()
+                    )
+                    # Snapshot book access uses +/-inf for an empty side.
+                    # Do not subtract a float sentinel from a Decimal price.
+                    if best_price is not None and math.isfinite(float(best_price)):
+                        best_price = Price(best_price)
+                        improvement = (
+                            base_price - best_price if side == BUY else best_price - base_price
+                        )
+                        if improvement > Decimal(str(self.eta)) * valuation_offset:
                             price = best_price
 
+                if gateway is not None and (quantity <= 0 or price <= 0 or Price(price) <= 0):
+                    continue
                 if price > 0:
-                    order = Order(
+                    order = order_class(
                         order_id=self.next_order_id(),
                         price=Price(price),
-                        quantity=quantity,
+                        quantity=int(quantity),
                         agent_id=self.agent_id,
-                        day=self.current_day,
+                        day=day,
                         time=current_time,
-                        order_type=side,
+                        order_type=int(side),
                         asset_id=asset_id,
                     )
                     orders.append(order)
@@ -132,7 +171,11 @@ class ZIAgentNotInformed(Agent):
                         f"Order not placed as calculated price was negative: {price}, q: {quantity}"
                     )
 
-            market.add_orders(orders)
+            if gateway is None:
+                market.add_orders(orders)
+            else:
+                for order in orders:
+                    gateway.submit(order)
 
     def __str__(self) -> str:
         return f"ZI_non_informed{self.agent_id}"

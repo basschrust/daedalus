@@ -14,6 +14,7 @@ from marketsim.agent.helpers.rng import current_logical_time, poisson, random_va
 from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
+from marketsim.market.gateway.messages import OrderInstruction
 from marketsim.utils.seed import PurposeStreams
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
@@ -29,6 +30,9 @@ class RegimeTraderAgent(Agent):
     With fundamental_price_discovery enabled, stocks with a calibrated
     fundamental process use the log gap to choose direction and intensity.
     """
+
+    requires_strategy_inputs = True
+    requires_regime_inputs = True
 
     def __init__(
         self,
@@ -207,15 +211,56 @@ class RegimeTraderAgent(Agent):
         return (BUY if gap > 0 else SELL, strength)
 
     def take_action(self, current_time: int) -> None:
+        """Standalone compatibility; managed decisions use the gateway."""
+        if TickContext.current() is not None:
+            raise RuntimeError("Managed RegimeTraderAgent decisions must use MarketGateway")
+        self._decide(
+            current_time=current_time,
+            day=self.current_day,
+            markets=self.markets,
+            positions=getattr(self, "position", {}),
+        )
+
+    def decide_with_gateway(self, *, market_views, participant_view, gateway) -> None:
+        if (participant_view.agent_id, participant_view.day, participant_view.tick) != (
+            self.agent_id,
+            gateway.day,
+            gateway.tick,
+        ) or gateway.agent_id != self.agent_id:
+            raise RuntimeError("Decision observations belong to another actor or tick")
+        inputs = {entry.asset_id: entry for entry in participant_view.strategy_inputs}
+        views = {asset_id: market_views[asset_id] for asset_id in inputs}
+        self._decide(
+            current_time=gateway.tick,
+            day=gateway.day,
+            markets=views,
+            positions={p.asset_id: p.quantity for p in participant_view.positions},
+            inputs=inputs,
+            gateway=gateway,
+        )
+
+    def _decide(self, *, current_time, day, markets, positions, inputs=None, gateway=None) -> None:
+        order_class = Order if gateway is None else OrderInstruction
         cfg = self.configuration
-        for asset_id, market in self.markets.items():
+        for asset_id, market in markets.items():
             if market.instrument_class == "index" or (
                 TickContext.current() is not None and market.status != "active"
             ):
                 continue
-            signal = self._fundamental_signal(market)
+            observation = inputs[asset_id] if gateway is not None else None
+            signal = (
+                observation.fundamental_signal
+                if observation is not None
+                else self._fundamental_signal(market)
+            )
             if signal is None:
-                regime = self._market_regime(market, current_time)
+                regime = (
+                    observation.sentiment
+                    if observation is not None
+                    else self._market_regime(market, current_time)
+                )
+                if regime is None:
+                    raise RuntimeError("Missing prepared sentiment")
                 activity = float(cfg["lam"])
                 size_multiplier = 1.0
             else:
@@ -228,12 +273,18 @@ class RegimeTraderAgent(Agent):
                 size_multiplier = min(float(cfg["fundamental_max_size_multiplier"]), 1.0 + strength)
             if regime == 0 or random_value(self, purpose="activity", asset_id=asset_id) >= activity:
                 continue
-            position = self.position[asset_id]
+            position = positions[asset_id]
             max_position = int(cfg["max_position"])
             capacity = max_position - position if regime == BUY else max_position + position
             if capacity <= 0:
                 continue
-            mean_volume = self.get_order_mean_volume(asset_id, fallback=float(cfg["mean_volume"]))
+            mean_volume = (
+                observation.mean_order_quantity
+                if observation is not None
+                else self.get_order_mean_volume(asset_id, fallback=float(cfg["mean_volume"]))
+            )
+            if mean_volume is None:
+                raise RuntimeError("Missing calibrated regime order size")
             draw = poisson(
                 self,
                 mean_volume * size_multiplier,
@@ -250,27 +301,31 @@ class RegimeTraderAgent(Agent):
                 continue
             offset = float(cfg["aggression_ticks"]) * float(cfg["tick_size"])
             limit = float(opposing) + offset if regime == BUY else float(opposing) - offset
-            if limit <= 0:
+            if (
+                not math.isfinite(limit)
+                or limit <= 0
+                or (gateway is not None and Price(limit) <= 0)
+            ):
                 continue
             if regime == BUY and Price(limit) < Price(opposing):
                 raise AssertionError("Regime BUY limit below opposing ask")
             if regime == SELL and Price(limit) > Price(opposing):
                 raise AssertionError("Regime SELL limit above opposing bid")
-            market.add_orders(
-                [
-                    Order(
-                        order_id=self.next_order_id(),
-                        price=Price(limit),
-                        quantity=quantity,
-                        agent_id=self.agent_id,
-                        day=self.current_day,
-                        time=current_time,
-                        order_type=regime,
-                        asset_id=asset_id,
-                        valid_until=current_time + int(cfg["validity_period"]),
-                    )
-                ]
+            order = order_class(
+                order_id=self.next_order_id(),
+                price=Price(limit),
+                quantity=int(quantity),
+                agent_id=self.agent_id,
+                day=day,
+                time=current_time,
+                order_type=int(regime),
+                asset_id=asset_id,
+                valid_until=current_time + int(cfg["validity_period"]),
             )
+            if gateway is None:
+                market.add_orders([order])
+            else:
+                gateway.submit(order)
 
     def get_pos_value(self):
         return (

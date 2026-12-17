@@ -158,6 +158,21 @@ class RelativeMomentumHistoryView:
 
 
 @dataclass(frozen=True, slots=True)
+class StrategyInputsView:
+    """Authorized decision inputs; no exchange or peer object references.
+
+    The asset sequence preserves the agent's configured subscription order.
+    Only the relevant strategy's optional inputs are populated.
+    """
+
+    asset_id: int
+    fundamental_signal: tuple[int, float] | None = None
+    sentiment: int | None = None
+    mean_order_quantity: float | None = None
+    pool_position: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ParticipantView:
     """Owner-scoped snapshot plus reports from the previous completed tick.
 
@@ -178,6 +193,7 @@ class ParticipantView:
     trading_parameters: tuple[TradingParametersView, ...] = ()
     momentum_parameters: tuple[MomentumParametersView, ...] = ()
     relative_momentum_history: RelativeMomentumHistoryView | None = None
+    strategy_inputs: tuple[StrategyInputsView, ...] = ()
 
     @property
     def arrivals(self) -> tuple[OrderArrivalView, ...]:

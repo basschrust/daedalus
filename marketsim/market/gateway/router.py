@@ -11,6 +11,7 @@ from marketsim.market.gateway.messages import Instruction, OrderInstruction
 from marketsim.market.market_data.momentum_publisher import MomentumInputsPublisher
 from marketsim.market.market_data.participant_publisher import ParticipantViewPublisher
 from marketsim.market.market_data.participant_view import ParticipantReports
+from marketsim.market.market_data.strategy_inputs_publisher import StrategyInputsPublisher
 from marketsim.market.market_data.trading_parameters_publisher import TradingParametersPublisher
 from marketsim.market.price import Price
 from marketsim.utils.tick_phases import TickContext
@@ -175,6 +176,18 @@ class MarketMessageRouter:
                 participant = replace(
                     participant,
                     relative_momentum_history=MomentumInputsPublisher.capture_relative(
+                        agent,
+                        markets,
+                        market_views,
+                        asset_ids=gateway.asset_ids,
+                        day=day,
+                        tick=tick,
+                    ),
+                )
+            if getattr(type(agent), "requires_strategy_inputs", False) is True:
+                participant = replace(
+                    participant,
+                    strategy_inputs=StrategyInputsPublisher.capture(
                         agent,
                         markets,
                         market_views,

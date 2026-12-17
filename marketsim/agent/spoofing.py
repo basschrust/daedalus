@@ -7,7 +7,9 @@ from marketsim.agent.agent import Agent
 from marketsim.agent.helpers.rng import choice
 from marketsim.market import FXRateProvider, Price
 from marketsim.market.fourheap.order import Order
+from marketsim.market.gateway.messages import OrderInstruction
 from marketsim.market.private_values.private_values import PrivateValues
+from marketsim.utils.tick_phases import TickContext
 
 if TYPE_CHECKING:
     from database.connectors.duckdb_storage import Repository
@@ -16,6 +18,8 @@ if TYPE_CHECKING:
 
 
 class SpoofingAgent(Agent):
+    requires_strategy_inputs = True
+
     def __init__(
         self,
         *,
@@ -85,11 +89,48 @@ class SpoofingAgent(Agent):
         # print(f'It is time {t} with final time {T} and I observed {val} and my estimate is {rho, estimate}')
         return estimate
 
-    def take_action(self, current_time: int):
-        for asset_id, market in self.markets.items():
+    def take_action(self, current_time: int) -> None:
+        """Standalone compatibility; managed decisions use the gateway."""
+        if TickContext.current() is not None:
+            raise RuntimeError("Managed SpoofingAgent decisions must use MarketGateway")
+        self._decide(
+            current_time=current_time,
+            day=self.current_day,
+            markets=self.markets,
+            positions=getattr(self, "position", {}),
+        )
+
+    def decide_with_gateway(self, *, market_views, participant_view, gateway) -> None:
+        if (participant_view.agent_id, participant_view.day, participant_view.tick) != (
+            self.agent_id,
+            gateway.day,
+            gateway.tick,
+        ) or gateway.agent_id != self.agent_id:
+            raise RuntimeError("Decision observations belong to another actor or tick")
+        inputs = {entry.asset_id: entry for entry in participant_view.strategy_inputs}
+        views = {asset_id: market_views[asset_id] for asset_id in inputs}
+        self._decide(
+            current_time=gateway.tick,
+            day=gateway.day,
+            markets=views,
+            positions={p.asset_id: p.quantity for p in participant_view.positions},
+            inputs=inputs,
+            gateway=gateway,
+        )
+
+    def _decide(self, *, current_time, day, markets, positions, inputs=None, gateway=None) -> None:
+        order_class = Order if gateway is None else OrderInstruction
+        for asset_id, market in markets.items():
             orders = []
             if current_time in self.spoofing_times:
-                market.withdraw_all(agent_id=self.get_id())
+                if gateway is None:
+                    market.withdraw_all(agent_id=self.get_id())
+                else:
+                    gateway.cancel_all(
+                        asset_id=asset_id,
+                        request_id="withdraw-old-quotes",
+                        resting_before_tick=current_time,
+                    )
                 spoof_side = choice(self, [-1, 1], purpose="spoof_side", asset_id=asset_id)
 
                 # TODO - calculate them - we can inspect LOB (just like WTs)!
@@ -107,18 +148,28 @@ class SpoofingAgent(Agent):
                 # 3. add valid_until field to the Order class and cancel each order which reaches this value
                 # (cancel at the beginning of the step)
 
+                # The gateway rejects nonpositive prices and quantities. A
+                # malformed pair must not leave only one instruction buffered.
+                if gateway is not None and (
+                    Price(regular_order_price) <= 0
+                    or Price(spoofing_order_price) <= 0
+                    or not 0 < int(self.order_size) < 1 << 31
+                    or not 0 < int(self.spoofing_size) < 1 << 31
+                ):
+                    continue
+
                 # Regular order.
                 # self.logger.info(f"Normalizers fundamental: {self.normalizers['fundamental'].__class__}")
-                regular_order = Order(
+                regular_order = order_class(
                     order_id=self.next_order_id(),
                     price=Price(
                         float(regular_order_price)
                     ),  # * float(self.normalizers["fundamental"])),
-                    quantity=self.order_size,
+                    quantity=int(self.order_size),
                     agent_id=self.get_id(),
-                    day=self.current_day,
+                    day=day,
                     time=current_time,
-                    order_type=-1 * spoof_side,
+                    order_type=-int(spoof_side),
                     asset_id=asset_id,
                     valid_until=current_time + 100,
                 )
@@ -127,22 +178,26 @@ class SpoofingAgent(Agent):
                 # Spoofing Order
                 # TODO: we have to cancel the order very quickly, before it is executed!
                 # TODO: but the traders to be tricked are HBL - so they have to trade some reasonable volume!
-                spoofing_order = Order(
+                spoofing_order = order_class(
                     order_id=self.next_order_id(),
                     price=Price(
                         float(spoofing_order_price)
                     ),  # * float(self.normalizers["fundamental"])),
-                    quantity=self.spoofing_size,
+                    quantity=int(self.spoofing_size),
                     agent_id=self.get_id(),
-                    day=self.current_day,
+                    day=day,
                     time=current_time,
-                    order_type=spoof_side,
+                    order_type=int(spoof_side),
                     asset_id=asset_id,
                     valid_until=current_time + 2,  # TODO: check, maybe +1 would be enough
                 )
                 orders.append(spoofing_order)
 
-            market.add_orders(orders)
+            if gateway is None:
+                market.add_orders(orders)
+            else:
+                for order in orders:
+                    gateway.submit(order)
 
     def __str__(self):
         return f"SP{self.agent_id}"
