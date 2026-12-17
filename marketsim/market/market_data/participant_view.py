@@ -210,6 +210,23 @@ class OptionMakerInputsView:
 
 
 @dataclass(frozen=True, slots=True)
+class FuturesReplicationView:
+    """Detached linear replication basket for one futures contract series."""
+
+    asset_id: int
+    multiplier: Decimal
+    coefficients: tuple[tuple[int, Decimal], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ArbitrageInputsView:
+    """Ordered subscriptions, including inactive futures with settled exposure."""
+
+    futures: tuple[FuturesReplicationView, ...]
+    stock_ids: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class ParticipantView:
     """Owner-scoped snapshot plus reports from the previous completed tick.
 
@@ -233,6 +250,7 @@ class ParticipantView:
     strategy_inputs: tuple[StrategyInputsView, ...] = ()
     market_maker_inputs: MarketMakerInputsView | None = None
     option_maker_inputs: OptionMakerInputsView | None = None
+    arbitrage_inputs: ArbitrageInputsView | None = None
 
     @property
     def arrivals(self) -> tuple[OrderArrivalView, ...]:

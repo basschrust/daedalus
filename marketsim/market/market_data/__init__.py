@@ -9,10 +9,12 @@ from marketsim.market.market_data.market_view import (
 )
 from marketsim.market.market_data.order_book_view import OrderBookView, PriceLevel
 from marketsim.market.market_data.participant_view import (
+    ArbitrageInputsView,
     CashBalanceView,
     CommandAcknowledgement,
     DailyMomentumBar,
     DailyMomentumHistory,
+    FuturesReplicationView,
     MarketMakerInputsView,
     MarketMakerParametersView,
     MomentumParametersView,
@@ -31,11 +33,13 @@ from marketsim.market.market_data.participant_view import (
 )
 
 __all__ = [
+    "ArbitrageInputsView",
     "BarView",
     "CashBalanceView",
     "CommandAcknowledgement",
     "DailyMomentumBar",
     "DailyMomentumHistory",
+    "FuturesReplicationView",
     "IndexComponentView",
     "InstrumentView",
     "MarketMakerInputsView",

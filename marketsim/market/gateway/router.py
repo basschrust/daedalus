@@ -8,6 +8,7 @@ from marketsim.market.fourheap.exchange_events import ModifyOrder
 from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.market_gateway import MarketGateway
 from marketsim.market.gateway.messages import Instruction, OrderInstruction
+from marketsim.market.market_data.arbitrage_publisher import ArbitrageInputsPublisher
 from marketsim.market.market_data.market_maker_publisher import MarketMakerInputsPublisher
 from marketsim.market.market_data.momentum_publisher import MomentumInputsPublisher
 from marketsim.market.market_data.option_maker_publisher import OptionMakerInputsPublisher
@@ -214,6 +215,18 @@ class MarketMessageRouter:
                 participant = replace(
                     participant,
                     option_maker_inputs=OptionMakerInputsPublisher.capture(
+                        agent,
+                        markets,
+                        market_views,
+                        asset_ids=gateway.asset_ids,
+                        day=day,
+                        tick=tick,
+                    ),
+                )
+            if getattr(type(agent), "requires_arbitrage_inputs", False) is True:
+                participant = replace(
+                    participant,
+                    arbitrage_inputs=ArbitrageInputsPublisher.capture(
                         agent,
                         markets,
                         market_views,
