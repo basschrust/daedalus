@@ -15,15 +15,25 @@ from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.messages import OrderInstruction
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.observation_requirements import (
+    ObservationChannel,
+    ObservationRequest,
+)
 from marketsim.market.private_values.private_values import PrivateValues
-from marketsim.utils.tick_phases import TickContext
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from database.connectors.duckdb_storage import Repository
+
+    from marketsim.market.gateway.market_gateway import MarketGateway
+    from marketsim.market.market_data.market_view import MarketView
+    from marketsim.market.market_data.participant_view import ParticipantView
 
 
 class ZIAgentNotInformed(Agent):
-    requires_strategy_inputs = True
+    def information_requirements(self) -> tuple[ObservationRequest, ...]:
+        return (ObservationRequest(ObservationChannel.SCENARIO_SIGNALS),)
 
     def __init__(
         self,
@@ -75,18 +85,13 @@ class ZIAgentNotInformed(Agent):
         )
         return estimate
 
-    def take_action(self, current_time: int) -> None:
-        """Standalone compatibility; managed decisions use the gateway."""
-        if TickContext.current() is not None:
-            raise RuntimeError("Managed ZIAgentNotInformed decisions must use MarketGateway")
-        self._decide(
-            current_time=current_time,
-            day=self.current_day,
-            markets=self.markets,
-            positions=getattr(self, "position", {}),
-        )
-
-    def decide_with_gateway(self, *, market_views, participant_view, gateway) -> None:
+    def take_action(
+        self,
+        *,
+        market_views: Mapping[int, MarketView],
+        participant_view: ParticipantView,
+        gateway: MarketGateway,
+    ) -> None:
         if (participant_view.agent_id, participant_view.day, participant_view.tick) != (
             self.agent_id,
             gateway.day,

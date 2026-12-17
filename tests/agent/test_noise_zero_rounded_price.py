@@ -5,10 +5,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from marketsim.agent.noise_agent import NoiseAgent
 from marketsim.market.fourheap.constants import BUY
 from marketsim.market.price import Price
 from marketsim.utils.distributed_ids import OwnedOrderIds
+from tests.standalone_actions import StandaloneActions
 
 
 @pytest.mark.parametrize(
@@ -63,7 +63,7 @@ def test_noise_order_validates_quantized_price(raw_price, expected):
         patch("marketsim.agent.noise_agent.random.choice", return_value=BUY),
         patch("marketsim.agent.noise_agent.np.random.normal", return_value=0.0),
     ):
-        NoiseAgent.take_action(agent, current_time=2)
+        StandaloneActions.noise_agent(agent, current_time=2)
 
     if expected is None:
         market.add_orders.assert_not_called()

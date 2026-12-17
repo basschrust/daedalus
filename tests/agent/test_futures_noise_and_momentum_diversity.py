@@ -10,6 +10,7 @@ from marketsim.agent.noise_agent import NoiseAgent
 from marketsim.agent.relative_momentum_agent import RelativeMomentumAgent
 from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY
+from tests.standalone_actions import StandaloneActions
 
 
 def _market():
@@ -54,7 +55,7 @@ def test_automatic_futures_liquidity_is_shared_within_group(tmp_path):
     ):
         for tick in range(1, 11):
             for agent in agents:
-                agent.take_action(current_time=tick)
+                StandaloneActions.run(agent, current_time=tick)
 
     # The automatic 8.5x futures recovery is a GROUP budget, not a per-agent
     # multiplier: 1000 historical contracts * 0.02 * 8.5 = 170 contracts.
@@ -81,7 +82,7 @@ def test_futures_noise_can_take_fairly_priced_available_liquidity(tmp_path):
         patch("marketsim.agent.noise_agent.np.random.poisson", return_value=2),
         patch("marketsim.agent.noise_agent.np.random.normal", return_value=0),
     ):
-        agent.take_action(current_time=1)
+        StandaloneActions.run(agent, current_time=1)
 
     order = market.add_orders.call_args.args[0][0]
     assert order.order_type == BUY
@@ -107,7 +108,7 @@ def test_futures_noise_does_not_cross_implausibly_wide_quote(tmp_path):
         patch("marketsim.agent.noise_agent.np.random.poisson", return_value=2),
         patch("marketsim.agent.noise_agent.np.random.normal", return_value=0),
     ):
-        agent.take_action(current_time=1)
+        StandaloneActions.run(agent, current_time=1)
 
     order = market.add_orders.call_args.args[0][0]
     assert order.price == Price(3000)
@@ -202,7 +203,7 @@ def test_synthetic_futures_with_zero_dispersion_preserve_fair_price(tmp_path):
         patch.object(agent, "get_order_price_std", return_value=0.0),
         patch("marketsim.agent.noise_agent.np.random.normal", return_value=0),
     ):
-        agent.take_action(current_time=1)
+        StandaloneActions.run(agent, current_time=1)
     assert market.add_orders.call_args.args[0][0].price == Price(3000)
 
 
@@ -224,7 +225,7 @@ def test_historical_futures_zero_dispersion_preserves_fair_price(tmp_path):
         patch.object(agent, "get_order_price_std", return_value=0.0),
         patch("marketsim.agent.noise_agent.np.random.normal", return_value=0),
     ):
-        agent.take_action(current_time=1)
+        StandaloneActions.run(agent, current_time=1)
     assert market.add_orders.call_args.args[0][0].price == Price(3000)
 
 
@@ -244,5 +245,5 @@ def test_explicit_futures_multiplier_preserves_legacy_arrival_rate(tmp_path):
     market.agents = {agent.agent_id: agent}
     agent.sim_time = 20
     with patch("marketsim.agent.noise_agent.random.random", return_value=0.5):
-        agent.take_action(current_time=1)
+        StandaloneActions.run(agent, current_time=1)
     market.add_orders.assert_not_called()

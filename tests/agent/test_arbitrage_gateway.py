@@ -23,6 +23,7 @@ from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.price import Price
 from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds
 from marketsim.utils.tick_phases import TickController, TickPhase
+from tests.standalone_actions import StandaloneActions
 
 
 class ForbiddenAccess:
@@ -160,7 +161,7 @@ def prepare(markets, *, tick, day=0):
 
 
 def isolate(agent, seen):
-    original = agent.decide_with_gateway
+    original = agent.take_action
 
     def decide(**kwargs):
         seen.append(kwargs["participant_view"])
@@ -174,7 +175,7 @@ def isolate(agent, seen):
             for name, value in saved.items():
                 setattr(agent, name, value)
 
-    agent.decide_with_gateway = decide
+    agent.take_action = decide
 
 
 def dispatch(agent, markets, *, tick=1, day=0):
@@ -303,7 +304,7 @@ def test_publisher_rejects_foreign_owner_and_stale_view(monkeypatch):
                     agent, markets, bad, asset_ids={101}, day=0, tick=1
                 )
             with pytest.raises(RuntimeError, match="must use MarketGateway"):
-                agent.take_action(1)
+                StandaloneActions.run(agent, 1)
 
 
 def test_gateway_and_legacy_order_parity(monkeypatch):
@@ -333,7 +334,7 @@ def test_gateway_and_legacy_order_parity(monkeypatch):
                 market.withdraw_all = lambda *, agent_id, withdraw=withdraw: withdraw(
                     agent_id=agent_id, current_time=1
                 )
-            agent.take_action(1)
+            StandaloneActions.run(agent, 1)
         results.append(
             (
                 {

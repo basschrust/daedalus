@@ -13,8 +13,11 @@ from marketsim.agent.helpers.index_arbitrage_portfolio import (
 )
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
+from marketsim.market.market_data.observation_requirements import (
+    ObservationChannel,
+    ObservationRequest,
+)
 from marketsim.market.price import Price
-from marketsim.utils.tick_phases import TickContext
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -33,7 +36,8 @@ class IndexFuturesArbitrageAgent(Agent):
     otherwise caused thousands of one-sided submissions on day zero.
     """
 
-    requires_arbitrage_inputs = True
+    def information_requirements(self) -> tuple[ObservationRequest, ...]:
+        return (ObservationRequest(ObservationChannel.FUTURES_REPLICATION),)
 
     def __init__(
         self,
@@ -186,54 +190,7 @@ class IndexFuturesArbitrageAgent(Agent):
         )
         self.last_order_time[asset_id] = tick
 
-    def take_action(self, current_time: int) -> None:
-        """Standalone compatibility; managed decisions use the gateway."""
-        if TickContext.current() is not None:
-            raise RuntimeError("Managed arbitrage decisions must use MarketGateway")
-        self._reset_submission_day(self.current_day)
-        self._rebalance_all_stock_hedges(current_time=current_time)
-        for asset_id, future in self.markets.items():
-            if future.instrument_class != "future" or future.status != "active":
-                continue
-            if self._on_cooldown(asset_id, current_time):
-                continue
-            if hasattr(future, "calculate_theoretical_value"):
-                fair_value = float(future.calculate_theoretical_value())
-            else:
-                fair_value = float(future.underlying.calculate_value())
-            if not math.isfinite(fair_value) or fair_value <= 0:
-                continue
-            instruction = self._future_order(
-                asset_id=asset_id,
-                fair_value=fair_value,
-                best_bid=future.order_book.get_best_bid(),
-                best_ask=future.order_book.get_best_ask(),
-                position=int(self.futures_position.get(asset_id, 0)),
-            )
-            if instruction is None:
-                continue
-            side, quantity, price = instruction
-            future.withdraw_all(agent_id=self.agent_id)
-            if price <= 0:
-                continue
-            future.add_orders(
-                [
-                    Order(
-                        order_id=self.next_order_id(),
-                        price=price,
-                        quantity=quantity,
-                        agent_id=self.agent_id,
-                        day=self.current_day,
-                        time=current_time,
-                        order_type=side,
-                        asset_id=asset_id,
-                        valid_until=current_time + self.validity_period,
-                    )
-                ]
-            )
-            self._record_submission(asset_id, quantity, current_time)
-
-    def decide_with_gateway(
+    def take_action(
         self,
         *,
         market_views: Mapping[int, MarketView],

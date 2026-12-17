@@ -13,7 +13,10 @@ from marketsim.agent.helpers.mm_instrument_limits import InstrumentLimitMixin
 from marketsim.agent.helpers.quote_ladder import quote_ladder_prices
 from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
-from marketsim.market.fourheap.order import Order
+from marketsim.market.market_data.observation_requirements import (
+    ObservationChannel,
+    ObservationRequest,
+)
 from marketsim.market.price import Price
 from marketsim.utils.tick_phases import TickContext
 
@@ -32,7 +35,9 @@ class MMZOHAgent(InstrumentLimitMixin, Agent):
     # A MM which just takes into account last traded price and sets new order ladder
     # symmetrically on both sides of this last traded price in each rebalance period
     ###
-    requires_market_maker_inputs = True
+
+    def information_requirements(self) -> tuple[ObservationRequest, ...]:
+        return (ObservationRequest(ObservationChannel.QUOTE_CALIBRATION),)
 
     def __init__(
         self,
@@ -228,7 +233,7 @@ class MMZOHAgent(InstrumentLimitMixin, Agent):
                 quotes.append((side, price, int(quantity)))
         return quotes
 
-    def decide_with_gateway(
+    def take_action(
         self,
         *,
         market_views: Mapping[int, MarketView],
@@ -300,59 +305,6 @@ class MMZOHAgent(InstrumentLimitMixin, Agent):
                     price=price,
                     quantity=quantity,
                 )
-
-    def take_action(self, current_time: int) -> None:
-        """Standalone compatibility adapter; managed decisions use the gateway."""
-        if TickContext.current() is not None:
-            raise RuntimeError("Managed MMZOHAgent decisions must use MarketGateway")
-        for asset_id, market in self.markets.items():
-            if not getattr(market, "is_tradable", True):
-                continue
-            if self.volume_by_asset.get(asset_id, 0) <= 0:
-                continue
-            orders = []
-            if self.should_rebalance(current_time):
-                market.withdraw_all(agent_id=self.agent_id)
-                estimate = market.last_traded_price
-                amplitude = 0.0
-                if market.instrument_class == "stock":
-                    amplitude = self.get_recent_amplitude(market)
-                elif market.instrument_class == "future":
-                    underlying = market.underlying
-                    estimate = (
-                        market.calculate_theoretical_value()
-                        if underlying.instrument_class == "index"
-                        else Price(underlying.last_traded_price)
-                    )
-                schedule = None
-                if getattr(market, "price_rule_set", None) is not None:
-                    dates = getattr(market, "simulation_dates", None)
-                    as_of = (
-                        dates[self.current_day] if dates and self.current_day < len(dates) else None
-                    )
-                    schedule = market.load_price_rule_schedule(as_of=as_of)
-                for side, price, quantity in self._quote_ladder(
-                    asset_id=asset_id,
-                    instrument_class=market.instrument_class,
-                    estimate=estimate,
-                    best_bid=market.order_book.get_best_bid(),
-                    best_ask=market.order_book.get_best_ask(),
-                    amplitude=amplitude,
-                    schedule=schedule,
-                ):
-                    orders.append(
-                        Order(
-                            order_id=self.next_order_id(),
-                            price=price,
-                            quantity=quantity,
-                            agent_id=self.agent_id,
-                            day=self.current_day,
-                            time=current_time,
-                            order_type=side,
-                            asset_id=asset_id,
-                        )
-                    )
-            market.add_orders(orders)
 
     def get_pos_value(self) -> float:
         return 0

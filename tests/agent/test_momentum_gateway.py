@@ -25,6 +25,7 @@ from marketsim.market.price import Price
 from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds
 from marketsim.utils.seed import LogicalTimeStreams, philox_rng
 from marketsim.utils.tick_phases import TickController, TickPhase
+from tests.standalone_actions import StandaloneActions
 
 
 class ForbiddenAccess:
@@ -176,7 +177,7 @@ def records(markets):
 
 
 def isolate(agent, seen, extra=()):
-    original = agent.decide_with_gateway
+    original = agent.take_action
 
     def decide(**kwargs):
         seen.append(kwargs["participant_view"])
@@ -192,7 +193,7 @@ def isolate(agent, seen, extra=()):
             for name, value in saved.items():
                 setattr(agent, name, value)
 
-    agent.decide_with_gateway = decide
+    agent.take_action = decide
 
 
 @pytest.mark.parametrize(
@@ -233,7 +234,7 @@ def test_momentum_order_and_rng_parity(monkeypatch, mode, tick, side, position):
                 seen[0].momentum_parameters[0].previous_close = 999
         else:
             with logical_tick(day=0, tick=tick):
-                agent.take_action(tick)
+                StandaloneActions.run(agent, tick)
         return (
             records(markets),
             agent.order_ids.snapshot(),
@@ -305,8 +306,8 @@ def test_relative_rebalance_parity_cash_funding_and_history_isolation(monkeypatc
             assert seen[1].relative_momentum_history is None
         else:
             with logical_tick(day=0, tick=0):
-                agent.take_action(0)
-                agent.take_action(0)
+                StandaloneActions.run(agent, 0)
+                StandaloneActions.run(agent, 0)
         return sorted(records(markets), key=lambda row: row["order_id"])
 
     old, new = scenario(False), scenario(True)
@@ -349,7 +350,7 @@ def test_managed_legacy_action_rejected(cls, monkeypatch):
     controller, _ = prepare(markets, tick=0)
     with controller.phase(TickPhase.DECISION), controller.actor(agent.agent_id):
         with pytest.raises(RuntimeError, match="MarketGateway"):
-            agent.take_action(0)
+            StandaloneActions.run(agent, 0)
 
 
 def test_passive_gateway_is_inactive_and_does_not_consume_rng_or_ids(monkeypatch):
@@ -388,8 +389,7 @@ def test_simulator_dispatches_all_three_new_paths_and_matches(monkeypatch):
     passive.order_ids = OwnedOrderIds(owner_id=19)
     rest(markets[7])
     for agent in (momentum, relative, passive):
-        agent.take_action = Mock(side_effect=AssertionError("Legacy action called"))
-        agent.decide_with_gateway = Mock(wraps=agent.decide_with_gateway)
+        agent.take_action = Mock(wraps=agent.take_action)
     sim = object.__new__(Simulator)
     sim.day = 0
     sim.current_time = 1
@@ -400,8 +400,7 @@ def test_simulator_dispatches_all_three_new_paths_and_matches(monkeypatch):
     sim.step()
     assert sim.current_time == 2
     for agent in sim.agents.values():
-        agent.decide_with_gateway.assert_called_once()
-        agent.take_action.assert_not_called()
+        agent.take_action.assert_called_once()
     assert len(records(markets)) == 1
     assert len(markets[7]._executions) == 1
 

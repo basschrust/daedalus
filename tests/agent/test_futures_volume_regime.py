@@ -6,11 +6,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from marketsim.agent.noise_agent import _FUTURES_PARTICIPATION_FACTOR, NoiseAgent
+from marketsim.agent.noise_agent import _FUTURES_PARTICIPATION_FACTOR
 from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY
 from marketsim.market.volume_regime import VolumeRegime
 from marketsim.utils.distributed_ids import OwnedOrderIds
+from tests.standalone_actions import StandaloneActions
 
 
 def _market():
@@ -88,7 +89,7 @@ def _act(agent, tick=1, poisson_result=9999):
         patch("marketsim.agent.noise_agent.np.random.normal", return_value=0),
         patch("marketsim.agent.noise_agent.np.random.poisson", return_value=poisson_result) as draw,
     ):
-        NoiseAgent.take_action(agent, current_time=tick)
+        StandaloneActions.noise_agent(agent, current_time=tick)
     return draw
 
 

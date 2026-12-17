@@ -7,6 +7,7 @@ import pytest
 
 from marketsim.agent.momentum import MomentumAgent
 from marketsim.market.fourheap.constants import BUY, SELL
+from tests.standalone_actions import StandaloneActions
 
 
 def make_agent(**config):
@@ -88,7 +89,7 @@ def test_daily_mode_trades_from_tick_zero():
     )
 
     with patch("marketsim.agent.momentum.np.random.poisson", return_value=100):
-        agent.take_action(current_time=0)
+        StandaloneActions.run(agent, current_time=0)
 
     order = market.add_orders.call_args.args[0][0]
     assert order.order_type == BUY
@@ -98,7 +99,7 @@ def test_daily_mode_trades_from_tick_zero():
 def test_intraday_mode_waits_for_lookback():
     agent, market = make_agent(momentum_mode="intraday")
 
-    agent.take_action(current_time=4)
+    StandaloneActions.run(agent, current_time=4)
 
     market.add_orders.assert_not_called()
 
@@ -107,7 +108,7 @@ def test_intraday_mode_buys_on_positive_momentum():
     agent, market = make_agent(momentum_mode="intraday")
 
     with patch("marketsim.agent.momentum.np.random.poisson", return_value=100):
-        agent.take_action(current_time=5)
+        StandaloneActions.run(agent, current_time=5)
 
     order = market.add_orders.call_args.args[0][0]
     assert order.order_type == BUY
@@ -122,7 +123,7 @@ def test_position_limit_prevents_additional_buying():
     )
     agent.position[market.asset_id] = agent.q_max
 
-    agent.take_action(current_time=0)
+    StandaloneActions.run(agent, current_time=0)
 
     market.add_orders.assert_not_called()
 
@@ -136,7 +137,7 @@ def test_missing_ask_prevents_buy_order(quote):
     )
     market.order_book.get_best_ask.return_value = quote
 
-    agent.take_action(current_time=0)
+    StandaloneActions.run(agent, current_time=0)
 
     market.add_orders.assert_not_called()
 
@@ -150,7 +151,7 @@ def test_daily_bearish_signal_creates_sell_order():
     market.completed_daily_closes = [90.0]
 
     with patch("marketsim.agent.momentum.np.random.poisson", return_value=100):
-        agent.take_action(current_time=0)
+        StandaloneActions.run(agent, current_time=0)
 
     order = market.add_orders.call_args.args[0][0]
     assert order.order_type == SELL

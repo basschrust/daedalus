@@ -9,6 +9,7 @@ from marketsim.agent import hbl_agent
 from marketsim.agent.hbl_agent import HBLAgent
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.price import Price
+from tests.standalone_actions import StandaloneActions
 
 
 def _market(asset_id, *, optimized):
@@ -54,7 +55,7 @@ def test_invalid_hbl_quote_skips_only_that_market(monkeypatch, side, optimized, 
     monkeypatch.setattr(hbl_agent, "choice", lambda *args, **kwargs: side)
     monkeypatch.setattr(hbl_agent, "random_value", lambda *args, **kwargs: 0.5)
 
-    agent.take_action(current_time=3)
+    StandaloneActions.run(agent, current_time=3)
 
     bad.add_orders.assert_not_called()
     good.add_orders.assert_called_once()

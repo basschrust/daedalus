@@ -13,20 +13,30 @@ from marketsim.agent.helpers.rng import poisson, random_value
 from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
+from marketsim.market.market_data.observation_requirements import (
+    ObservationChannel,
+    ObservationRequest,
+)
 from marketsim.market.price import Price
-from marketsim.utils.tick_phases import TickContext
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from database.connectors.duckdb_storage import Repository
 
+    from marketsim.market.gateway.market_gateway import MarketGateway
     from marketsim.market.instruments.security import Security
+    from marketsim.market.market_data.market_view import MarketView
+    from marketsim.market.market_data.participant_view import ParticipantView
 
 
 class MomentumAgent(Agent):
     ### Momentum Agent -
     # Momentum Agent trades using moving average to catch the market trend
     ###
-    requires_momentum_parameters = True
+
+    def information_requirements(self) -> tuple[ObservationRequest, ...]:
+        return (ObservationRequest(ObservationChannel.MOMENTUM_HISTORY),)
 
     def __init__(
         self,
@@ -111,18 +121,13 @@ class MomentumAgent(Agent):
         pair = self.daily_close_pair(market, lookback)
         return pair[0] / pair[1] - 1.0 if pair is not None else 0.0
 
-    def take_action(self, current_time: int) -> None:
-        """Standalone compatibility; managed decisions use the gateway."""
-        if TickContext.current() is not None:
-            raise RuntimeError("Managed MomentumAgent decisions must use MarketGateway")
-        self._decide(
-            current_time=current_time,
-            day=self.current_day,
-            markets=self.markets,
-            positions=self.position,
-        )
-
-    def decide_with_gateway(self, *, market_views, participant_view, gateway) -> None:
+    def take_action(
+        self,
+        *,
+        market_views: Mapping[int, MarketView],
+        participant_view: ParticipantView,
+        gateway: MarketGateway,
+    ) -> None:
         if (participant_view.agent_id, participant_view.day, participant_view.tick) != (
             self.agent_id,
             gateway.day,

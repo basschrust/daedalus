@@ -125,7 +125,7 @@ class MarketMessageRouter:
         timings: PhaseTimings | None = None,
         observations: ObservationService | None = None,
     ) -> None:
-        """Opt-in strategy dispatch, while legacy take_action remains unchanged."""
+        """Dispatch the participant through the single strategy interface."""
         context = TickContext.require_owner(agent_id, tick=tick)
         if context is None or context.day != day or agent.agent_id != agent_id:
             raise RuntimeError("Gateway dispatch requires the authenticated participant")
@@ -155,7 +155,7 @@ class MarketMessageRouter:
             )
             with timings.measure("decision.strategy"):
                 with timings.measure(f"decision.strategy.{type(agent).__name__}"):
-                    agent.decide_with_gateway(
+                    agent.take_action(
                         market_views=market_views, participant_view=participant, gateway=gateway
                     )
         finally:

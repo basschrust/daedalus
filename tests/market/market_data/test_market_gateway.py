@@ -35,7 +35,10 @@ class Participant:
         self.decision = Mock()
         self.record_valuation = Mock()
 
-    def decide_with_gateway(self, **kwargs):
+    def information_requirements(self):
+        return ()
+
+    def take_action(self, **kwargs):
         self.decision(**kwargs)
 
 
@@ -410,7 +413,7 @@ def test_failed_decision_does_not_forward_partially_buffered_instructions():
     assert held[0]._close() == ()
 
 
-def test_simulator_dispatches_opt_in_agents_using_published_views():
+def test_simulator_dispatches_agents_using_published_views():
     from marketsim.simulator.simulator import Simulator
 
     market = market_fixture()

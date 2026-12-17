@@ -8,6 +8,7 @@ import pytest
 from marketsim.agent.market_maker_zoh import MMZOHAgent
 from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY, SELL
+from tests.standalone_actions import StandaloneActions
 
 
 def expected_mm_volume(
@@ -169,7 +170,7 @@ def test_zero_historical_volume_disables_quoting(tmp_path):
 
     assert mm.volume_by_asset[1] == 0
 
-    mm.take_action(current_time=0)
+    StandaloneActions.run(mm, current_time=0)
 
     market.add_orders.assert_not_called()
 
@@ -192,7 +193,7 @@ def test_mm_uses_calibrated_quantity_in_orders(tmp_path):
     mm = make_mm([market], tmp_path)
 
     # Position is initially neutral.
-    mm.take_action(current_time=0)
+    StandaloneActions.run(mm, current_time=0)
 
     market.withdraw_all.assert_called_once_with(agent_id=mm.agent_id)
     market.add_orders.assert_called_once()
@@ -214,7 +215,7 @@ def test_multiasset_orders_use_correct_quantities(tmp_path):
     kgh = make_market(2, "KGH.WA", [80_000])
 
     mm = make_mm([pko, kgh], tmp_path)
-    mm.take_action(current_time=0)
+    StandaloneActions.run(mm, current_time=0)
 
     pko_orders = pko.add_orders.call_args.args[0]
     kgh_orders = kgh.add_orders.call_args.args[0]

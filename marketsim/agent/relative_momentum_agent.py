@@ -10,6 +10,7 @@ import math
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pandas as pd
 
@@ -22,11 +23,22 @@ from marketsim.agent.strategies.relative_momentum import (
 from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
-from marketsim.utils.tick_phases import TickContext
+from marketsim.market.market_data.observation_requirements import (
+    ObservationChannel,
+    ObservationRequest,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from marketsim.market.gateway.market_gateway import MarketGateway
+    from marketsim.market.market_data.market_view import MarketView
+    from marketsim.market.market_data.participant_view import ParticipantView
 
 
 class RelativeMomentumAgent(Agent):
-    requires_relative_momentum_history = True
+    def information_requirements(self) -> tuple[ObservationRequest, ...]:
+        return (ObservationRequest(ObservationChannel.DAILY_HISTORY),)
 
     def __init__(
         self,
@@ -146,25 +158,13 @@ class RelativeMomentumAgent(Agent):
             and self._last_rebalance_day != day
         )
 
-    def take_action(self, current_time: int) -> None:
-        """Standalone compatibility; managed decisions use the gateway."""
-        if TickContext.current() is not None:
-            raise RuntimeError("Managed RelativeMomentumAgent decisions must use MarketGateway")
-        if not self.rebalance_due(day=self.current_day, tick=current_time):
-            return
-        self._last_rebalance_day = self.current_day
-        histories, symbols, as_of = self._histories()
-        self._rebalance(
-            histories=histories,
-            symbols=symbols,
-            as_of=as_of,
-            positions=self.position,
-            cash=self.get_cash_balance(currency=self.base_currency),
-            current_time=current_time,
-            day=self.current_day,
-        )
-
-    def decide_with_gateway(self, *, market_views, participant_view, gateway) -> None:
+    def take_action(
+        self,
+        *,
+        market_views: Mapping[int, MarketView],
+        participant_view: ParticipantView,
+        gateway: MarketGateway,
+    ) -> None:
         if (participant_view.agent_id, participant_view.day, participant_view.tick) != (
             self.agent_id,
             gateway.day,

@@ -123,16 +123,15 @@ def test_generic_requests_use_registered_providers_and_private_owner_scope():
     }
 
 
-def test_explicit_empty_declaration_overrides_legacy_flag_and_mocks_do_not_opt_in():
+def test_explicit_empty_declaration_and_missing_contract():
     class Empty:
-        requires_order_flow = True
-
         def information_requirements(self):
             return ()
 
     service = ObservationService(day=0, tick=0)
     assert service.requests_for(Empty()) == ()
-    assert service.requests_for(Mock()) == ()
+    with pytest.raises(AttributeError):
+        service.requests_for(object())
 
 
 @pytest.mark.parametrize("lookback", [None, 0, -1, True, 2.5])

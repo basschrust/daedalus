@@ -23,6 +23,7 @@ from marketsim.market.price import Price
 from marketsim.market.valuation_libs.BlackScholes import BSCall, BSPut
 from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds
 from marketsim.utils.tick_phases import TickController, TickPhase
+from tests.standalone_actions import StandaloneActions
 
 
 class ForbiddenAccess:
@@ -141,7 +142,7 @@ def prepare(markets, tick, *, day=0):
 
 
 def isolate(agent, seen):
-    original = agent.decide_with_gateway
+    original = agent.take_action
 
     def decide(**kwargs):
         seen.append(kwargs["participant_view"])
@@ -164,7 +165,7 @@ def isolate(agent, seen):
             for name, value in saved.items():
                 setattr(agent, name, value)
 
-    agent.decide_with_gateway = decide
+    agent.take_action = decide
 
 
 def decide(agent, markets, tick, *, day=0):
@@ -395,7 +396,7 @@ def test_legacy_and_gateway_single_series_quote_parity(monkeypatch):
             decide(agent, markets, 0)
         else:
             with logical_tick(day=0, tick=0):
-                agent.take_action(0)
+                StandaloneActions.run(agent, 0)
         return (
             [record.copy() for record in option._submitted_order_records.values()],
             commands(option, 0),
@@ -421,7 +422,7 @@ def test_publisher_requires_owner_and_current_observations(monkeypatch):
                     agent, markets, bad, asset_ids={7}, day=0, tick=0
                 )
             with pytest.raises(RuntimeError, match="must use MarketGateway"):
-                agent.take_action(0)
+                StandaloneActions.run(agent, 0)
 
 
 def test_two_underlyings_never_net_each_others_delta(monkeypatch):

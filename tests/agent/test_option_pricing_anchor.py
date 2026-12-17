@@ -3,13 +3,13 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from marketsim.agent.helpers.rng import run_agent_action
 from marketsim.agent.noise_agent import NoiseAgent
 from marketsim.market import Price
 from marketsim.market.fourheap.exchange_events import CancelAllOrders
 from marketsim.market.fourheap.order import Order
 from marketsim.market.instruments.option import Option
 from marketsim.market.instruments.security import Security
+from tests.standalone_actions import StandaloneActions
 
 
 def test_option_opening_mark_tracks_current_model_price() -> None:
@@ -54,7 +54,7 @@ def test_noise_quotes_options_from_theory_not_stale_last_trade(tmp_path) -> None
         patch("marketsim.agent.noise_agent.np.random.normal", return_value=0.0),
         patch.object(agent, "get_order_quantity", return_value=1),
     ):
-        agent.take_action(current_time=1)
+        StandaloneActions.run(agent, current_time=1)
     order = market.add_orders.call_args.args[0][0]
     assert order.price == Price(6.75)
     market.get_theoretical_price.assert_called_once_with()
@@ -84,7 +84,7 @@ def test_zero_history_option_mm_submits_real_orders(option, repository, monkeypa
     option.sod()
     monkeypatch.setattr(maker, "calculate_greeks", lambda: None)
     monkeypatch.setattr(maker, "hedge", lambda *, current_time: None)
-    run_agent_action(maker, day=maker.current_day, tick=0)
+    StandaloneActions.at(maker, day=maker.current_day, tick=0)
     events = option.event_queue.get_activities(current_time=0)
     orders = [event for event in events if isinstance(event, Order)]
     withdrawals = [event for event in events if isinstance(event, CancelAllOrders)]

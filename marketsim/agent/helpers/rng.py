@@ -37,12 +37,6 @@ def logical_tick(*, day: int, tick: int):
         _logical_time.reset(token)
 
 
-def run_agent_action(agent, *, day: int, tick: int):
-    """Worker boundary: supply simulation time explicitly, never wall time."""
-    with logical_tick(day=day, tick=tick):
-        return agent.take_action(current_time=tick)
-
-
 def _rng_for(agent, purpose: str | None, asset_id: int | None, slot: str):
     streams = getattr(agent, "rng_streams", None)
     if isinstance(streams, PurposeStreams):
@@ -51,9 +45,7 @@ def _rng_for(agent, purpose: str | None, asset_id: int | None, slot: str):
         if isinstance(streams, LogicalTimeStreams):
             address = current_logical_time()
             if address is None:
-                raise RuntimeError(
-                    "Logical-time RNG draw outside logical_tick; use run_agent_action"
-                )
+                raise RuntimeError("Logical-time RNG draw outside logical_tick")
             day, tick = address
             return streams.at(purpose, asset_id, day=day, tick=tick, slot=slot)
         return streams.get(purpose, asset_id)

@@ -1,7 +1,7 @@
 from unittest.mock import patch
 
-from marketsim.agent.helpers.rng import run_agent_action
 from marketsim.agent.option_market_maker_zoh import OptionMMZOHAgent
+from tests.standalone_actions import StandaloneActions
 
 
 def test_option_mm_handles_empty_order_book(
@@ -25,4 +25,4 @@ def test_option_mm_handles_empty_order_book(
             return_value=float("inf"),
         ),
     ):
-        run_agent_action(agent_option_mm, day=agent_option_mm.current_day, tick=0)
+        StandaloneActions.at(agent_option_mm, day=agent_option_mm.current_day, tick=0)

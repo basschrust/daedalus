@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 from loguru import logger
 
-from marketsim.agent.helpers.rng import logical_tick, run_agent_action
+from marketsim.agent.helpers.rng import logical_tick
 from marketsim.agent.option_market_maker_zoh import OptionMMZOHAgent
 from marketsim.market.fourheap.event_queue import EventQueue
 from marketsim.market.fourheap.exchange_events import CancelAllOrders
@@ -140,7 +140,8 @@ def test_withdrawal_uses_dispatch_clock_and_preserves_information_until_executio
         views.append(market.order_book.get_best_bid())
 
     for action in (withdraw, observe):
-        run_agent_action(SimpleNamespace(take_action=action), day=0, tick=1)
+        with logical_tick(day=0, tick=1):
+            action(current_time=1)
     assert views == [Price(100), Price(100)]
     assert _live(market) == [original]
     assert not market._order_cancellations
@@ -343,10 +344,11 @@ def test_decision_invocation_order_does_not_change_withdrawing_agents_results():
                     ]
                 )
 
-            return SimpleNamespace(take_action=action)
+            return action
 
         for agent_id in (2, 1) if reverse else (1, 2):
-            run_agent_action(decide(agent_id), day=0, tick=1)
+            with logical_tick(day=0, tick=1):
+                decide(agent_id)(current_time=1)
         assert observations == {1: (Price(100), Price(101)), 2: (Price(100), Price(101))}
         _advance(market, 1)
         return (

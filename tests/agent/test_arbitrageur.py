@@ -6,6 +6,7 @@ import pytest
 from marketsim.agent.arbitrageur import IndexFuturesArbitrageAgent
 from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY, SELL
+from tests.standalone_actions import StandaloneActions
 
 
 @pytest.fixture
@@ -82,7 +83,7 @@ def get_order(future):
 def test_overpriced_future_is_sold(make_agent):
     agent, future, _ = make_agent(bid=3030, ask=3031)
 
-    agent.take_action(1)
+    StandaloneActions.run(agent, 1)
 
     order = get_order(future)
     assert order.order_type == SELL
@@ -93,7 +94,7 @@ def test_overpriced_future_is_sold(make_agent):
 def test_underpriced_future_is_bought(make_agent):
     agent, future, _ = make_agent(bid=2969, ask=2970)
 
-    agent.take_action(1)
+    StandaloneActions.run(agent, 1)
 
     order = get_order(future)
     assert order.order_type == BUY
@@ -103,7 +104,7 @@ def test_underpriced_future_is_bought(make_agent):
 def test_no_trade_within_threshold(make_agent):
     agent, future, _ = make_agent(bid=3002, ask=3003)
 
-    agent.take_action(1)
+    StandaloneActions.run(agent, 1)
 
     future.add_orders.assert_not_called()
 
@@ -122,7 +123,7 @@ def test_position_limit(make_agent, position, bid, ask):
         ask=ask,
     )
 
-    agent.take_action(1)
+    StandaloneActions.run(agent, 1)
 
     future.add_orders.assert_not_called()
 
@@ -139,7 +140,7 @@ def test_adaptive_order_size(make_agent):
         },
     )
 
-    agent.take_action(1)
+    StandaloneActions.run(agent, 1)
 
     order = get_order(future)
     assert order.order_type == SELL
@@ -159,7 +160,7 @@ def test_adaptive_size_respects_capacity(make_agent):
         },
     )
 
-    agent.take_action(1)
+    StandaloneActions.run(agent, 1)
 
     order = get_order(future)
     assert order.order_type == BUY
@@ -169,7 +170,7 @@ def test_adaptive_size_respects_capacity(make_agent):
 def test_missing_quotes(make_agent):
     agent, future, _ = make_agent(bid=None, ask=None)
 
-    agent.take_action(1)
+    StandaloneActions.run(agent, 1)
 
     future.add_orders.assert_not_called()
 
@@ -178,7 +179,7 @@ def test_inactive_future(make_agent):
     agent, future, _ = make_agent(bid=3030, ask=3031)
     future.status = "inactive"
 
-    agent.take_action(1)
+    StandaloneActions.run(agent, 1)
 
     future.add_orders.assert_not_called()
 
@@ -192,13 +193,13 @@ def test_order_cooldown(make_agent):
         },
     )
 
-    agent.take_action(1)
-    agent.take_action(2)
-    agent.take_action(3)
+    StandaloneActions.run(agent, 1)
+    StandaloneActions.run(agent, 2)
+    StandaloneActions.run(agent, 3)
 
     assert future.add_orders.call_count == 1
 
-    agent.take_action(4)
+    StandaloneActions.run(agent, 4)
 
     assert future.add_orders.call_count == 2
 
@@ -216,7 +217,7 @@ def test_closing_long_never_reverses_position(make_agent):
         },
     )
 
-    agent.take_action(1)
+    StandaloneActions.run(agent, 1)
 
     order = get_order(future)
     assert order.order_type == SELL
@@ -236,7 +237,7 @@ def test_closing_short_never_reverses_position(make_agent):
         },
     )
 
-    agent.take_action(1)
+    StandaloneActions.run(agent, 1)
 
     order = get_order(future)
     assert order.order_type == BUY
@@ -363,7 +364,7 @@ def test_flat_portfolio_does_not_trade_stocks(make_agent):
         ask=3001,
     )
 
-    agent.take_action(current_time=1)
+    StandaloneActions.run(agent, current_time=1)
 
     stock.add_orders.assert_not_called()
     future.add_orders.assert_not_called()
@@ -376,6 +377,8 @@ def test_combined_hedge_nets_overlapping_futures(
 
     # The fixture uses one constituent stock.
     # Add another future with identical index exposure.
+    from types import SimpleNamespace
+
     second_future = SimpleNamespace(
         asset_id=102,
         instrument_class="future",
@@ -395,6 +398,8 @@ def test_combined_hedge_submits_one_stock_order(
     make_agent,
 ):
     agent, future, stock = make_agent(position=-2)
+
+    from types import SimpleNamespace
 
     second_future = SimpleNamespace(
         asset_id=102,

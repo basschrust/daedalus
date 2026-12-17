@@ -22,6 +22,7 @@ from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.price import Price
 from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds
 from marketsim.utils.tick_phases import TickController, TickPhase
+from tests.standalone_actions import StandaloneActions
 
 
 class ForbiddenAccess:
@@ -140,7 +141,7 @@ def dispatch(agent, markets, *, tick, day=0):
 
 
 def isolate(agent, seen):
-    original = agent.decide_with_gateway
+    original = agent.take_action
 
     def decide(**kwargs):
         seen.append(kwargs["participant_view"])
@@ -161,7 +162,7 @@ def isolate(agent, seen):
             for name, value in saved.items():
                 setattr(agent, name, value)
 
-    agent.decide_with_gateway = decide
+    agent.take_action = decide
 
 
 def records(markets):
@@ -209,7 +210,7 @@ def test_exact_legacy_gateway_quote_parity(monkeypatch, position, executed, ampl
                 inputs.assets[0].amplitude = 999
         else:
             with logical_tick(day=0, tick=0):
-                agent.take_action(0)
+                StandaloneActions.run(agent, 0)
         commands = [
             command
             for market in markets.values()
@@ -253,7 +254,7 @@ def test_volume_trigger_preserves_subscription_order_and_completed_volume(monkey
             dispatch(agent, markets, tick=1)
         else:
             with logical_tick(day=0, tick=1):
-                agent.take_action(1)
+                StandaloneActions.run(agent, 1)
         return records(markets), agent.cum_volume, agent.last_rebalance_time
 
     legacy, managed = scenario(False), scenario(True)
@@ -341,7 +342,7 @@ def test_legacy_entry_point_is_rejected_in_managed_tick(monkeypatch):
     controller, _ = prepare(markets, tick=0)
     with controller.phase(TickPhase.DECISION), controller.actor(17):
         with pytest.raises(RuntimeError, match="must use MarketGateway"):
-            agent.take_action(0)
+            StandaloneActions.run(agent, 0)
 
 
 def test_fill_updates_inventory_and_next_ladder_capacity(monkeypatch):
@@ -418,7 +419,7 @@ def test_legacy_generic_futures_branch(monkeypatch, underlying_kind, expected):
             future.calculate_theoretical_value.assert_called_once_with()
         else:
             with logical_tick(day=0, tick=0):
-                agent.take_action(0)
+                StandaloneActions.run(agent, 0)
         return records(markets), agent.order_ids.snapshot()
 
     legacy, managed = scenario(False), scenario(True)

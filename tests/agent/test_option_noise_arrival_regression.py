@@ -5,10 +5,10 @@ from types import SimpleNamespace
 import pytest
 
 from marketsim.agent import noise_agent as noise_module
-from marketsim.agent.noise_agent import NoiseAgent
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.price import Price
 from marketsim.utils.distributed_ids import OwnedOrderIds
+from tests.standalone_actions import StandaloneActions
 
 
 class Book:
@@ -43,7 +43,7 @@ class Market:
 
 
 class NoiseFixture:
-    """Use the production take_action without setting up a DB-backed Agent."""
+    """Use the strategy regression adapter without a DB-backed Agent."""
 
     def __init__(self, market, historical):
         self.markets = {7: market}
@@ -73,7 +73,7 @@ class NoiseFixture:
         return 0.2
 
     def act(self):
-        NoiseAgent.take_action(self, 0)
+        StandaloneActions.noise_agent(self, 0)
 
 
 def _stub_random(monkeypatch, first=0.0, second=0.0):

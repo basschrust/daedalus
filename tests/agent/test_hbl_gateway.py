@@ -31,6 +31,7 @@ from marketsim.market.price import Price
 from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds
 from marketsim.utils.seed import LogicalTimeStreams
 from marketsim.utils.tick_phases import TickController, TickPhase
+from tests.standalone_actions import StandaloneActions
 
 
 class ForbiddenAccess:
@@ -143,7 +144,7 @@ def scenario(monkeypatch, *, lookback=1):
 
 
 def isolate(agent, seen):
-    original = agent.decide_with_gateway
+    original = agent.take_action
 
     def decide(**kwargs):
         seen.append(kwargs["participant_view"])
@@ -157,7 +158,7 @@ def isolate(agent, seen):
             for name, value in saved.items():
                 setattr(agent, name, value)
 
-    agent.decide_with_gateway = decide
+    agent.take_action = decide
 
 
 def test_partial_fills_and_cancel_are_root_aggregated_and_cutoff_is_strict():
@@ -346,7 +347,7 @@ def test_managed_hbl_order_invariant_to_peer_decision_order(monkeypatch, lookbac
                         )
                     else:
                         with pytest.raises(RuntimeError, match="must use MarketGateway"):
-                            agent.take_action(1)
+                            StandaloneActions.run(agent, 1)
                         MarketMessageRouter.dispatch(
                             agent, {7: market}, views, agent_id=17, day=0, tick=1, session_ticks=40
                         )
@@ -409,7 +410,7 @@ def test_standalone_and_managed_hbl_use_same_detached_belief_and_rng(monkeypatch
                 )
         else:
             with logical_tick(day=0, tick=1):
-                agent.take_action(1)
+                StandaloneActions.run(agent, 1)
         (submitted,) = [
             record
             for record in market._submitted_order_records.values()

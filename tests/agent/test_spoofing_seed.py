@@ -9,6 +9,7 @@ import numpy as np
 from marketsim.agent.spoofing import SpoofingAgent
 from marketsim.market.price import Price
 from marketsim.utils.seed import derive_seed
+from tests.standalone_actions import StandaloneActions
 
 
 def _order_sides(root_seed: int) -> tuple[int, ...]:
@@ -29,7 +30,7 @@ def _order_sides(root_seed: int) -> tuple[int, ...]:
 
     sides = []
     for tick in range(16):
-        agent.take_action(current_time=tick)
+        StandaloneActions.run(agent, current_time=tick)
         regular, spoofing = market.add_orders.call_args.args[0]
         assert regular.order_type == -spoofing.order_type
         sides.append(spoofing.order_type)

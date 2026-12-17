@@ -28,7 +28,10 @@ class Participant:
         self.record_valuation = Mock()
         self.eod = Mock()
 
-    def decide_with_gateway(self, *, market_views, participant_view, gateway):
+    def information_requirements(self):
+        return ()
+
+    def take_action(self, *, market_views, participant_view, gateway):
         from marketsim.agent.helpers.rng import random_value
 
         quantity = 1 + int(10 * random_value(self, purpose="quantity", asset_id=7))

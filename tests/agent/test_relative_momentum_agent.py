@@ -4,14 +4,14 @@ import math
 from datetime import date, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pandas as pd
 import pytest
 
 from marketsim.agent.relative_momentum_agent import RelativeMomentumAgent
 from marketsim.agent.strategies.relative_momentum import MomentumSettings
-from marketsim.market.price import Price
+from tests.standalone_actions import StandaloneActions
 
 
 def _agent():
@@ -34,6 +34,8 @@ def _agent():
 
 
 def _market():
+    from marketsim.market import Price
+
     start = date(2026, 11, 4)
     hist = pd.DataFrame(
         {
@@ -72,12 +74,12 @@ def test_rebalance_submits_cash_funded_order_only_once():
     agent = _agent()
     market = _market()
     agent.markets = {1: market}
-    agent.take_action(0)
+    StandaloneActions.run(agent, 0)
     assert market.add_orders.call_count == 1
     order = market.add_orders.call_args.args[0][0]
     assert order.day == 0
     assert order.quantity == 83
-    agent.take_action(0)
+    StandaloneActions.run(agent, 0)
     assert market.add_orders.call_count == 1
 
 
@@ -86,7 +88,7 @@ def test_different_currency_is_not_sized_as_base_currency():
     market = _market()
     market.currency = "USD"
     agent.markets = {1: market}
-    agent.take_action(0)
+    StandaloneActions.run(agent, 0)
     market.add_orders.assert_not_called()
 
 
@@ -97,7 +99,7 @@ def test_rebalance_falls_back_to_last_price_for_invalid_ask(best_ask):
     market.order_book.get_best_ask = lambda: best_ask
     agent.markets = {1: market}
 
-    agent.take_action(0)
+    StandaloneActions.run(agent, 0)
 
     market.add_orders.assert_called_once()
     order = market.add_orders.call_args.args[0][0]
@@ -113,7 +115,7 @@ def test_rebalance_uses_valid_best_ask():
     market.order_book.get_best_ask = lambda: 12.50
     agent.markets = {1: market}
 
-    agent.take_action(0)
+    StandaloneActions.run(agent, 0)
 
     order = market.add_orders.call_args.args[0][0]
 
@@ -130,11 +132,13 @@ def test_rebalance_falls_back_to_last_price_for_invalid_bid():
     agent.markets = {1: market}
 
     # No selected instruments => sell existing position.
+    from unittest.mock import patch
+
     with patch(
         "marketsim.agent.relative_momentum_agent.equal_weight_targets",
         return_value={"ABC": 0.0},
     ):
-        agent.take_action(0)
+        StandaloneActions.run(agent, 0)
 
     market.add_orders.assert_called_once()
     order = market.add_orders.call_args.args[0][0]

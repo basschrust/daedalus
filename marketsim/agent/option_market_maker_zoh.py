@@ -9,12 +9,16 @@ from typing import TYPE_CHECKING
 
 from marketsim.agent.agent import Agent
 from marketsim.agent.helpers.mm_instrument_limits import InstrumentLimitMixin
-from marketsim.agent.helpers.option_liquidity import option_otm_distance, otm_penalty
+from marketsim.agent.helpers.option_liquidity import otm_penalty
 from marketsim.market import FXRateProvider, Price, Security
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.exchange_events import CancelAllOrders, OwnOrderObservation
 from marketsim.market.fourheap.order import Order
 from marketsim.market.historical_volume import historical_volume
+from marketsim.market.market_data.observation_requirements import (
+    ObservationChannel,
+    ObservationRequest,
+)
 from marketsim.market.valuation_libs.BlackScholes import BSCall, BSPut
 from marketsim.utils.tick_phases import TickContext
 
@@ -45,7 +49,8 @@ class _UnderlyingRebalanceState:
 class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
     """Quote individual option series and hedge aggregate risk per underlying."""
 
-    requires_option_maker_inputs = True
+    def information_requirements(self) -> tuple[ObservationRequest, ...]:
+        return (ObservationRequest(ObservationChannel.OPTION_MODEL),)
 
     def __init__(
         self,
@@ -279,58 +284,7 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
                     quotes.append((SELL, ask, sell))
         return quotes
 
-    def take_action(self, current_time: int):
-        """Standalone compatibility only; managed ticks must use the gateway."""
-        if TickContext.current() is not None:
-            raise RuntimeError("Managed OptionMMZOHAgent decisions must use MarketGateway")
-        for option_id, market in self.option_markets.items():
-            orders = []
-            if self.should_rebalance(current_time=current_time, market=market):
-                market.withdraw_all(agent_id=self.agent_id)
-                active_otm = (
-                    float(self.configuration["option_otm_spread_strength"]) > 0
-                    or float(self.configuration["option_otm_size_strength"]) > 0
-                )
-                spot = float(market.underlying.last_traded_price)
-                sigma = float(market.volatility)
-                greeks = OptionMMZOHAgent._unit_greeks(
-                    spot=spot,
-                    strike=market.strike,
-                    rate=market.r,
-                    volatility=sigma,
-                    expiration=market.expiration,
-                    day=self.current_day,
-                    option_side=market.option_side,
-                )
-                quotes = OptionMMZOHAgent._quote_ladder(
-                    self,
-                    option_id=option_id,
-                    estimate=market.get_theoretical_price(),
-                    best_bid=market.order_book.get_best_bid(),
-                    best_ask=market.order_book.get_best_ask(),
-                    spot=spot,
-                    sigma=sigma,
-                    delta=float(greeks["delta"]),
-                    distance=option_otm_distance(market) if active_otm else 0.0,
-                )
-                for side, price, quantity in quotes:
-                    orders.append(
-                        Order(
-                            order_id=self.next_order_id(),
-                            price=price,
-                            quantity=quantity,
-                            agent_id=self.agent_id,
-                            day=self.current_day,
-                            time=current_time,
-                            order_type=side,
-                            asset_id=option_id,
-                        )
-                    )
-            market.add_orders(orders)
-        self.calculate_greeks()
-        self.hedge(current_time=current_time)
-
-    def decide_with_gateway(
+    def take_action(
         self,
         *,
         market_views: Mapping[int, MarketView],

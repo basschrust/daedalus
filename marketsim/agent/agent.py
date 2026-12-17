@@ -19,6 +19,7 @@ from marketsim.database.agent_execution_activity import load_agent_daily_trade_v
 from marketsim.loggers.basic import setup_agent_logger
 from marketsim.market import FXRateProvider
 from marketsim.market.knowledge.market_knowledge import MarketKnowledge
+from marketsim.market.market_data.observation_requirements import ObservationRequest
 from marketsim.market.price import Price
 from marketsim.plot.agent_portfolio_report import (
     plot_agent_history_multicurrency,
@@ -26,10 +27,15 @@ from marketsim.plot.agent_portfolio_report import (
 from marketsim.utils.id_generator import id_generator
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from database.connectors.duckdb_storage import Repository
 
     from marketsim.market import Future, Security
     from marketsim.market.fourheap import MatchedOrder
+    from marketsim.market.gateway.market_gateway import MarketGateway
+    from marketsim.market.market_data.market_view import MarketView
+    from marketsim.market.market_data.participant_view import ParticipantView
 
 
 def to_money(value) -> Decimal:
@@ -171,10 +177,20 @@ class Agent(ABC):
             self.order_ids = id_generator.root_ids_for(self.agent_id)
         return self.order_ids.next_root()
 
+    def information_requirements(self) -> tuple[ObservationRequest, ...]:
+        """Optional observation channels; public and own-account views are standard."""
+        return ()
+
     @abstractmethod
-    def take_action(self, current_time: int) -> None:
-        # for each of its markets put the orders of the agent
-        pass
+    def take_action(
+        self,
+        *,
+        market_views: Mapping[int, MarketView],
+        participant_view: ParticipantView,
+        gateway: MarketGateway,
+    ) -> None:
+        """Decide from detached observations and submit instructions via the gateway."""
+        raise NotImplementedError
 
     @abstractmethod
     def get_pos_value(self) -> float:

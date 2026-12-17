@@ -5,10 +5,9 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from marketsim.agent.noise_agent import NoiseAgent
-from marketsim.agent.option_market_maker_zoh import OptionMMZOHAgent
 from marketsim.market.fourheap.constants import BUY
 from marketsim.utils.distributed_ids import OwnedOrderIds
+from tests.standalone_actions import StandaloneActions
 
 
 class Book:
@@ -76,7 +75,7 @@ def noise_stub(market, daily):
 def test_noise_options_without_history_never_fallback_to_stock_order(monkeypatch):
     monkeypatch.setattr("marketsim.agent.noise_agent.random.random", lambda: 0)
     market = OptionMarket()
-    NoiseAgent.take_action(noise_stub(market, 0), 0)
+    StandaloneActions.noise_agent(noise_stub(market, 0), 0)
     assert market.orders == []
 
 
@@ -86,7 +85,7 @@ def test_noise_synthetic_option_with_no_history_gets_one_contract(monkeypatch):
     monkeypatch.setattr("marketsim.agent.noise_agent.np.random.normal", lambda **kw: 0)
     market = OptionMarket()
     agent = noise_stub(market, None)
-    NoiseAgent.take_action(agent, 0)
+    StandaloneActions.noise_agent(agent, 0)
     assert len(market.orders) == 1
     assert market.orders[0].quantity == 1
 
@@ -98,8 +97,8 @@ def test_noise_option_submitted_size_is_bounded_by_group_share(monkeypatch):
     monkeypatch.setattr("marketsim.agent.noise_agent.np.random.normal", lambda **kwargs: 0)
     market = OptionMarket()
     agent = noise_stub(market, 20)
-    NoiseAgent.take_action(agent, 0)
-    NoiseAgent.take_action(agent, 1)
+    StandaloneActions.noise_agent(agent, 0)
+    StandaloneActions.noise_agent(agent, 1)
     # 20 historical contracts/day * 0.3% group share / 8 agents;
     # ceil allowance is one per agent, never the stock-sized 250 fallback.
     assert len(market.orders) == 1
@@ -141,7 +140,7 @@ def test_option_mm_concentrates_thin_book_and_derives_spread_from_option_risk():
         calculate_greeks=lambda: None,
         hedge=lambda **kwargs: None,
     )
-    OptionMMZOHAgent.take_action(mm, 0)
+    StandaloneActions.option_market_maker_zoh(mm, 0)
     assert calls == [(7, 3, 1)]
     assert len(market.orders) == 2  # one bid and one ask, not six tiny orders
     assert all(o.quantity == 3 for o in market.orders)

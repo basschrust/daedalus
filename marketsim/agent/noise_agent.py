@@ -17,9 +17,12 @@ from marketsim.market.fourheap.order import Order
 from marketsim.market.historical_volume import historical_volume
 from marketsim.market.instruments.security import Security
 from marketsim.market.market_data.market_view import MarketView
+from marketsim.market.market_data.observation_requirements import (
+    ObservationChannel,
+    ObservationRequest,
+)
 from marketsim.market.price import Price
 from marketsim.market.private_values.private_values import PrivateValues
-from marketsim.utils.tick_phases import TickContext
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -98,7 +101,8 @@ class NoiseAgent(Agent):
     Noise agent - aware only of last traded price and his own position (but this also only roughly)
     """
 
-    requires_trading_parameters = True
+    def information_requirements(self) -> tuple[ObservationRequest, ...]:
+        return (ObservationRequest(ObservationChannel.TRADING_CALIBRATION),)
 
     def __init__(
         self,
@@ -175,20 +179,7 @@ class NoiseAgent(Agent):
     def estimate_fundamental(self, current_time: int) -> Price:
         raise  # should not be used for noise agent
 
-    def take_action(self, current_time: int) -> None:
-        """Compatibility for standalone strategy fixtures, not managed simulation ticks."""
-        if TickContext.current() is not None:
-            raise RuntimeError("Managed NoiseAgent decisions must use MarketGateway")
-        NoiseAgent._decide(
-            self,
-            current_time=current_time,
-            day=self.current_day,
-            markets=self.markets,
-            positions=getattr(self, "position", {}),
-            futures_positions=getattr(self, "futures_position", {}),
-        )
-
-    def decide_with_gateway(
+    def take_action(
         self,
         *,
         market_views: Mapping[int, MarketView],

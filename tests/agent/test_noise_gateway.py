@@ -22,6 +22,7 @@ from marketsim.market.private_values.private_values import PrivateValues
 from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds
 from marketsim.utils.seed import LogicalTimeStreams
 from marketsim.utils.tick_phases import TickController, TickPhase
+from tests.standalone_actions import StandaloneActions
 
 
 class ForbiddenAccess:
@@ -186,7 +187,7 @@ def test_noise_gateway_preserves_legacy_logical_time_stock_and_futures_orders(mo
             dispatch(actor, markets, controller, views)
         else:
             with logical_tick(day=0, tick=0):
-                actor.take_action(0)
+                StandaloneActions.run(actor, 0)
         return order_fields(markets), dict(actor.future_daily_volume)
 
     legacy, gateway = scenario(False), scenario(True)
@@ -201,7 +202,7 @@ def test_strategy_uses_only_detached_inputs_and_private_filled_inventory(monkeyp
     actor.get_order_mean_volume = Mock(return_value=3.0)
     deterministic_draws(monkeypatch)
     controller, views = prepare(markets)
-    original = actor.decide_with_gateway
+    original = actor.take_action
     captured = []
 
     def isolated(**kwargs):
@@ -227,7 +228,7 @@ def test_strategy_uses_only_detached_inputs_and_private_filled_inventory(monkeyp
             for name, value in saved.items():
                 setattr(actor, name, value)
 
-    actor.decide_with_gateway = isolated
+    actor.take_action = isolated
     dispatch(actor, markets, controller, views)
     assert captured[0].position_for(8).quantity == 3
     assert [row[2] for row in order_fields(markets)] == [1, -1]
@@ -252,14 +253,14 @@ def test_futures_budget_allocation_uses_own_slot_not_peer_roster(monkeypatch):
     )
     deterministic_draws(monkeypatch)
     controller, views = prepare(markets)
-    original = actor.decide_with_gateway
+    original = actor.take_action
     seen = []
 
     def capture(**kwargs):
         seen.extend(kwargs["participant_view"].trading_parameters)
         original(**kwargs)
 
-    actor.decide_with_gateway = capture
+    actor.take_action = capture
     dispatch(actor, markets, controller, views)
     assert (seen[0].group_size, seen[0].group_slot) == (3, 1)
     assert not hasattr(seen[0], "members")
@@ -348,7 +349,7 @@ def test_inactive_market_is_not_traded_and_managed_legacy_path_is_disabled(monke
         pass
     with other.phase(TickPhase.DECISION), other.actor(17):
         with pytest.raises(RuntimeError, match="must use MarketGateway"):
-            actor.take_action(1)
+            StandaloneActions.run(actor, 1)
 
 
 def test_simulator_dispatches_migrated_noise_agent(monkeypatch):
@@ -357,7 +358,7 @@ def test_simulator_dispatches_migrated_noise_agent(monkeypatch):
     markets = {7: market(7)}
     actor = noise(markets, monkeypatch=monkeypatch)
     actor.get_order_mean_volume = Mock(return_value=20.0)
-    actor.take_action = Mock(side_effect=AssertionError("Legacy dispatch"))
+    actor.take_action = Mock(wraps=actor.take_action)
     actor.record_valuation = Mock()
     deterministic_draws(monkeypatch, quantity=3)
     sim = object.__new__(Simulator)
@@ -368,7 +369,7 @@ def test_simulator_dispatches_migrated_noise_agent(monkeypatch):
     sim.agents = {17: actor}
     sim.lob_plot_interval = 10
     sim.step()
-    actor.take_action.assert_not_called()
+    actor.take_action.assert_called_once()
     assert sim.current_time == 1
     assert len(order_fields(markets)) == 1
     assert order_fields(markets)[0][4] == 3
@@ -384,14 +385,14 @@ def test_fundamental_signal_is_private_and_not_a_public_market_mark(monkeypatch)
     actor.mean_spread = Price(0)
     deterministic_draws(monkeypatch, quantity=3)
     controller, views = prepare(markets)
-    original = actor.decide_with_gateway
+    original = actor.take_action
     seen = []
 
     def capture(**kwargs):
         seen.extend(kwargs["participant_view"].trading_parameters)
         original(**kwargs)
 
-    actor.decide_with_gateway = capture
+    actor.take_action = capture
     dispatch(actor, markets, controller, views)
     assert seen[0].fundamental_price == 120.0
     assert views[7].last_traded_price == Decimal(100)

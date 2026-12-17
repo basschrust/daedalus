@@ -24,7 +24,7 @@ from marketsim.agent import (
     WashTradingAgent,
     ZIAgentNotInformed,
 )
-from marketsim.agent.helpers.rng import logical_tick, run_agent_action
+from marketsim.agent.helpers.rng import logical_tick
 from marketsim.agent.regime_trader import RegimeTraderAgent
 from marketsim.agent.washtrading import WashTradingPool
 from marketsim.analysis.report import MarketRealismReport
@@ -814,34 +814,26 @@ class Simulator:
 
             # DECISION: all agents see the same completed exchange state. They can
             # enqueue their own commands, but cannot execute or read peer inboxes.
-            gateway_agents = []
             public_views = self.market_views
             with timings.measure("decision"), controller.phase(TickPhase.DECISION):
                 for agent_id, agent in self.agents.items():
                     with controller.actor(agent_id):
-                        # Class-level opt-in avoids interpreting dynamic Mock attributes
-                        # as a new strategy interface. Legacy agents are not migrated yet.
-                        if callable(getattr(type(agent), "decide_with_gateway", None)):
-                            gateway_agents.append(agent_id)
-                            with logical_tick(day=self.day, tick=tick):
-                                MarketMessageRouter.dispatch(
-                                    agent,
-                                    self.markets,
-                                    public_views,
-                                    agent_id=agent_id,
-                                    day=self.day,
-                                    tick=tick,
-                                    session_ticks=self.sim_time,
-                                    observations=observations,
-                                    previous_session_reports=(
-                                        getattr(self, "_gateway_final_reports", {}).get(agent_id)
-                                        if tick == 0
-                                        else None
-                                    ),
-                                )
-                        else:
-                            with timings.measure("decision.strategy_legacy"):
-                                run_agent_action(agent, day=self.day, tick=tick)
+                        with logical_tick(day=self.day, tick=tick):
+                            MarketMessageRouter.dispatch(
+                                agent,
+                                self.markets,
+                                public_views,
+                                agent_id=agent_id,
+                                day=self.day,
+                                tick=tick,
+                                session_ticks=self.sim_time,
+                                observations=observations,
+                                previous_session_reports=(
+                                    getattr(self, "_gateway_final_reports", {}).get(agent_id)
+                                    if tick == 0
+                                    else None
+                                ),
+                            )
             if tick == 0:
                 self._gateway_final_reports = {}
 
@@ -893,15 +885,15 @@ class Simulator:
                 with timings.measure("valuation.portfolios"):
                     for agent in self.agents.values():
                         agent.record_valuation(current_time=tick)
-                # Keep only opt-in agents' final-tick reports across SoD's ledger
+                # Keep all participants' final-tick reports across SoD's ledger
                 # reset. Immutable records are checkpoint-safe; no live objects.
-                if gateway_agents and tick == self.sim_time - 1:
+                if self.agents and tick == self.sim_time - 1:
                     with timings.measure("valuation.final_reports"):
                         self._gateway_final_reports = {
                             agent_id: observations.completed_reports(
                                 self.markets, agent_id=agent_id
                             )
-                            for agent_id in gateway_agents
+                            for agent_id in self.agents
                         }
             self.current_time += 1
 

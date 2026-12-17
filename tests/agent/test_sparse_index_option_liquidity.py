@@ -8,11 +8,10 @@ import pandas as pd
 import pytest
 
 from marketsim.agent.helpers.mm_instrument_limits import InstrumentLimitMixin
-from marketsim.agent.noise_agent import NoiseAgent
-from marketsim.agent.option_market_maker_zoh import OptionMMZOHAgent
 from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.utils.distributed_ids import OwnedOrderIds
+from tests.standalone_actions import StandaloneActions
 
 
 def _index_option(*, observed: float | None = 0.0, strike: float = 4000.0):
@@ -85,8 +84,8 @@ def test_sparse_index_option_one_contract_and_daily_cap(observed):
         patch("marketsim.agent.noise_agent.random.choice", return_value=BUY),
         patch("marketsim.agent.noise_agent.np.random.normal", return_value=0.0),
     ):
-        NoiseAgent.take_action(agent, current_time=1)
-        NoiseAgent.take_action(agent, current_time=2)
+        StandaloneActions.noise_agent(agent, current_time=1)
+        StandaloneActions.noise_agent(agent, current_time=2)
     assert market.add_orders.call_count == 1
     order = market.add_orders.call_args.args[0][0]
     assert order.quantity == 1
@@ -100,7 +99,7 @@ def test_sparse_option_arrivals_are_rare_not_per_tick():
     agent = _noise_stub(market, 0)
     # 0.08 contracts/day, 8 agents, 40 ticks => p = 0.00025/tick.
     with patch("marketsim.agent.noise_agent.random.random", return_value=0.0003):
-        NoiseAgent.take_action(agent, current_time=1)
+        StandaloneActions.noise_agent(agent, current_time=1)
     market.add_orders.assert_not_called()
 
 
@@ -109,7 +108,7 @@ def test_untraded_non_index_options_keep_existing_no_trade_policy():
     market.underlying.instrument_class = "stock"
     agent = _noise_stub(market, 0)
     with patch("marketsim.agent.noise_agent.random.random", return_value=0):
-        NoiseAgent.take_action(agent, current_time=1)
+        StandaloneActions.noise_agent(agent, current_time=1)
     market.add_orders.assert_not_called()
 
 
@@ -122,8 +121,8 @@ def test_deep_otm_options_arrive_less_often():
         patch("marketsim.agent.noise_agent.random.choice", return_value=SELL),
         patch("marketsim.agent.noise_agent.np.random.normal", return_value=0),
     ):
-        NoiseAgent.take_action(atm_agent, current_time=1)
-        NoiseAgent.take_action(far_agent, current_time=1)
+        StandaloneActions.noise_agent(atm_agent, current_time=1)
+        StandaloneActions.noise_agent(far_agent, current_time=1)
     atm.add_orders.assert_called_once()
     far.add_orders.assert_not_called()
 
@@ -187,7 +186,7 @@ def test_market_maker_quotes_every_sparse_series_at_rebalance():
         calculate_greeks=lambda: None,
         hedge=lambda **kwargs: None,
     )
-    OptionMMZOHAgent.take_action(maker, current_time=0)
+    StandaloneActions.option_market_maker_zoh(maker, current_time=0)
     for market in markets:
         placed = market.add_orders.call_args.args[0]
         assert {order.order_type for order in placed} == {BUY, SELL}

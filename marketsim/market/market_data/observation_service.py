@@ -37,19 +37,6 @@ class ObservationProvider:
     channel: ObservationChannel
     capture: Callable
     shared: bool = False
-    # Transitional compatibility for existing class declarations. Remove with
-    # legacy strategy interfaces in Stage 4c; not a router responsibility.
-    legacy_lookback_attribute: str | None = None
-
-    def legacy_request(self, agent) -> ObservationRequest | None:
-        if getattr(type(agent), f"requires_{self.channel.value}", False) is not True:
-            return None
-        lookback = (
-            getattr(agent, self.legacy_lookback_attribute)
-            if self.legacy_lookback_attribute is not None
-            else None
-        )
-        return ObservationRequest(self.channel, lookback=lookback)
 
 
 class ObservationService:
@@ -87,7 +74,7 @@ class ObservationService:
 
     @staticmethod
     def default_providers() -> tuple[ObservationProvider, ...]:
-        # The order preserves legacy extraction order for multi-channel actors.
+        # The default provider registry defines the supported information channels.
         return (
             ObservationProvider(
                 ObservationChannel.TRADING_CALIBRATION,
@@ -117,21 +104,11 @@ class ObservationService:
             ObservationProvider(
                 ObservationChannel.ORDER_FLOW,
                 OrderFlowPublisher.capture_subscriptions,
-                legacy_lookback_attribute="order_flow_lookback",
             ),
         )
 
     def requests_for(self, agent) -> tuple[ObservationRequest, ...]:
-        # Inspect the class, not arbitrary dynamic Mock attributes. Explicit
-        # declarations override legacy flags, rather than combining two APIs.
-        if callable(getattr(type(agent), "information_requirements", None)):
-            requests = tuple(agent.information_requirements())
-        else:
-            requests = tuple(
-                request
-                for provider in self._providers.values()
-                if (request := provider.legacy_request(agent)) is not None
-            )
+        requests = tuple(agent.information_requirements())
         seen = set()
         for request in requests:
             if not isinstance(request, ObservationRequest):

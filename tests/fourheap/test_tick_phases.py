@@ -212,6 +212,7 @@ def test_simulator_step_orchestrates_all_markets_and_agents(monkeypatch):
     sim.current_time = 0
     sim.markets = markets
     sim.lob_plot_interval = 10
+    sim.sim_time = 40
     events = []
     observations = []
     capture = MarketViewPublisher.capture
@@ -240,7 +241,10 @@ def test_simulator_step_orchestrates_all_markets_and_agents(monkeypatch):
         market.prepare_tick = observe_prepare
         market.step = observe_step
 
-    def take_action(current_time, *, agent_id):
+    def take_action(*, market_views, participant_view, gateway, agent_id):
+        current_time = gateway.tick
+        assert participant_view.agent_id == agent_id
+        assert market_views == sim.market_views
         assert TickContext.current().agent_id == agent_id
         assert all(m.order_book.buy_unmatched.peek_order() is None for m in markets.values())
         assert set(sim.market_views) == set(markets)
@@ -249,7 +253,14 @@ def test_simulator_step_orchestrates_all_markets_and_agents(monkeypatch):
         observations.append(tuple(sim.market_views.values()))
         events.append(("decide", agent_id))
         for market in markets.values():
-            market.add_orders([order(agent_id, current_time, asset=market.asset_id)])
+            proposal = order(agent_id, current_time, asset=market.asset_id)
+            gateway.submit_order(
+                asset_id=market.asset_id,
+                order_id=proposal.order_id,
+                order_type=proposal.order_type,
+                quantity=proposal.quantity,
+                price=proposal.price,
+            )
 
     def record_valuation(current_time, *, agent_id):
         assert TickContext.current().phase == TickPhase.VALUATION
@@ -258,7 +269,14 @@ def test_simulator_step_orchestrates_all_markets_and_agents(monkeypatch):
 
     sim.agents = {
         i: SimpleNamespace(
-            take_action=lambda current_time, i=i: take_action(current_time, agent_id=i),
+            agent_id=i,
+            position={},
+            futures_position={},
+            futures_value={},
+            cash={},
+            base_currency="PLN",
+            information_requirements=lambda: (),
+            take_action=lambda i=i, **kwargs: take_action(agent_id=i, **kwargs),
             record_valuation=lambda current_time, i=i: record_valuation(current_time, agent_id=i),
         )
         for i in (2, 1)

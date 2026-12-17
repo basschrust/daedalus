@@ -22,6 +22,7 @@ from marketsim.market.price import Price
 from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds
 from marketsim.utils.seed import LogicalTimeStreams, philox_rng
 from marketsim.utils.tick_phases import TickController, TickPhase
+from tests.standalone_actions import StandaloneActions
 
 
 class ForbiddenAccess:
@@ -195,7 +196,7 @@ def dispatch(agent, markets, tick):
 
 
 def isolate(agent, seen, extra=()):
-    decision = agent.decide_with_gateway
+    decision = agent.take_action
 
     def decide(**kwargs):
         seen.append(kwargs["participant_view"])
@@ -212,7 +213,7 @@ def isolate(agent, seen, extra=()):
             for name, value in saved.items():
                 setattr(agent, name, value)
 
-    agent.decide_with_gateway = decide
+    agent.take_action = decide
 
 
 def records(markets):
@@ -266,7 +267,7 @@ def test_legacy_and_gateway_parity(cls, tick):
             # Sentiment's managed read is already prepared for the tick. Its
             # standalone path also uses the exact same logical market clock.
             with logical_tick(day=0, tick=tick):
-                agent.take_action(tick)
+                StandaloneActions.run(agent, tick)
         return (
             records(markets),
             commands(markets, tick),
@@ -288,7 +289,7 @@ def test_managed_legacy_action_rejected(cls):
     controller, _ = prepare(markets, 1)
     with controller.phase(TickPhase.DECISION), controller.actor(agent.agent_id):
         with pytest.raises(RuntimeError, match="must use MarketGateway"):
-            agent.take_action(1)
+            StandaloneActions.run(agent, 1)
     assert not records(markets)
 
 

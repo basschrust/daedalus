@@ -4,6 +4,7 @@ import pytest
 
 from marketsim.agent.regime_trader import RegimeTraderAgent
 from marketsim.market.fourheap.constants import BUY, SELL
+from tests.standalone_actions import StandaloneActions
 
 
 def _agent(fundamental, price=100.0, **config):
@@ -36,7 +37,7 @@ def _agent(fundamental, price=100.0, **config):
 @pytest.mark.parametrize("fundamental,expected", [(110, BUY), (90, SELL)])
 def test_fundamental_gap_crosses_spread(fundamental, expected):
     agent, market = _agent(fundamental)
-    agent.take_action(0)
+    StandaloneActions.run(agent, 0)
     order = market.add_orders.call_args.args[0][0]
     assert order.order_type == expected
     if expected == BUY:
@@ -47,19 +48,19 @@ def test_fundamental_gap_crosses_spread(fundamental, expected):
 
 def test_neutral_gap_does_not_trade():
     agent, market = _agent(100.1)
-    agent.take_action(0)
+    StandaloneActions.run(agent, 0)
     market.add_orders.assert_not_called()
 
 
 def test_no_opposite_liquidity_no_trade():
     agent, market = _agent(110)
     market.order_book.get_best_ask.return_value = None
-    agent.take_action(0)
+    StandaloneActions.run(agent, 0)
     market.add_orders.assert_not_called()
 
 
 def test_position_limit_still_applies():
     agent, market = _agent(110, max_position=10)
     agent.position[101] = 10
-    agent.take_action(0)
+    StandaloneActions.run(agent, 0)
     market.add_orders.assert_not_called()

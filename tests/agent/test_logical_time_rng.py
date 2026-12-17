@@ -16,9 +16,9 @@ from marketsim.agent.helpers.rng import (
     normal,
     poisson,
     random_value,
-    run_agent_action,
 )
 from marketsim.utils.seed import LogicalTimeStreams, derive_seed, logical_event_index, philox_rng
+from tests.standalone_actions import StandaloneActions
 
 
 def owner(agent_id=17, seed=67):
@@ -160,12 +160,12 @@ def test_scope_reset_after_nested_call_or_exception():
 
 def test_dispatch_provides_exact_coordinates_and_does_not_consume_globals():
     actor = owner()
-    actor.take_action = lambda current_time: (current_time, current_logical_time(), bundle(actor))
     py_state = random.getstate()
     np_state = pickle.dumps(np.random.get_state())
     compatibility = pickle.dumps(actor.rng.bit_generator.state)
     snapshot = actor.rng_streams.snapshot()
-    assert run_agent_action(actor, day=3, tick=10) == (10, (3, 10), at(actor, 3, 10))
+    with logical_tick(day=3, tick=10):
+        assert (current_logical_time(), bundle(actor)) == ((3, 10), at(actor, 3, 10))
     assert current_logical_time() is None
     assert random.getstate() == py_state
     assert pickle.dumps(np.random.get_state()) == np_state
@@ -217,7 +217,14 @@ def test_simulator_dispatches_with_day_and_tick():
 
     actor = owner()
     seen = []
-    actor.take_action = lambda current_time: seen.append((current_logical_time(), bundle(actor)))
+    actor.agent_id = 17
+    actor.position = {}
+    actor.futures_position = {}
+    actor.futures_value = {}
+    actor.cash = {}
+    actor.base_currency = "PLN"
+    actor.information_requirements = lambda: ()
+    actor.take_action = lambda **kwargs: seen.append((current_logical_time(), bundle(actor)))
     actor.sod = Mock()
     actor.record_valuation = Mock()
     # Exercise the actual Simulator, including its read-only market_views property,
@@ -228,6 +235,7 @@ def test_simulator_dispatches_with_day_and_tick():
     sim.logger = Mock()
     sim.day = 0
     sim.current_time = 99
+    sim.sim_time = 2
     for day in (2, 3):
         sim.sod(day=day)
         sim.step()
@@ -291,7 +299,7 @@ def test_real_noise_agent_skipping_ticks_preserves_common_tick_orders(tmp_path, 
         agent.private_values.stream_seed = derive_seed(67, "agent_private_values", agent.agent_id)
         for tick in range(100):
             if tick not in skipped:
-                run_agent_action(agent, day=0, tick=tick)
+                StandaloneActions.at(agent, day=0, tick=tick)
         return orders
 
     skipped = set(range(0, 100, 3))

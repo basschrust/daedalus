@@ -12,9 +12,12 @@ from marketsim.agent.helpers.hbl_optimizer import HBLPriceOptimizer
 from marketsim.agent.helpers.rng import choice, random_value
 from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
-from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.market_gateway import MarketGateway
 from marketsim.market.market_data.market_view import MarketView
+from marketsim.market.market_data.observation_requirements import (
+    ObservationChannel,
+    ObservationRequest,
+)
 from marketsim.market.market_data.order_flow_publisher import OrderFlowPublisher
 from marketsim.market.market_data.order_flow_view import OrderFlowView
 from marketsim.market.market_data.participant_view import ParticipantView
@@ -31,7 +34,8 @@ if TYPE_CHECKING:
 class HBLAgent(Agent):
     """Historical belief learner driven by completed anonymous order flow."""
 
-    requires_order_flow = True
+    def information_requirements(self) -> tuple[ObservationRequest, ...]:
+        return (ObservationRequest(ObservationChannel.ORDER_FLOW, lookback=self.L),)
 
     def __init__(
         self,
@@ -95,10 +99,6 @@ class HBLAgent(Agent):
 
     def get_id(self) -> int:
         return self.agent_id
-
-    @property
-    def order_flow_lookback(self) -> int:
-        return self.L
 
     def _optimal_price(
         self,
@@ -188,7 +188,7 @@ class HBLAgent(Agent):
             return None
         return price, quantity
 
-    def decide_with_gateway(
+    def take_action(
         self,
         *,
         market_views: Mapping[int, MarketView],
@@ -244,47 +244,6 @@ class HBLAgent(Agent):
                     order_type=side,
                     price=price,
                     quantity=quantity,
-                )
-
-    def take_action(self, current_time: int, seed: int = 0) -> None:
-        """Standalone compatibility only; no legacy dispatch during managed ticks."""
-        if TickContext.current() is not None:
-            raise RuntimeError("Managed HBL decisions must use MarketGateway")
-        for asset_id, market in self.markets.items():
-            if market.status != "active" or not market.is_tradable:
-                continue
-            side = choice(self, [BUY, SELL], purpose="order_side", asset_id=asset_id)
-            optimum = None
-            if (
-                len(market.matched_orders) >= 2 * self.L
-                and market.order_book.buy_unmatched.peek_order() is not None
-                and market.order_book.sell_unmatched.peek_order() is not None
-            ):
-                optimum = self.determine_optimal_price(
-                    side=side, current_time=current_time, asset_id=asset_id
-                )
-            quote = self._quote(
-                side=side,
-                asset_id=asset_id,
-                estimate=market.last_traded_price,
-                position=self.position[asset_id],
-                optimum=optimum,
-            )
-            if quote is not None:
-                price, quantity = quote
-                market.add_orders(
-                    [
-                        Order(
-                            order_id=self.next_order_id(),
-                            price=price,
-                            quantity=quantity,
-                            agent_id=self.agent_id,
-                            day=self.current_day,
-                            time=current_time,
-                            order_type=side,
-                            asset_id=asset_id,
-                        )
-                    ]
                 )
 
     def __str__(self) -> str:

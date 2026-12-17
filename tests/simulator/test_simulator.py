@@ -108,7 +108,19 @@ def test_step_executes_agents_before_markets_and_valuation(simulator):
 
     agent = Mock()
     agent.agent_id = 1
-    agent.take_action.side_effect = observe("agent_action", TickPhase.DECISION, agent_id=1)
+    agent.position = {}
+    agent.futures_position = {}
+    agent.futures_value = {}
+    agent.cash = {}
+    agent.base_currency = "PLN"
+    agent.information_requirements.return_value = ()
+
+    def decide(*, market_views, participant_view, gateway):
+        assert set(market_views) == {2}
+        assert participant_view.agent_id == gateway.agent_id == 1
+        observe("agent_action", TickPhase.DECISION, agent_id=1)(current_time=gateway.tick)
+
+    agent.take_action.side_effect = decide
     agent.record_valuation.side_effect = observe("valuation", TickPhase.VALUATION)
 
     market = Mock()
@@ -124,6 +136,8 @@ def test_step_executes_agents_before_markets_and_valuation(simulator):
     market.underlying = None
     market.traded_prices = {}
     market._executions = []
+    market.own_open_orders.return_value = ()
+    market.event_queue.own_pending_commands.return_value = ()
     market.agents = {1: agent}
     market.prepare_tick.side_effect = observe("prepare", TickPhase.PREPARATION)
     market.event_queue.seal_tick.side_effect = observe("seal", TickPhase.SEAL)
@@ -163,7 +177,7 @@ def test_step_executes_agents_before_markets_and_valuation(simulator):
     market.prepare_tick.assert_called_once_with(current_time=0)
     market.event_queue.seal_tick.assert_called_once_with(current_time=0)
     assert TickContext.current() is None
-    agent.take_action.assert_called_once_with(current_time=0)
+    agent.take_action.assert_called_once()
     market.step.assert_called_once_with(current_time=0)
     agent.record_valuation.assert_called_once_with(current_time=0)
     assert simulator.current_time == 1

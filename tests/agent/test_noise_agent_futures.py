@@ -6,6 +6,7 @@ import pytest
 from marketsim.agent.noise_agent import NoiseAgent
 from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY, SELL
+from tests.standalone_actions import StandaloneActions
 
 
 def act(agent, *, side=BUY, poisson=2, activity_draw=0.0):
@@ -28,7 +29,7 @@ def act(agent, *, side=BUY, poisson=2, activity_draw=0.0):
             return_value=0.0,
         ),
     ):
-        agent.take_action(current_time=1)
+        StandaloneActions.run(agent, current_time=1)
 
 
 @pytest.fixture
@@ -144,7 +145,7 @@ def test_futures_poisson_mean(make_agent):
             return_value=0.0,
         ),
     ):
-        agent.take_action(1)
+        StandaloneActions.run(agent, 1)
 
     poisson.assert_called_once_with(1.5)
     assert submitted_order(market).quantity == 2

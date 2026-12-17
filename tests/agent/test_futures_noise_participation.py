@@ -8,11 +8,11 @@ import pytest
 from marketsim.agent.noise_agent import (
     _FUTURES_ACTIVITY_FACTOR,
     _FUTURES_PARTICIPATION_FACTOR,
-    NoiseAgent,
 )
 from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY
 from marketsim.utils.distributed_ids import OwnedOrderIds
+from tests.standalone_actions import StandaloneActions
 
 
 def _market():
@@ -77,7 +77,7 @@ def test_history_based_futures_increase_both_activity_and_group_budget():
         patch("marketsim.agent.noise_agent.np.random.normal", return_value=0.0),
         patch("marketsim.agent.noise_agent.np.random.poisson", return_value=1) as poisson,
     ):
-        NoiseAgent.take_action(agent, current_time=1)
+        StandaloneActions.noise_agent(agent, current_time=1)
 
     assert _FUTURES_PARTICIPATION_FACTOR == 8.5
     assert _FUTURES_ACTIVITY_FACTOR == 4.0
@@ -101,7 +101,7 @@ def test_futures_group_budget_is_never_multiplied_per_agent():
         # Agent positions are intentionally static here to isolate submitted-volume caps.
         for tick in range(1, 21):
             for agent in agents:
-                NoiseAgent.take_action(agent, current_time=tick)
+                StandaloneActions.noise_agent(agent, current_time=tick)
 
     total_budget = int(1000 * min(1, 0.075 * _FUTURES_PARTICIPATION_FACTOR))
     assert sum(a.future_daily_volume.get(101, 0) for a in agents) == total_budget
@@ -121,7 +121,7 @@ def test_explicit_activity_multiplier_keeps_original_participation():
         patch("marketsim.agent.noise_agent.np.random.normal", return_value=0.0),
         patch("marketsim.agent.noise_agent.np.random.poisson", return_value=1) as poisson,
     ):
-        NoiseAgent.take_action(agent, current_time=1)
+        StandaloneActions.noise_agent(agent, current_time=1)
     # Historical 0.075 fraction, without automatic 8.5x group participation.
     # Activity is 0.3 * 0.25, without automatic 4x arrival boost.
     assert poisson.call_args.args == pytest.approx((75 / (40 * 0.3 * 0.25),))
@@ -136,5 +136,5 @@ def test_zero_history_does_not_create_futures_orders():
         patch("marketsim.agent.noise_agent.random.choice", return_value=BUY),
         patch("marketsim.agent.noise_agent.np.random.poisson", return_value=9999),
     ):
-        NoiseAgent.take_action(agent, current_time=1)
+        StandaloneActions.noise_agent(agent, current_time=1)
     market.add_orders.assert_not_called()
