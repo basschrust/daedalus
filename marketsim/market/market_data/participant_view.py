@@ -173,6 +173,24 @@ class StrategyInputsView:
 
 
 @dataclass(frozen=True, slots=True)
+class MarketMakerParametersView:
+    """Point-in-time calibration and venue tick rules for one maker subscription."""
+
+    asset_id: int
+    amplitude: float
+    tick_schedule: tuple[tuple[Decimal, Decimal | None, Decimal], ...] | None
+    future_reference_price: Decimal | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MarketMakerInputsView:
+    """Ordered maker subscriptions and completed aggregate market volume."""
+
+    assets: tuple[MarketMakerParametersView, ...]
+    previous_tick_volume: int
+
+
+@dataclass(frozen=True, slots=True)
 class ParticipantView:
     """Owner-scoped snapshot plus reports from the previous completed tick.
 
@@ -194,6 +212,7 @@ class ParticipantView:
     momentum_parameters: tuple[MomentumParametersView, ...] = ()
     relative_momentum_history: RelativeMomentumHistoryView | None = None
     strategy_inputs: tuple[StrategyInputsView, ...] = ()
+    market_maker_inputs: MarketMakerInputsView | None = None
 
     @property
     def arrivals(self) -> tuple[OrderArrivalView, ...]:

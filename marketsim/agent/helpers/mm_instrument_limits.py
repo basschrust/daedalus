@@ -81,7 +81,9 @@ class InstrumentLimitMixin:
             self.daily_executed_volume_by_asset[asset_id] = 0
             self.blocked_quote_calls_by_asset[asset_id] = 0
 
-    def effective_quote_levels(self, asset_id: int, maximum: int) -> int:
+    def effective_quote_levels(
+        self, asset_id: int, maximum: int, *, position: int | None = None
+    ) -> int:
         """Use fewer futures ladder levels when native-contract capacity is thin.
 
         Preserve the existing symmetric daily turnover reservation and per-side
@@ -93,11 +95,13 @@ class InstrumentLimitMixin:
         limit = self.q_max_by_asset.get(asset_id, 0)
         if limit <= 0:
             return 0
-        position = (
-            self.futures_position.get(asset_id, 0)
-            if asset_id in self.futures_position
-            else self.position.get(asset_id, 0)
-        )
+        if position is None:
+            # Standalone and not-yet-migrated makers retain the existing API.
+            position = (
+                self.futures_position.get(asset_id, 0)
+                if asset_id in self.futures_position
+                else self.position.get(asset_id, 0)
+            )
         available = max(
             0,
             self.daily_volume_limit_by_asset[asset_id]
@@ -110,16 +114,18 @@ class InstrumentLimitMixin:
             return 0
         return min(maximum, side_budget, min(positive))
 
-    def limited_quote_sizes(self, asset_id: int, desired, levels):
+    def limited_quote_sizes(self, asset_id: int, desired, levels, *, position: int | None = None):
         """Conservative capacity: every level on either side could execute."""
         limit = self.q_max_by_asset.get(asset_id, 0)
         if levels <= 0 or limit <= 0:
             return 0, 0
-        position = (
-            self.futures_position.get(asset_id, 0)
-            if asset_id in self.futures_position
-            else self.position.get(asset_id, 0)
-        )
+        if position is None:
+            # Standalone and not-yet-migrated makers retain the existing API.
+            position = (
+                self.futures_position.get(asset_id, 0)
+                if asset_id in self.futures_position
+                else self.position.get(asset_id, 0)
+            )
         available = max(
             0,
             self.daily_volume_limit_by_asset[asset_id]

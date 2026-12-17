@@ -15,11 +15,16 @@ from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
 from marketsim.market.price import Price
+from marketsim.utils.tick_phases import TickContext
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from database.connectors.duckdb_storage import Repository
 
+    from marketsim.market.gateway.market_gateway import MarketGateway
     from marketsim.market.instruments.security import Security
+    from marketsim.market.market_data import MarketView, ParticipantView
 
 
 class MMZOHAgent(InstrumentLimitMixin, Agent):
@@ -27,6 +32,8 @@ class MMZOHAgent(InstrumentLimitMixin, Agent):
     # A MM which just takes into account last traded price and sets new order ladder
     # symmetrically on both sides of this last traded price in each rebalance period
     ###
+    requires_market_maker_inputs = True
+
     def __init__(
         self,
         *,
@@ -132,7 +139,9 @@ class MMZOHAgent(InstrumentLimitMixin, Agent):
     def is_market_maker(self) -> bool:
         return True
 
-    def should_rebalance(self, current_time: int) -> bool:
+    def should_rebalance(
+        self, current_time: int, *, previous_tick_volume: int | None = None
+    ) -> bool:
         # TODO: add market dimension?
         if current_time == 0:
             return True
@@ -144,15 +153,158 @@ class MMZOHAgent(InstrumentLimitMixin, Agent):
                 self.last_rebalance_time = current_time
                 self.cum_volume = 0
                 return True
-            for asset_id, market in self.markets.items():
-                self.cum_volume += market.traded_prices.get(current_time - 1, {}).get("volume", 0)
+            if previous_tick_volume is None:
+                if TickContext.current() is not None:
+                    raise RuntimeError("Managed maker requires a completed-volume observation")
+                previous_tick_volume = sum(
+                    market.traded_prices.get(current_time - 1, {}).get("volume", 0)
+                    for market in self.markets.values()
+                )
+            self.cum_volume += previous_tick_volume
             if self.cum_volume >= self.rebalance_volume:
                 self.last_rebalance_time = current_time
                 self.cum_volume = 0
                 return True
         return False
 
-    def take_action(self, current_time: int):
+    def _quote_ladder(
+        self,
+        *,
+        asset_id: int,
+        instrument_class: str,
+        estimate: Decimal,
+        best_bid: Decimal | float | None,
+        best_ask: Decimal | float | None,
+        amplitude: float,
+        schedule: tuple[tuple[Decimal, Decimal | None, Decimal], ...] | None,
+        position: int | None = None,
+    ) -> list[tuple[int, Price, int]]:
+        """Shared pricing and sizing policy; consumes values, never a market object."""
+        self.logger.info(f"Best bid {best_bid}, best ask: {best_ask}")
+        self.logger.info(f"Quote reference price: {estimate}")
+        spread = self.omega
+        desired_volume = self.volume_by_asset[asset_id]
+        if instrument_class == "stock":
+            spread += Decimal(
+                str(
+                    float(estimate)
+                    * amplitude
+                    * float(self.configuration["amplitude_spread_scale"])
+                )
+            )
+            volume_factor = 1.0 / (
+                1.0 + amplitude * float(self.configuration["amplitude_volume_scale"])
+            )
+            desired_volume = max(1, round(desired_volume * volume_factor))
+
+        half = Decimal("0.5")
+        ask_center = estimate + half * spread
+        bid_center = estimate - half * spread
+        levels = self.K
+        if instrument_class == "future":
+            levels = self.effective_quote_levels(asset_id, self.K, position=position)
+        else:
+            if best_bid is not None:
+                ask_center = max(ask_center, best_bid)
+            if best_ask is not None:
+                bid_center = min(bid_center, best_ask)
+        buy_volume, sell_volume = self.limited_quote_sizes(
+            asset_id, desired_volume, levels, position=position
+        )
+        self.logger.info(
+            f"Effective levels={levels}; basic spread adjusted to: {bid_center}, {ask_center}"
+        )
+
+        quotes: list[tuple[int, Price, int]] = []
+        for side, center, quantity in (
+            (BUY, bid_center, buy_volume),
+            (SELL, ask_center, sell_volume),
+        ):
+            if quantity <= 0:
+                continue
+            for price in quote_ladder_prices(
+                center=center, side=side, levels=levels, spacing=self.xi, schedule=schedule
+            ):
+                quotes.append((side, price, int(quantity)))
+        return quotes
+
+    def decide_with_gateway(
+        self,
+        *,
+        market_views: Mapping[int, MarketView],
+        participant_view: ParticipantView,
+        gateway: MarketGateway,
+    ) -> None:
+        """Decide from detached observations and emit only exchange instructions."""
+        inputs = participant_view.market_maker_inputs
+        if inputs is None:
+            raise RuntimeError("Missing market-maker decision inputs")
+        if (participant_view.agent_id, participant_view.day, participant_view.tick) != (
+            self.agent_id,
+            gateway.day,
+            gateway.tick,
+        ) or gateway.agent_id != self.agent_id:
+            raise RuntimeError("Market-maker decision belongs to another participant or tick")
+        for parameters in inputs.assets:
+            asset_id = parameters.asset_id
+            if asset_id not in gateway.asset_ids:
+                raise RuntimeError("Unauthorized market-maker input")
+            market = market_views[asset_id]
+            if (market.asset_id, market.day, market.tick) != (
+                asset_id,
+                gateway.day,
+                gateway.tick,
+            ) or not market.is_tradable:
+                raise RuntimeError("Market-maker requires a current tradable MarketView")
+            if self.volume_by_asset.get(asset_id, 0) <= 0:
+                continue
+            # Retain the original per-subscription invocation of the shared
+            # volume-rebalance state machine. Do not silently recalibrate it.
+            if not self.should_rebalance(
+                gateway.tick, previous_tick_volume=inputs.previous_tick_volume
+            ):
+                continue
+            position_view = participant_view.position_for(asset_id)
+            if position_view is None:
+                raise RuntimeError("Missing market-maker inventory observation")
+            estimate = market.last_traded_price
+            if market.instrument_class == "future":
+                estimate = parameters.future_reference_price
+                if estimate is None:
+                    raise RuntimeError("Missing futures quote reference")
+                position = position_view.futures_quantity
+            else:
+                position = position_view.quantity
+
+            # Exactly the existing withdrawal scope: old resting quotes, not
+            # same-tick replacement quotes. The venue still owns arrival order.
+            gateway.cancel_all(
+                asset_id=asset_id,
+                request_id="withdraw-old-quotes",
+                resting_before_tick=gateway.tick,
+            )
+            for side, price, quantity in self._quote_ladder(
+                asset_id=asset_id,
+                instrument_class=market.instrument_class,
+                estimate=estimate,
+                best_bid=market.best_bid,
+                best_ask=market.best_ask,
+                amplitude=parameters.amplitude,
+                schedule=parameters.tick_schedule,
+                position=position,
+            ):
+                gateway.submit_order(
+                    asset_id=asset_id,
+                    order_id=self.next_order_id(),
+                    order_type=side,
+                    price=price,
+                    quantity=quantity,
+                )
+
+    def take_action(self, current_time: int) -> None:
+        """Standalone compatibility adapter; managed decisions use the gateway."""
+        if TickContext.current() is not None:
+            raise RuntimeError("Managed MMZOHAgent decisions must use MarketGateway")
         for asset_id, market in self.markets.items():
             if not getattr(market, "is_tradable", True):
                 continue
@@ -160,53 +312,18 @@ class MMZOHAgent(InstrumentLimitMixin, Agent):
                 continue
             orders = []
             if self.should_rebalance(current_time):
-                self.logger.info("Withdrawing previous orders ()")
                 market.withdraw_all(agent_id=self.agent_id)
-
-                best_ask = market.order_book.get_best_ask()
-                best_bid = market.order_book.get_best_bid()
-                self.logger.info(f"Best bid {best_bid}, best ask: {best_ask}")
                 estimate = market.last_traded_price
-                self.logger.info(f"Last traded price: {estimate}")
-                HALF = Decimal("0.5")
-                spread = self.omega
-                desired_volume = self.volume_by_asset[asset_id]
-
+                amplitude = 0.0
                 if market.instrument_class == "stock":
                     amplitude = self.get_recent_amplitude(market)
-                    spread += Decimal(
-                        str(
-                            float(estimate)
-                            * amplitude
-                            * float(self.configuration["amplitude_spread_scale"])
-                        )
-                    )
-                    volume_factor = 1.0 / (
-                        1.0 + amplitude * float(self.configuration["amplitude_volume_scale"])
-                    )
-                    desired_volume = max(1, round(desired_volume * volume_factor))
-                if market.instrument_class == "future":
+                elif market.instrument_class == "future":
                     underlying = market.underlying
-                    if underlying.instrument_class == "index":
-                        estimate = market.calculate_theoretical_value()
-                    else:
-                        estimate = Price(underlying.last_traded_price)
-                    st = estimate + HALF * spread
-                    bt = estimate - HALF * spread
-                else:
-                    estimate = market.last_traded_price
-                    st = max(estimate + HALF * spread, best_bid)
-                    bt = min(estimate - HALF * spread, best_ask)
-                self.logger.info(f"Setting basic spread to: {bt}, {st}")
-
-                levels = self.K
-                if market.instrument_class == "future":
-                    levels = self.effective_quote_levels(asset_id, self.K)
-                buy_volume, sell_volume = self.limited_quote_sizes(asset_id, desired_volume, levels)
-                self.logger.info(f"Effective levels={levels}; basic spread adjusted to: {bt}, {st}")
-
-                # The reference tick schedule is effective-dated. Markets with
-                # no assigned rule preserve the existing one-cent Price grid.
+                    estimate = (
+                        market.calculate_theoretical_value()
+                        if underlying.instrument_class == "index"
+                        else Price(underlying.last_traded_price)
+                    )
                 schedule = None
                 if getattr(market, "price_rule_set", None) is not None:
                     dates = getattr(market, "simulation_dates", None)
@@ -214,47 +331,27 @@ class MMZOHAgent(InstrumentLimitMixin, Agent):
                         dates[self.current_day] if dates and self.current_day < len(dates) else None
                     )
                     schedule = market.load_price_rule_schedule(as_of=as_of)
-                if buy_volume > 0:
-                    for price_bid in quote_ladder_prices(
-                        center=bt,
-                        side=BUY,
-                        levels=levels,
-                        spacing=self.xi,
-                        schedule=schedule,
-                    ):
-                        orders.append(
-                            Order(
-                                order_id=self.next_order_id(),
-                                price=price_bid,
-                                quantity=buy_volume,
-                                agent_id=self.agent_id,
-                                day=self.current_day,
-                                time=current_time,
-                                order_type=BUY,
-                                asset_id=market.asset_id,
-                            )
+                for side, price, quantity in self._quote_ladder(
+                    asset_id=asset_id,
+                    instrument_class=market.instrument_class,
+                    estimate=estimate,
+                    best_bid=market.order_book.get_best_bid(),
+                    best_ask=market.order_book.get_best_ask(),
+                    amplitude=amplitude,
+                    schedule=schedule,
+                ):
+                    orders.append(
+                        Order(
+                            order_id=self.next_order_id(),
+                            price=price,
+                            quantity=quantity,
+                            agent_id=self.agent_id,
+                            day=self.current_day,
+                            time=current_time,
+                            order_type=side,
+                            asset_id=asset_id,
                         )
-                if sell_volume > 0:
-                    for price_ask in quote_ladder_prices(
-                        center=st,
-                        side=SELL,
-                        levels=levels,
-                        spacing=self.xi,
-                        schedule=schedule,
-                    ):
-                        orders.append(
-                            Order(
-                                order_id=self.next_order_id(),
-                                price=price_ask,
-                                quantity=sell_volume,
-                                agent_id=self.agent_id,
-                                day=self.current_day,
-                                time=current_time,
-                                order_type=SELL,
-                                asset_id=market.asset_id,
-                            )
-                        )
-
+                    )
             market.add_orders(orders)
 
     def get_pos_value(self) -> float:
