@@ -16,6 +16,7 @@ import pandas as pd
 from marketsim.agent.helpers.rng import poisson
 from marketsim.agent.helpers.stock_volume_calibration import calibrated_mean_order_size
 from marketsim.database.agent_execution_activity import load_agent_daily_trade_value
+from marketsim.database.risk.performance_store import record_performance
 from marketsim.loggers.basic import setup_agent_logger
 from marketsim.market import FXRateProvider
 from marketsim.market.knowledge.market_knowledge import MarketKnowledge
@@ -32,8 +33,7 @@ from marketsim.utils.tick_phases import TickContext, TickPhase
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from database.connectors.duckdb_storage import Repository
-
+    from marketsim.database.connectors.duckdb_storage import Repository
     from marketsim.market import Future, Security
     from marketsim.market.fourheap import MatchedOrder
     from marketsim.market.gateway.market_gateway import MarketGateway
@@ -856,7 +856,6 @@ class Agent(ABC):
             self.repository.save_eod_portfolio_value(eod_portfolio_value_df=eod_portfolio_value_df)
 
             # Persist performance only after EoD equity and positions are committed.
-            from marketsim.database.risk.performance_store import record_performance
 
             record_performance(self, day=self.current_day - 1)
 
