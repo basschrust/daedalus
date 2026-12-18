@@ -400,7 +400,9 @@ def test_simulator_dispatches_all_three_new_paths_and_matches(monkeypatch):
     sim.sim_time = 100
     sim.lob_plot_interval = 1000
     sim.markets = markets
-    sim.agents = {a.agent_id: a for a in (momentum, relative, passive)}
+    sim.agents = StandaloneActions.coordinator_agents(
+        markets=markets, actors={a.agent_id: a for a in (momentum, relative, passive)}
+    )
     sim.step()
     assert sim.current_time == 2
     for agent in sim.agents.values():
@@ -443,7 +445,7 @@ def test_passive_gateway_preserves_existing_actor_market_trajectory(monkeypatch)
         sim.sim_time = 100
         sim.lob_plot_interval = 1000
         sim.markets = markets
-        sim.agents = actors
+        sim.agents = StandaloneActions.coordinator_agents(markets=markets, actors=actors)
         for _ in range(4):
             sim.step()
         venue = markets[7]

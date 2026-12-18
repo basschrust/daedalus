@@ -12,6 +12,7 @@ from marketsim.market.price import Price
 from marketsim.plot.candle import plot_candlestick_derivative
 from marketsim.settlement.daily import ExpiryBatch
 from marketsim.settlement.execution import SettlementTerms
+from marketsim.utils.session_phases import SessionContext
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
@@ -65,7 +66,7 @@ class Future(Security):
 
     def record_trade(self, matched_order: MatchedOrder) -> None:
         """Standalone combined recording, retaining the existing futures API."""
-        if TickContext.current() is not None:
+        if TickContext.current() is not None or self.has_managed_participants:
             raise RuntimeError("Managed trades must use detached settlement batches")
         self.record_market_execution(matched_order=matched_order)
         self.agents[matched_order.order.agent_id].record_futures_trade(matched_order=matched_order)
@@ -140,8 +141,10 @@ class Future(Security):
         super().complete_expiry(batch=batch)
         self.logger.info("Final settlement day!")
         self.status = "expired"
-        for agent_id in batch.participant_ids:
-            self.agents[agent_id].retire_expired_future(contract=self)
+        if SessionContext.current() is None:
+            # Only the standalone adapter has participant objects.
+            for agent_id in batch.participant_ids:
+                self.agents[agent_id].retire_expired_future(contract=self)
 
     def persist_eod(self) -> None:
         if self.eod_status == "closed":

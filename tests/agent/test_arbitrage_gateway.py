@@ -364,7 +364,7 @@ def test_actual_futures_fill_hedged_at_next_simulator_tick(monkeypatch):
     markets.pop(99)
     sim = object.__new__(Simulator)
     sim.markets = markets
-    sim.agents = {17: agent}
+    sim.agents = StandaloneActions.coordinator_agents(markets=markets, actors={17: agent})
     sim.day, sim.current_time = 0, 1
     sim.sim_time = 40
     sim.lob_plot_interval = 100

@@ -13,6 +13,7 @@ from marketsim.agent.helpers.mm_instrument_limits import InstrumentLimitMixin
 from marketsim.agent.helpers.quote_ladder import quote_ladder_prices
 from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
+from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.observation_requirements import (
     ObservationChannel,
     ObservationRequest,
@@ -42,7 +43,7 @@ class MMZOHAgent(InstrumentLimitMixin, Agent):
     def __init__(
         self,
         *,
-        markets: list[Security],
+        markets: list[Security | InstrumentLifecycleView],
         repository: Repository,
         configuration: dict | None = None,
         group: str = "MMZOH",

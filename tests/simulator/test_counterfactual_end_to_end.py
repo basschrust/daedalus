@@ -10,6 +10,10 @@ import pytest
 import yaml
 
 from marketsim.analysis.counterfactual import compare_runs, validate_counterfactual
+from marketsim.market.market_data.lifecycle_view import (
+    InstrumentLifecycleView,
+    RegisteredParticipant,
+)
 
 
 def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
@@ -78,6 +82,10 @@ def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
             random.random()
             np.random.random()
         sim = DailyCalibratedSimulator(output_dir=directory, **settings)
+        for agent in sim.agents.values():
+            assert all(type(view) is InstrumentLifecycleView for view in agent.markets.values())
+        for market in sim.markets.values():
+            assert all(type(member) is RegisteredParticipant for member in market.agents.values())
         # Sample the actual registered agents' addressed inputs at corresponding
         # logical coordinates, including draws on the second simulation day.
         random_inputs = tuple(

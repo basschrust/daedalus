@@ -3,6 +3,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
+from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.simulator.simulator import Simulator
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
@@ -242,8 +243,20 @@ def test_run_calls_lifecycle_correct_number_of_times(simulator):
 
 def test_add_agents_registers_agent_and_injects_fx(simulator):
     market = Mock()
+    market.asset_id = 7
+    market.underlying = None
+    market.instrument_class = "stock"
+    market.last_traded_price = Decimal(100)
+    market.multiplier = 1
+    market.margin_rate = 0
+    market.expiration = market.strike = market.option_type = market.option_side = None
+    market.simulation_dates = market.historical_ohlcv = None
+    market.completed_daily_closes = []
+    simulator.markets[7] = market
 
     agent = Mock()
+    agent.agent_id = 42
+    agent.group = "test"
     agent.get_id.return_value = 42
     agent.configuration = {
         "base_currency": "usd",
@@ -263,7 +276,9 @@ def test_add_agents_registers_agent_and_injects_fx(simulator):
     assert agent.credit_cash.call_count == 2
     assert {c.kwargs["currency"] for c in agent.credit_cash.call_args_list} == {"USD", "PLN"}
 
-    market.add_agents.assert_called_once_with([agent])
+    market.register_participant.assert_called_once_with(agent_id=42, group="test")
+    agent.bind_market_lifecycle.assert_called_once_with(views=simulator._lifecycle_views)
+    assert isinstance(simulator._lifecycle_views[7], InstrumentLifecycleView)
 
 
 def test_create_agents_resolves_selected_markets(simulator):

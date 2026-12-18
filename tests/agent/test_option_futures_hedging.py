@@ -9,6 +9,7 @@ from marketsim.market.fourheap.event_queue import EventQueue
 from marketsim.market.fourheap.exchange_events import COMMAND_TYPES, apply_command
 from marketsim.market.fourheap.order import Order
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.portfolio.account import Portfolio
 from marketsim.simulator import Simulator
 
@@ -31,6 +32,9 @@ class Market:
         self.status = "active"
         self.last_traded_price = Decimal("4000")
         self.short_name = f"ASSET{asset_id}"
+        self.name = self.short_name
+        self.currency = "PLN"
+        self.simulation_dates = None
         self.current_day = 0
         self.order_book = SimpleNamespace(
             buy_unmatched=SimpleNamespace(order_dict={}),
@@ -291,8 +295,11 @@ def test_simulator_passes_matching_futures_into_option_market_maker(monkeypatch)
     future = Market(13, "future", underlying=index)
     other_future = Market(14, "future", underlying=unrelated)
     sim = object.__new__(Simulator)
-    sim.markets = {market.asset_id: market for market in (index, option, future, other_future)}
+    sim.markets = {
+        market.asset_id: market for market in (index, unrelated, option, future, other_future)
+    }
     sim.repository = object()
+    sim._lifecycle_views = {}
     sim.output_dir = "tmp"
     seen = []
     monkeypatch.setattr(simulator_module, "OptionMMZOHAgent", lambda **kw: seen.append(kw) or kw)
@@ -303,3 +310,5 @@ def test_simulator_passes_matching_futures_into_option_market_maker(monkeypatch)
         group_name="OptionMM",
     )
     assert {m.asset_id for m in seen[0]["markets"]} == {option.asset_id, future.asset_id}
+    assert all(isinstance(m, InstrumentLifecycleView) for m in seen[0]["markets"])
+    assert all(m.underlying.asset_id == index.asset_id for m in seen[0]["markets"])

@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -18,6 +19,7 @@ from marketsim.database.risk import performance_store
 from marketsim.loggers.basic import setup_agent_logger
 from marketsim.market import FXRateProvider
 from marketsim.market.knowledge.market_knowledge import MarketKnowledge
+from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.observation_requirements import ObservationRequest
 from marketsim.market.price import Price
 from marketsim.plot.agent_portfolio_report import (
@@ -50,7 +52,7 @@ class Agent(ABC):
     def __init__(
         self,
         *,
-        markets: list[Security],
+        markets: list[Security | InstrumentLifecycleView],
         repository: Repository,
         group: str | None = None,
         name: str | None = None,
@@ -97,6 +99,31 @@ class Agent(ABC):
         self.logger = setup_agent_logger(agent=self, output_dir=self.output_dir)
 
         self.repository.save_agent(self)
+
+    def bind_market_lifecycle(self, *, views: Mapping[int, InstrumentLifecycleView]) -> None:
+        """Replace constructor subscriptions and aliases with detached records.
+
+        The coordinator calls this before registration completes and at explicit
+        valuation/session barriers. The local dictionaries preserve order.
+        """
+        updates: dict[str, dict[int, InstrumentLifecycleView]] = {}
+        for name in (
+            "markets",
+            "abandoned_markets",
+            "option_markets",
+            "underlying_markets",
+            "hedge_futures",
+        ):
+            subscriptions = getattr(self, name, None)
+            if subscriptions is not None:
+                detached = {asset_id: views[asset_id] for asset_id in subscriptions}
+                if any(type(view) is not InstrumentLifecycleView for view in detached.values()):
+                    raise TypeError(
+                        "Lifecycle publication must contain detached instrument records"
+                    )
+                updates[name] = detached
+        for name, detached in updates.items():
+            setattr(self, name, detached)
 
     ####### init ends here  ###########
 
@@ -446,11 +473,12 @@ class Agent(ABC):
         )
         self.retire_expired_future(contract=contract)
 
-    def retire_expired_future(self, *, contract: Future) -> None:
+    def retire_expired_future(self, *, contract: Future | InstrumentLifecycleView) -> None:
         """Subscription bookkeeping only; settlement has already completed."""
         SessionContext.require(SessionPhase.CONTRACT_SETTLEMENT, day=self.current_day)
-        self.abandoned_markets[contract.asset_id] = contract
-        self.markets.pop(contract.asset_id)
+        # Move the existing subscription record, never retain an external
+        # contract object supplied to this lifecycle acknowledgement.
+        self.abandoned_markets[contract.asset_id] = self.markets.pop(contract.asset_id)
 
     def _variation_margin_batch(self) -> VariationMarginBatch:
         return VariationMarginBatch(
@@ -657,6 +685,20 @@ class Agent(ABC):
 
         market_map = dict(self.markets)
         market_map.update(self.abandoned_markets)
+        # Reporting reads EOD series from our repository, not a live venue.
+        market_map = {
+            asset_id: SimpleNamespace(
+                asset_id=asset_id,
+                instrument_class=market.instrument_class,
+                short_name=market.short_name,
+                currency=market.currency,
+                multiplier=getattr(market, "multiplier", 1),
+                repository=self.repository,
+            )
+            if isinstance(market, InstrumentLifecycleView)
+            else market
+            for asset_id, market in market_map.items()
+        }
         trade_activity = load_agent_daily_trade_value(
             repository=self.repository, agent_id=self.agent_id
         )

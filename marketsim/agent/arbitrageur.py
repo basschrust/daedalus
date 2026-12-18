@@ -13,6 +13,7 @@ from marketsim.agent.helpers.index_arbitrage_portfolio import (
 )
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
+from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.observation_requirements import (
     ObservationChannel,
     ObservationRequest,
@@ -42,7 +43,7 @@ class IndexFuturesArbitrageAgent(Agent):
     def __init__(
         self,
         *,
-        markets: list[Security],
+        markets: list[Security | InstrumentLifecycleView],
         repository,
         configuration: dict | None = None,
         group: str = "ARBITRAGE",

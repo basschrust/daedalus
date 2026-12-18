@@ -15,6 +15,7 @@ from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.messages import OrderInstruction
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.observation_requirements import (
     ObservationChannel,
     ObservationRequest,
@@ -38,7 +39,7 @@ class ZIAgentNotInformed(Agent):
     def __init__(
         self,
         *,
-        markets: list[Security],
+        markets: list[Security | InstrumentLifecycleView],
         repository: Repository,
         group: str = "ZINI",
         configuration: dict = None,

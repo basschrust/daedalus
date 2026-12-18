@@ -25,6 +25,10 @@ from marketsim.market.fourheap.exchange_events import (
     apply_command,
 )
 from marketsim.market.historical_volume import historical_volume
+from marketsim.market.market_data.lifecycle_view import (
+    MarketClosingMetrics,
+    RegisteredParticipant,
+)
 from marketsim.market.price import Price
 from marketsim.plot.candle import plot_candlestick
 from marketsim.plot.daedalus_plot_extensions import plot_combined_candles
@@ -126,6 +130,7 @@ class Security(ABC):
             market_type  # "discrete" or "continuous" # TODO: what if two phased? or more phased :)
         )
         self.agents = {}
+        self._participant_metrics: MarketClosingMetrics | None = None
         self.name = name
 
         self.logger = setup_market_logger(market=self, output_dir=output_dir)
@@ -209,8 +214,42 @@ class Security(ABC):
     def save(self):
         self.repository.save_security(self)
 
+    @property
+    def has_managed_participants(self) -> bool:
+        return bool(self.agents) and isinstance(
+            next(iter(self.agents.values())), RegisteredParticipant
+        )
+
+    def register_participant(self, *, agent_id: int, group: str | None) -> None:
+        """Managed membership is identity only, not a reference to an Agent."""
+        if type(agent_id) is not int or agent_id < 0:
+            raise ValueError("Participant ID must be a nonnegative integer")
+        if group is not None and type(group) is not str:
+            raise TypeError("Participant group must be a string or None")
+        if agent_id in self.agents:
+            raise ValueError(f"Participant {agent_id} is already registered")
+        if self.agents and not self.has_managed_participants:
+            raise RuntimeError("Cannot mix managed and standalone market membership")
+        self.agents[agent_id] = RegisteredParticipant(agent_id=agent_id, group=group)
+        self.agent_groups.add(group)
+
+    def publish_participant_metrics(self, *, metrics: MarketClosingMetrics) -> None:
+        SessionContext.require(SessionPhase.MARKET_PERSISTENCE, day=self.current_day)
+        if type(metrics) is not MarketClosingMetrics:
+            raise TypeError("Closing metrics must be detached venue aggregates")
+        if (metrics.asset_id, metrics.day, metrics.participant_ids) != (
+            self.asset_id,
+            self.current_day,
+            tuple(self.agents),
+        ):
+            raise ValueError("Closing metrics disagree with the venue/session/membership")
+        self._participant_metrics = metrics
+
     def add_agents(self, agents: list[Agent] | None) -> None:
-        for agent in agents:
+        """Legacy standalone exchange fixtures only; managed registration uses IDs."""
+        if self.has_managed_participants:
+            raise RuntimeError("Managed markets cannot retain participant objects")
+        for agent in agents or ():
             self.logger.info(f"Adding agent {str(agent)} to market {str(self)}")
             self.agents[agent.get_id()] = agent
             self.agent_groups.add(agent.group)
@@ -350,15 +389,23 @@ class Security(ABC):
         """
         if self.instrument_class not in {"future", "option"}:
             raise ValueError("Open interest is defined only for derivatives")
-        quantities = []
-        for agent in self.agents.values():
-            if self.instrument_class == "future":
-                position = agent.futures_position.get(self.asset_id, 0)
-            else:
-                position = agent.position.get(self.asset_id, 0)
-            quantities.append(int(position))
-        long_contracts = sum(max(position, 0) for position in quantities)
-        short_contracts = sum(max(-position, 0) for position in quantities)
+        metrics = getattr(self, "_participant_metrics", None)
+        if metrics is not None:
+            if metrics.day != day:
+                raise ValueError("Open interest metrics belong to another session")
+            long_contracts, short_contracts = metrics.long_contracts, metrics.short_contracts
+        else:
+            if self.has_managed_participants:
+                raise RuntimeError("Managed open interest requires closing participant metrics")
+            quantities = []
+            for agent in self.agents.values():
+                if self.instrument_class == "future":
+                    position = agent.futures_position.get(self.asset_id, 0)
+                else:
+                    position = agent.position.get(self.asset_id, 0)
+                quantities.append(int(position))
+            long_contracts = sum(max(position, 0) for position in quantities)
+            short_contracts = sum(max(-position, 0) for position in quantities)
         if long_contracts != short_contracts:
             raise ValueError(
                 f"Unbalanced derivative positions for {self.asset_id}: "
@@ -799,7 +846,7 @@ class Security(ABC):
 
     def record_trade(self, matched_order: MatchedOrder) -> None:
         """Standalone combined trade recording; managed ticks use settlement batches."""
-        if TickContext.current() is not None:
+        if TickContext.current() is not None or self.has_managed_participants:
             raise RuntimeError("Managed trades must use detached settlement batches")
         self.record_market_execution(matched_order=matched_order)
         self.agents[matched_order.order.agent_id].record_trade(matched_order=matched_order)
@@ -1209,6 +1256,7 @@ class Security(ABC):
             self._order_arrivals = []
             self._exchange_command_results = []
             self._exchange_event_seq = 0
+            self._participant_metrics = None
             self._arrival_seq = 0
             self._execution_seq = 0
             self._order_remainders = {}
@@ -1336,6 +1384,8 @@ class Security(ABC):
         SessionContext.require_unmanaged()
         batch = self.prepare_expiry()
         if batch is not None:
+            if self.has_managed_participants:
+                raise RuntimeError("Managed expiry must be settled by the coordinator")
             SettlementEngine(day=self.current_day).settle_batch(
                 batch=batch,
                 portfolios={
@@ -1568,12 +1618,18 @@ class Security(ABC):
             # EOD liquidity diagnostics: all submitted orders (not just unmatched),
             # actual executions, and per-market-maker limits.
 
-            makers = [
-                agent
-                for agent in self.agents.values()
-                if self.asset_id in getattr(agent, "q_max_by_asset", {})
-            ]
-            maker_groups = {agent.group for agent in makers}
+            metrics = getattr(self, "_participant_metrics", None)
+            if metrics is None:
+                if self.has_managed_participants:
+                    raise RuntimeError("Managed persistence requires closing participant metrics")
+                # The unmanaged adapter remains available to exchange fixtures.
+                metrics = MarketClosingMetrics.capture(
+                    asset_id=self.asset_id,
+                    day=self.current_day - 1,
+                    instrument_class=self.instrument_class,
+                    participants=self.agents,
+                )
+            maker_groups = metrics.maker_groups
             mm_buy = sum(
                 int(self.orders_by_agent_type.get(group, {}).get("volume_buy", 0))
                 for group in maker_groups
@@ -1596,20 +1652,10 @@ class Security(ABC):
                 ),
                 "mm_submitted_buy_volume": mm_buy,
                 "mm_submitted_sell_volume": mm_sell,
-                "mm_executed_volume": sum(
-                    int(agent.daily_executed_volume_by_asset.get(self.asset_id, 0))
-                    for agent in makers
-                ),
-                "mm_inventory_limit": sum(
-                    int(agent.q_max_by_asset[self.asset_id]) for agent in makers
-                ),
-                "mm_daily_volume_limit": sum(
-                    int(agent.daily_volume_limit_by_asset.get(self.asset_id, 0)) for agent in makers
-                ),
-                "mm_blocked_quote_calls": sum(
-                    int(agent.blocked_quote_calls_by_asset.get(self.asset_id, 0))
-                    for agent in makers
-                ),
+                "mm_executed_volume": metrics.executed_volume,
+                "mm_inventory_limit": metrics.inventory_limit,
+                "mm_daily_volume_limit": metrics.daily_volume_limit,
+                "mm_blocked_quote_calls": metrics.blocked_quote_calls,
             }
             self.repository.save_eod_instrument_liquidity([row])
 

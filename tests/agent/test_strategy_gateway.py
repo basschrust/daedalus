@@ -359,7 +359,9 @@ def test_simulator_dispatch_and_real_matching():
     isolate(agent, seen, ("_market_regime", "_fundamental_signal", "get_order_mean_volume"))
     simulator = object.__new__(Simulator)
     simulator.markets = markets
-    simulator.agents = {agent.agent_id: agent}
+    simulator.agents = StandaloneActions.coordinator_agents(
+        markets=markets, actors={agent.agent_id: agent}
+    )
     simulator.day = 0
     simulator.current_time = 1
     simulator.sim_time = 40

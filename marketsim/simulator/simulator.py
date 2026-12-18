@@ -26,7 +26,6 @@ from marketsim.agent import (
 )
 from marketsim.agent.helpers.rng import logical_tick
 from marketsim.agent.regime_trader import RegimeTraderAgent
-from marketsim.agent.washtrading import WashTradingPool
 from marketsim.analysis.report import MarketRealismReport
 from marketsim.database.market_fingerprint import market_outcome_fingerprints
 from marketsim.database.repositories.factory import create_repository
@@ -35,7 +34,12 @@ from marketsim.market import Future, FXRateProvider, Index, Option, Price, Secur
 from marketsim.market.gateway.router import MarketMessageRouter
 from marketsim.market.knowledge import HistoricalMarketData, MarketKnowledge
 from marketsim.market.market_data import MarketView, ParticipantReports
+from marketsim.market.market_data.lifecycle_view import (
+    InstrumentLifecycleView,
+    MarketClosingMetrics,
+)
 from marketsim.market.market_data.observation_service import ObservationService
+from marketsim.market.market_data.strategy_inputs_publisher import StrategyInputsPublisher
 from marketsim.market.volume_regime import VolumeRegime
 from marketsim.plot.execution_volumes import plot_execution_volumes_by_asset
 from marketsim.plot.group_flows import plot_group_flows
@@ -149,6 +153,8 @@ class Simulator:
         }
 
         self.market_knowledge_by_asset = {}
+        self._lifecycle_views: dict[int, InstrumentLifecycleView] = {}
+        self._wash_pool_members: dict[int, tuple[int, ...]] = {}
         self.volume_regime = VolumeRegime(
             seed=derive_seed(self.seed, "volume_regime", "shared"),
             market_sigma=0.55,
@@ -387,7 +393,8 @@ class Simulator:
                     # check all agents with group name "buy_pool" or "sell_pool" ?
                     buy_pool_agents = []
                     sell_pool_agents = []
-                    for agent in market.agents.values():
+                    for agent_id in market.agents:
+                        agent = self.agents[agent_id]
                         # TODO: simplify it. Currently "group_name" is the yaml header of the agent group
                         # try using self.agent_map similarly to market_map
                         if agent.group == buy_pool:
@@ -397,13 +404,9 @@ class Simulator:
                             # terminal.write(f"\nFound sell agent {agent.agent_id}")
                             sell_pool_agents.append(agent)
 
-                    pool = WashTradingPool(buy_pool=buy_pool_agents, sell_pool=sell_pool_agents)
-                    for agent in buy_pool_agents:
-                        # terminal.write(f"\nsetting pool for agent  {agent.agent_id}...")
-                        agent.set_wt_pool(wt_pool=pool)
-                    for agent in sell_pool_agents:
-                        # terminal.write(f"\nsetting pool for agent  {agent.agent_id}...")
-                        agent.set_wt_pool(wt_pool=pool)
+                    members = tuple(a.agent_id for a in (*buy_pool_agents, *sell_pool_agents))
+                    for agent_id in members:
+                        self._wash_pool_members[agent_id] = members
 
         # Skip ineligible global groups before reserving IDs, so fresh runs
         # have consecutive IDs even when a group has no tradable markets.
@@ -430,6 +433,16 @@ class Simulator:
     #########################  __init__ ends here   ###################
 
     def _construct_actor(self, kind, key, factory, **kwargs):
+        if kind == "agent":
+            # Construction is also a publication boundary, not a way to acquire
+            # venue objects before the first tick.
+            selected = kwargs["markets"]
+            identities = [market.asset_id for market in selected]
+            if not set(identities).issubset(self._lifecycle_views):
+                self._lifecycle_views = InstrumentLifecycleView.capture(
+                    markets=self.markets, previous=self._lifecycle_views
+                )
+            kwargs["markets"] = [self._lifecycle_views[identity] for identity in identities]
         owner = getattr(self, "id_generator", None)
         if owner is None or owner.actor_plan is None:
             # Direct unit-test fixtures without a scenario plan.
@@ -780,11 +793,58 @@ class Simulator:
             # Existing registration logic follows
             self.agents[agent.get_id()] = agent
 
-            for (
-                asset_id,
-                market,
-            ) in agent.markets.items():  # TODO: this will serve the multimarket agents soon
-                market.add_agents([agent])  # TODO: check performance
+            for asset_id in agent.markets:
+                self.markets[asset_id].register_participant(
+                    agent_id=agent.agent_id, group=agent.group
+                )
+            # Also normalize externally created participants at registration,
+            # including any derivative-specific subscription aliases.
+            views = getattr(self, "_lifecycle_views", {})
+            if not set(agent.markets).issubset(views):
+                self._lifecycle_views = InstrumentLifecycleView.capture(
+                    markets=self.markets, previous=views
+                )
+            if agent.markets:
+                agent.bind_market_lifecycle(views=self._lifecycle_views)
+
+    def _refresh_market_lifecycle(
+        self, *, session_boundary: bool = False, completed: bool = False
+    ) -> None:
+        # Standalone coordinator fixtures do not use the managed subscription
+        # protocol. Production Agent instances have detached subscriptions.
+        if not getattr(self, "_lifecycle_views", None):
+            return
+        self._lifecycle_views = InstrumentLifecycleView.capture(
+            markets=self.markets,
+            previous=self._lifecycle_views,
+            session_boundary=session_boundary,
+            completed=completed,
+        )
+        for agent in self.agents.values():
+            agent.bind_market_lifecycle(views=self._lifecycle_views)
+
+    def _closing_market_metrics(self, *, market: Security) -> MarketClosingMetrics:
+        return MarketClosingMetrics.capture(
+            asset_id=market.asset_id,
+            day=market.current_day,
+            instrument_class=market.instrument_class,
+            participants={agent_id: self.agents[agent_id] for agent_id in market.agents},
+        )
+
+    def _pool_positions(self) -> dict[int, dict[int, int]]:
+        # One value-only aggregate for each explicitly configured scenario pool.
+        # Ordered member IDs remain on the coordinator, not on the agents.
+        result = {}
+        cache = {}
+        for agent_id, members in getattr(self, "_wash_pool_members", {}).items():
+            if members not in cache:
+                sums: dict[int, int] = {}
+                for member in members:
+                    for asset_id, quantity in self.agents[member].position.items():
+                        sums[asset_id] = sums.get(asset_id, 0) + quantity
+                cache[members] = sums
+            result[agent_id] = cache[members]
+        return result
 
     @property
     def market_views(self) -> Mapping[int, MarketView]:
@@ -811,7 +871,12 @@ class Simulator:
             tick = self.current_time
             accounting = getattr(self, "_accounting_audit", None)
             controller = TickController(day=self.day, tick=tick)
-            observations = ObservationService(day=self.day, tick=tick, timings=timings)
+            observations = ObservationService(
+                day=self.day,
+                tick=tick,
+                timings=timings,
+                pool_positions=self._pool_positions(),
+            )
             active_markets = [
                 market for market in self.markets.values() if market.status == "active"
             ]
@@ -822,7 +887,17 @@ class Simulator:
                     with timings.measure("preparation.venue_state"):
                         for market in active_markets:
                             market.prepare_tick(current_time=tick)
-                            RegimeTraderAgent.prepare_market_sentiment(market, current_time=tick)
+                            if getattr(self, "_lifecycle_views", None):
+                                StrategyInputsPublisher.prepare_market_sentiment(
+                                    market=market,
+                                    participants=tuple(self.agents[i] for i in market.agents),
+                                    day=self.day,
+                                    tick=tick,
+                                )
+                            else:
+                                RegimeTraderAgent.prepare_market_sentiment(
+                                    market, current_time=tick
+                                )
 
                     # All venues must finish preparation before any view is captured.
                     # Build a fresh batch and publish it atomically, once per tick.
@@ -916,7 +991,7 @@ class Simulator:
                         with timings.measure("settlement.apply_batch"):
                             batch = batches[market.asset_id]
                             portfolios = {
-                                agent_id: market.agents[agent_id].portfolio
+                                agent_id: self.agents[agent_id].portfolio
                                 for agent_id in dict.fromkeys(leg.agent_id for leg in batch.legs)
                                 if agent_id in market.agents
                             }
@@ -925,13 +1000,14 @@ class Simulator:
                                 with timings.measure("accounting.execution_replay"):
                                     accounting.record_batch(batch=batch, portfolios=portfolios)
                             for leg in batch.legs:
-                                market.agents[leg.agent_id].on_execution(
+                                self.agents[leg.agent_id].on_execution(
                                     execution=leg, terms=batch.terms
                                 )
 
             # VALUATION: every portfolio sees all settled markets of this tick.
             with timings.measure("valuation"), controller.phase(TickPhase.VALUATION):
                 with timings.measure("valuation.portfolios"):
+                    self._refresh_market_lifecycle()
                     for agent in self.agents.values():
                         marks = (
                             agent._portfolio_marks(refresh_futures=True)
@@ -1129,6 +1205,7 @@ class Simulator:
                     timings.measure("sod.participant_initialization"),
                     controller.phase(SessionPhase.PARTICIPANT_INITIALIZATION),
                 ):
+                    self._refresh_market_lifecycle(session_boundary=True)
                     for agent in self.agents.values():
                         agent.sod()
 
@@ -1222,6 +1299,13 @@ class Simulator:
                                     with timings.measure("accounting.expiry_replay"):
                                         accounting.record_batch(batch=batch, portfolios=portfolios)
                                 market.complete_expiry(batch=batch)
+                                if batch.terms.instrument_class == "future":
+                                    for agent_id in batch.participant_ids:
+                                        agent = self.agents[agent_id]
+                                        agent.retire_expired_future(
+                                            contract=agent.markets[asset_id]
+                                        )
+                    self._refresh_market_lifecycle()
                     with timings.measure("eod.contract_settlement.variation_margin"):
                         for agent in self.agents.values():
                             margin = agent.prepare_eod_settlement()
@@ -1238,6 +1322,13 @@ class Simulator:
                 ):
                     for asset_id in market_order:
                         market = self.markets[asset_id]
+                        if (
+                            getattr(self, "_lifecycle_views", None)
+                            and market.eod_status == "closing"
+                        ):
+                            market.publish_participant_metrics(
+                                metrics=self._closing_market_metrics(market=market)
+                            )
                         market.persist_eod()
                         knowledge = self.market_knowledge_by_asset.get(asset_id)
                         if knowledge is not None:
@@ -1251,6 +1342,7 @@ class Simulator:
                     timings.measure("eod.portfolio_valuation"),
                     controller.phase(SessionPhase.PORTFOLIO_VALUATION),
                 ):
+                    self._refresh_market_lifecycle(completed=True)
                     for agent in self.agents.values():
                         marks = agent._portfolio_marks() if accounting is not None else None
                         agent.value_eod()

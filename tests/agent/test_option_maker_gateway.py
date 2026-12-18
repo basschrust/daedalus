@@ -476,7 +476,7 @@ def test_option_fill_reconciles_aggregate_hedge_on_next_simulator_tick(monkeypat
     option.record_market_execution = Security.record_market_execution.__get__(option)
     sim = object.__new__(Simulator)
     sim.markets = markets
-    sim.agents = {17: agent}
+    sim.agents = StandaloneActions.coordinator_agents(markets=markets, actors={17: agent})
     sim.day = sim.current_time = 0
     sim.sim_time = 40
     sim.lob_plot_interval = 100

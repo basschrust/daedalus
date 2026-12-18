@@ -121,7 +121,10 @@ def _restore_random_state(rng: dict[str, Any], simulator=None) -> None:
 
 
 def _all_markets(simulator: DailyCalibratedSimulator) -> list[Any]:
-    """Include expired markets still referenced by an agent."""
+    """Managed registry owns all venues, including expired ones."""
+    if hasattr(simulator, "_lifecycle_views"):
+        return list(simulator.markets.values())
+    # Standalone legacy fixtures may still have venue references.
     seen: dict[int, Any] = {}
     for market in simulator.markets.values():
         seen[id(market)] = market

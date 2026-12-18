@@ -1,7 +1,10 @@
 """The real simulator invokes reconciliation without changing economic outcomes."""
 
+from dataclasses import FrozenInstanceError
 from decimal import Decimal
 from unittest.mock import Mock
+
+import pytest
 
 from marketsim.agent.passive_agent import PassiveAgent
 from marketsim.market.fourheap.order import Order
@@ -10,6 +13,10 @@ from marketsim.market.instruments.future import Future
 from marketsim.market.instruments.index import Index
 from marketsim.market.instruments.option import Option
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.lifecycle_view import (
+    InstrumentLifecycleView,
+    RegisteredParticipant,
+)
 from marketsim.market.price import Price
 from marketsim.portfolio.fingerprint import PortfolioFingerprint
 from marketsim.settlement.reconciliation import AccountingReports
@@ -18,7 +25,9 @@ from marketsim.utils.id_generator import IdGenerator, use_id_generator
 from tests.settlement.test_accounting_reconciliation import EodStore
 
 
-def run_simulation(*, tmp_path, monkeypatch, enabled: bool, derivatives: bool = False):
+def run_simulation(
+    *, tmp_path, monkeypatch, enabled: bool, derivatives: bool = False, isolated: bool = False
+):
     monkeypatch.setenv("RECONCILE_ACCOUNTING", "true" if enabled else "false")
     monkeypatch.setenv("DAEDALUS_PROFILE_PHASES", "true")
     monkeypatch.setattr("marketsim.agent.agent.setup_agent_logger", lambda **kw: Mock())
@@ -102,7 +111,11 @@ def run_simulation(*, tmp_path, monkeypatch, enabled: bool, derivatives: bool = 
     for agent in agents:
         agent.credit_cash(amount=Decimal(100000))
     for venue in tradable:
-        venue.add_agents(agents)
+        if isolated:
+            for agent in agents:
+                venue.register_participant(agent_id=agent.agent_id, group=agent.group)
+        else:
+            venue.add_agents(agents)
     sim = object.__new__(Simulator)
     sim.id_generator = ids
     sim.day = sim.current_time = 0
@@ -117,6 +130,22 @@ def run_simulation(*, tmp_path, monkeypatch, enabled: bool, derivatives: bool = 
     sim.markets = {venue.asset_id: venue for venue in all_markets}
     sim.agents = {agent.agent_id: agent for agent in agents}
     sim._session_state = "not_started"
+    if isolated:
+        sim._lifecycle_views = InstrumentLifecycleView.capture(markets=sim.markets)
+        for agent in agents:
+            agent.bind_market_lifecycle(views=sim._lifecycle_views)
+        for venue in tradable:
+            assert all(
+                isinstance(member, RegisteredParticipant) for member in venue.agents.values()
+            )
+        for agent in agents:
+            for view in agent.markets.values():
+                assert isinstance(view, InstrumentLifecycleView)
+                assert not hasattr(view, "order_book")
+                assert not hasattr(view, "agents")
+                assert not hasattr(view, "repository")
+                with pytest.raises(FrozenInstanceError):
+                    view.last_traded_price = Decimal(1)
     outcomes = []
     for day in range(2):
         sim.sod(day=day)
@@ -161,6 +190,14 @@ def run_simulation(*, tmp_path, monkeypatch, enabled: bool, derivatives: bool = 
             assert len(venue._executions) == 2
             assert sum(row["quantity"] for row in venue._executions) == 4
         sim.eod(day=day)
+        if isolated:
+            for agent in agents:
+                assert all(
+                    isinstance(view, InstrumentLifecycleView)
+                    for view in (*agent.markets.values(), *agent.abandoned_markets.values())
+                )
+                if derivatives:
+                    assert agent.abandoned_markets[expiring.asset_id].status == "expired"
         assert sim._session_state == "closed"
         outcomes.append(
             (
@@ -232,3 +269,21 @@ def test_audit_with_real_derivative_expiry_and_next_session(tmp_path, monkeypatc
     )
     assert disabled == enabled
     assert reports[0].expiry_batches == 2
+
+
+def test_isolated_market_and_agent_objects_preserve_accounting(tmp_path, monkeypatch):
+    legacy, legacy_reports = run_simulation(
+        tmp_path=tmp_path / "legacy",
+        monkeypatch=monkeypatch,
+        enabled=True,
+        derivatives=True,
+    )
+    isolated, reports = run_simulation(
+        tmp_path=tmp_path / "isolated",
+        monkeypatch=monkeypatch,
+        enabled=True,
+        derivatives=True,
+        isolated=True,
+    )
+    assert isolated == legacy
+    assert reports == legacy_reports

@@ -304,7 +304,7 @@ def test_real_simulator_replaces_only_previous_quotes(monkeypatch):
     isolate(agent, seen)
     simulator = object.__new__(Simulator)
     simulator.markets = markets
-    simulator.agents = {17: agent}
+    simulator.agents = StandaloneActions.coordinator_agents(markets=markets, actors={17: agent})
     simulator.day = simulator.current_time = 0
     simulator.sim_time = 40
     simulator.lob_plot_interval = 100
@@ -366,7 +366,7 @@ def test_fill_updates_inventory_and_next_ladder_capacity(monkeypatch):
     isolate(agent, seen)
     simulator = object.__new__(Simulator)
     simulator.markets = markets
-    simulator.agents = {17: agent}
+    simulator.agents = StandaloneActions.coordinator_agents(markets=markets, actors={17: agent})
     simulator.day = simulator.current_time = 0
     simulator.sim_time = 40
     simulator.lob_plot_interval = 100

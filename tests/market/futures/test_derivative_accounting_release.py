@@ -109,6 +109,7 @@ def test_futures_full_close_releases_margin_and_keeps_realized_profit():
 def test_futures_candle_volume_recorded_once_for_two_counterparties():
     class Market:
         record_trade = Future.record_trade
+        has_managed_participants = Security.has_managed_participants
         record_market_execution = Future.record_market_execution
         asset_id = 7
 

@@ -13,6 +13,7 @@ from marketsim.agent.helpers.rng import choice, random_value
 from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.gateway.market_gateway import MarketGateway
+from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.market_view import MarketView
 from marketsim.market.market_data.observation_requirements import (
     ObservationChannel,
@@ -40,7 +41,7 @@ class HBLAgent(Agent):
     def __init__(
         self,
         *,
-        markets: list[Security],
+        markets: list[Security | InstrumentLifecycleView],
         repository: Repository,
         configuration: dict | None = None,
         group: str = "HBL",
