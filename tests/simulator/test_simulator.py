@@ -59,7 +59,8 @@ def test_sod_resets_time_and_initializes_markets_first(simulator):
     events = []
 
     market = Mock()
-    market.sod.side_effect = lambda: events.append("market_sod")
+    market.initialize_session.side_effect = lambda: events.append("market_sod")
+    market.prepare_session_reference_data.side_effect = lambda: events.append("reference")
 
     agent = Mock()
     agent.sod.side_effect = lambda: events.append("agent_sod")
@@ -71,24 +72,31 @@ def test_sod_resets_time_and_initializes_markets_first(simulator):
     simulator.sod(day=0)
 
     assert simulator.current_time == 0
-    assert events == ["market_sod", "agent_sod"]
+    assert events == ["market_sod", "reference", "agent_sod"]
 
 
 def test_eod_processes_markets_before_agents(simulator):
     events = []
 
     market = Mock()
-    market.eod.side_effect = lambda: events.append("market_eod")
+    market.close_session.side_effect = lambda: events.append("close")
+    market.finalize_session_prices.side_effect = lambda: events.append("prices")
+    market.settle_session_contract.side_effect = lambda: events.append("expiry")
+    market.persist_eod.side_effect = lambda: events.append("market_eod")
 
     agent = Mock()
-    agent.eod.side_effect = lambda: events.append("agent_eod")
+    agent.settle_eod.side_effect = lambda: events.append("margin")
+    agent.value_eod.side_effect = lambda: events.append("value")
+    agent.persist_eod.side_effect = lambda: events.append("agent_eod")
 
     simulator.markets = {1: market}
     simulator.agents = {2: agent}
 
+    simulator._session_state = "ready"
+    simulator.current_time = simulator.sim_time
     simulator.eod(day=0)
 
-    assert events == ["market_eod", "agent_eod"]
+    assert events == ["close", "prices", "expiry", "margin", "market_eod", "value", "agent_eod"]
 
 
 def test_step_executes_agents_before_markets_and_valuation(simulator):
@@ -161,6 +169,7 @@ def test_step_executes_agents_before_markets_and_valuation(simulator):
     simulator.agents = {1: agent}
     simulator.markets = {2: market}
 
+    simulator._session_state = "ready"
     simulator.step()
 
     assert events == [
@@ -197,6 +206,7 @@ def test_step_skips_inactive_markets(simulator):
 
     simulator.markets = {1: market}
 
+    simulator._session_state = "ready"
     simulator.step()
 
     market.step.assert_not_called()

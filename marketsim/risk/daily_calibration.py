@@ -15,8 +15,11 @@ from hashlib import sha256
 import numpy as np
 import pandas as pd
 
+from marketsim.database.risk.fundamental_values import save_eod_fundamental_values
 from marketsim.market.fundamental_return_regime import FundamentalReturnRegime
+from marketsim.risk.eod_var import write_eod_var
 from marketsim.simulator.simulator import Simulator
+from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.seed import derive_seed
 
 
@@ -341,40 +344,36 @@ class DailyCalibratedSimulator(Simulator):
                 f"historical calibration {self.fundamental_calibration_id}"
             )
 
-    def eod(self, day: int) -> None:
-        # Market and agent EoD finish before we record traded-versus-hidden
-        # prices; fundamental shocks are independent of today's trades.
-        super().eod(day)
+    def calculate_eod_risk(self, *, day: int) -> None:
+        super().calculate_eod_risk(day=day)
+        timings = PhaseTimings.for_simulator(self)
         if self.fundamental_return_regime is not None:
-            from marketsim.database.risk.fundamental_values import (
-                save_eod_fundamental_values,
-            )
-
-            rows = []
-            for symbol, market in sorted(self.fundamental_stock_markets.items()):
-                fundamental = self.fundamental_return_regime.value(
-                    day, symbol, self.fundamental_initial_prices[symbol]
-                )
-                market_close = _positive_price(symbol, market.last_traded_price)
-                rows.append(
-                    {
-                        "day": day,
-                        "asset_id": market.asset_id,
-                        "symbol": symbol,
-                        "fundamental_price": fundamental,
-                        "market_close": market_close,
-                        "gap_pct": 100.0 * (market_close / fundamental - 1.0),
-                        "calibration_id": self.fundamental_calibration_id,
-                        "seed": self.fundamental_return_regime.seed,
-                    }
-                )
-            save_eod_fundamental_values(repository=self.repository, rows=rows)
+            with timings.measure("end_of_day.fundamental_values"):
+                rows = []
+                for symbol, market in sorted(self.fundamental_stock_markets.items()):
+                    fundamental = self.fundamental_return_regime.value(
+                        day, symbol, self.fundamental_initial_prices[symbol]
+                    )
+                    market_close = _positive_price(symbol, market.last_traded_price)
+                    rows.append(
+                        {
+                            "day": day,
+                            "asset_id": market.asset_id,
+                            "symbol": symbol,
+                            "fundamental_price": fundamental,
+                            "market_close": market_close,
+                            "gap_pct": 100.0 * (market_close / fundamental - 1.0),
+                            "calibration_id": self.fundamental_calibration_id,
+                            "seed": self.fundamental_return_regime.seed,
+                        }
+                    )
+                save_eod_fundamental_values(repository=self.repository, rows=rows)
 
         if self.daily_risk_calibration is not None:
-            from marketsim.risk.eod_var import write_eod_var
-
-            self.current_risk_calibration_id = self.daily_risk_calibration.append_eod(self, day)
-            write_eod_var(self, day, self.daily_risk_calibration, self.risk_var)
+            with timings.measure("end_of_day.risk_calibration"):
+                self.current_risk_calibration_id = self.daily_risk_calibration.append_eod(self, day)
+            with timings.measure("end_of_day.var"):
+                write_eod_var(self, day, self.daily_risk_calibration, self.risk_var)
             self.logger.info(
                 f"Risk model and all VaRs EoD {day}: {self.current_risk_calibration_id}"
             )

@@ -391,81 +391,87 @@ class Option(Security):
             df=df_candlestick, output_file=candlestick_filename, title=self.name
         )
 
-    def sod(self):
-        if self.status == "active":
-            super().sod()
+    def sod(self) -> None:
+        super().sod()
+        self.prepare_session_reference_data()
 
-            if self.eod_status == "open":
-                # The opening-mark path is also exercised by lightweight
-                # Option fixtures that omit the optional volatility policy.
-                if hasattr(self, "volatility_source"):
-                    self.volatility = self._historical_volatility(as_of_day=self.current_day)
-                    # Snapshot the model input used for this day's option opening
-                    # mark. All WIG20 strikes share an underlying, but recording
-                    # option IDs keeps configuration variants auditable.
-                    calendar = getattr(self, "simulation_dates", None)
-                    if self.current_day > 0 and calendar is not None:
-                        as_of_date = pd.Timestamp(calendar[self.current_day - 1]).date()
-                    else:
-                        history = self._underlying_historical_closes()
-                        if calendar is not None and len(calendar):
-                            cutoff = pd.Timestamp(calendar[0]).normalize()
-                            history = history.loc[history.index < cutoff]
-                        as_of_date = history.index[-1].date() if not history.empty else None
-                    source = self.volatility_source
-                    # Lightweight market fixtures may use a mock repository.
-                    # Production DuckDB/Snowflake repositories hold a real
-                    # connection in their instance state.
-                    if "connection" in vars(self.repository):
-                        record_option_pricing_volatility(
-                            repository=self.repository,
-                            day=self.current_day,
-                            asset_id=self.asset_id,
-                            underlying_id=self.underlying.asset_id,
-                            underlying_symbol=(
-                                getattr(self.underlying, "symbol", None)
-                                or getattr(self.underlying, "short_name", None)
-                                or getattr(self.underlying, "name", "")
-                            ),
-                            as_of_date=as_of_date,
-                            source=source,
-                            status=(
-                                "fixed"
-                                if source == "fixed"
-                                else "fallback"
-                                if self.volatility_fallback_used
-                                else "historical"
-                            ),
-                            lookback_sessions=self.volatility_lookback_sessions,
-                            min_returns=self.volatility_min_returns,
-                            annualization_days=248,
-                            annual_sigma=self.volatility,
-                        )
-                theoretical_price = self.get_theoretical_price()
-                # The opening candle already uses this theoretical mark. Keep
-                # the market's reference/mark in sync so agents and portfolio
-                # valuation do not revert to the pre-simulation cutoff price.
-                # This is an indicative opening MARK, not a recorded execution.
-                self.last_traded_price = Price(theoretical_price)
-                self.traded_prices = {
-                    0: {
-                        "open": Price(theoretical_price),
-                        "low": Price(theoretical_price),
-                        "high": Price(theoretical_price),
-                        "close": Price(theoretical_price),
-                        "theoretical": Price(theoretical_price),
-                        "volume": 0,
-                    }
+    def prepare_session_reference_data(self) -> None:
+        super().prepare_session_reference_data()
+        if self.status == "active" and self.eod_status == "open":
+            # The opening-mark path is also exercised by lightweight
+            # Option fixtures that omit the optional volatility policy.
+            if hasattr(self, "volatility_source"):
+                self.volatility = self._historical_volatility(as_of_day=self.current_day)
+                # Snapshot the model input used for this day's option opening
+                # mark. All WIG20 strikes share an underlying, but recording
+                # option IDs keeps configuration variants auditable.
+                calendar = getattr(self, "simulation_dates", None)
+                if self.current_day > 0 and calendar is not None:
+                    as_of_date = pd.Timestamp(calendar[self.current_day - 1]).date()
+                else:
+                    history = self._underlying_historical_closes()
+                    if calendar is not None and len(calendar):
+                        cutoff = pd.Timestamp(calendar[0]).normalize()
+                        history = history.loc[history.index < cutoff]
+                    as_of_date = history.index[-1].date() if not history.empty else None
+                source = self.volatility_source
+                # Lightweight market fixtures may use a mock repository.
+                # Production DuckDB/Snowflake repositories hold a real
+                # connection in their instance state.
+                if "connection" in vars(self.repository):
+                    record_option_pricing_volatility(
+                        repository=self.repository,
+                        day=self.current_day,
+                        asset_id=self.asset_id,
+                        underlying_id=self.underlying.asset_id,
+                        underlying_symbol=(
+                            getattr(self.underlying, "symbol", None)
+                            or getattr(self.underlying, "short_name", None)
+                            or getattr(self.underlying, "name", "")
+                        ),
+                        as_of_date=as_of_date,
+                        source=source,
+                        status=(
+                            "fixed"
+                            if source == "fixed"
+                            else "fallback"
+                            if self.volatility_fallback_used
+                            else "historical"
+                        ),
+                        lookback_sessions=self.volatility_lookback_sessions,
+                        min_returns=self.volatility_min_returns,
+                        annualization_days=248,
+                        annual_sigma=self.volatility,
+                    )
+            theoretical_price = self.get_theoretical_price()
+            # The opening candle already uses this theoretical mark. Keep
+            # the market's reference/mark in sync so agents and portfolio
+            # valuation do not revert to the pre-simulation cutoff price.
+            # This is an indicative opening MARK, not a recorded execution.
+            self.last_traded_price = Price(theoretical_price)
+            self.traded_prices = {
+                0: {
+                    "open": Price(theoretical_price),
+                    "low": Price(theoretical_price),
+                    "high": Price(theoretical_price),
+                    "close": Price(theoretical_price),
+                    "theoretical": Price(theoretical_price),
+                    "volume": 0,
                 }
+            }
 
-                self.logger.info(f"Option SoD completed for day: {self.current_day}")
+            self.logger.info(f"Option SoD completed for day: {self.current_day}")
 
-    def eod(self):
+    def settle_session_contract(self) -> None:
+        super().settle_session_contract()
+        if self.eod_status == "closing":
+            self.exercise()
+
+    def persist_eod(self) -> None:
         if self.eod_status == "closed":
             return
-        elif self.eod_status == "open":
-            self.exercise()
-            super().eod()
+        if self.eod_status == "closing":
+            super().persist_eod()
 
             self.fill_theoretical_price()
             self.traded_prices_df = (
@@ -508,6 +514,8 @@ class Option(Security):
                 self.cleanup()
 
             self.logger.info(f"Option EoD completed for day: {self.current_day - 1}")
+        else:
+            raise RuntimeError(f"Cannot persist market in state {self.eod_status}")
 
     def exercise(self) -> Price:
         # exercise the option (first check if it's the expiry day)

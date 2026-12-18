@@ -11,6 +11,8 @@ from marketsim.utils.phase_timings import PhaseTimings
 def test_nested_timings_distinguish_inclusive_and_exclusive(monkeypatch):
     clock = iter([0, 10, 30, 50, 90, 100])
     monkeypatch.setattr("marketsim.utils.phase_timings.perf_counter_ns", lambda: next(clock))
+    cpu_clock = iter([0, 3, 9, 11, 16, 20])
+    monkeypatch.setattr("marketsim.utils.phase_timings.process_time_ns", lambda: next(cpu_clock))
     profiler = PhaseTimings(enabled=True)
     profiler.begin_day(0)
     with profiler.measure("tick.total"):
@@ -24,11 +26,14 @@ def test_nested_timings_distinguish_inclusive_and_exclusive(monkeypatch):
     assert stats["decision"]["calls"] == 2
     assert stats["decision"]["inclusive_seconds"] == "0.000000060"
     assert stats["decision"]["max_ms"] == "0.000040"
+    assert stats["tick.total"]["cpu_inclusive_seconds"] == "0.000000020"
+    assert stats["tick.total"]["cpu_exclusive_seconds"] == "0.000000009"
 
 
 def test_disabled_mode_neither_reads_clock_nor_writes(monkeypatch, tmp_path):
     clock = Mock(side_effect=AssertionError("disabled timing read clock"))
     monkeypatch.setattr("marketsim.utils.phase_timings.perf_counter_ns", clock)
+    monkeypatch.setattr("marketsim.utils.phase_timings.process_time_ns", clock)
     profiler = PhaseTimings()
     profiler.begin_day(0)
     with profiler.measure("decision"):
@@ -94,3 +99,20 @@ def test_locked_diagnostics_report_does_not_abort_simulation(monkeypatch, tmp_pa
     profiler.persist(simulator)
     simulator.logger.warning.assert_called_once()
     assert not list(tmp_path.iterdir())
+
+
+def test_legacy_csv_preserves_unknown_cpu_time(tmp_path):
+    profiler = PhaseTimings(enabled=True)
+    path = tmp_path / profiler.FILENAME
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=profiler.LEGACY_COLUMNS)
+        writer.writeheader()
+        writer.writerow(dict.fromkeys(profiler.LEGACY_COLUMNS, "0") | {"stage": "old"})
+    profiler.begin_day(1)
+    with profiler.measure("new"):
+        pass
+    profiler.flush(tmp_path)
+    with path.open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+    assert rows[0]["cpu_inclusive_seconds"] == ""
+    assert float(rows[1]["cpu_inclusive_seconds"]) >= 0

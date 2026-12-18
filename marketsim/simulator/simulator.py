@@ -51,6 +51,12 @@ from marketsim.utils.id_generator import (
 )
 from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.seed import LogicalTimeStreams, derive_seed, philox_rng
+from marketsim.utils.session_phases import (
+    SessionContext,
+    SessionController,
+    SessionMarketOrder,
+    SessionPhase,
+)
 from marketsim.utils.tick_phases import TickController, TickPhase
 
 
@@ -114,6 +120,7 @@ class Simulator:
 
         self.current_time = 0  # TODO: needed in Market, here probably not?
         self.markets = {}  # [] # each market serves single security, keys are asset_ids
+        self._session_state = "not_started"
         self._market_views: dict[int, MarketView] = {}
         self._gateway_final_reports: dict[int, ParticipantReports] = {}
         self.market_map = {}  # { yaml_id: asset_id }
@@ -788,6 +795,12 @@ class Simulator:
 
     @simulation_ids
     def step(self) -> None:
+        SessionContext.require_unmanaged()
+        state = getattr(self, "_session_state", None)
+        if state is not None and state != "ready":
+            raise RuntimeError("Trading requires a ready session")
+        if state == "ready" and self.current_time >= self.sim_time:
+            raise RuntimeError("All trading ticks in this session are complete")
         timings = PhaseTimings.for_simulator(self)
         if timings.day != self.day:
             timings.begin_day(self.day)
@@ -998,72 +1011,162 @@ class Simulator:
             self.last_progress = percentage
 
     @simulation_ids
-    def sod(self, day: int):
+    def sod(self, day: int) -> None:
+        SessionContext.require_unmanaged()
+        state = getattr(self, "_session_state", None)
+        if state == "not_started":
+            if day != 0:
+                raise RuntimeError("The first session must be day zero")
+        elif state is not None and (state != "closed" or day != self.day + 1):
+            raise RuntimeError("SoD requires the previous session to be closed")
         timings = PhaseTimings.for_simulator(self, refresh=True)
         timings.begin_day(day)
-        with timings.measure("start_of_day"):
-            self.logger.info(f"\nStarting Start-of-Day procedure day: {day} ...")
+        controller = SessionController(day=day, opening=True)
+        self._session_state = "opening"
+        try:
+            with timings.measure("start_of_day"):
+                with (
+                    timings.measure("sod.session_initialization"),
+                    controller.phase(SessionPhase.SESSION_INITIALIZATION),
+                ):
+                    self.logger.info(f"\nStarting Start-of-Day procedure day: {day} ...")
+                    self.day = day
+                    self.current_time = 0
+                    self._market_views = {}
+                    market_order = SessionMarketOrder.ordered(self.markets)
 
-            self.day = day
-            self.current_time = 0
-            self._market_views = {}
+                with (
+                    timings.measure("sod.instrument_initialization"),
+                    controller.phase(SessionPhase.INSTRUMENT_INITIALIZATION),
+                ):
+                    for market_key, market in self.markets.items():
+                        market.initialize_session()
+                        queue = getattr(market, "event_queue", None)
+                        if queue is not None and hasattr(queue, "rand"):
+                            identity = getattr(market, "short_name", None) or str(market_key)
+                            queue.rand.seed(
+                                derive_seed(self.seed, "event_queue", f"{identity}:{day}")
+                            )
 
-            # drop expired securities
-            # expired_securities = [m_id for m_id, market in self.markets.items() if market.status == "expired"]
-            # or not "active" ?
-            # for m_id in expired_securities:
-            #     self.markets.pop(m_id)
+                with (
+                    timings.measure("sod.reference_data"),
+                    controller.phase(SessionPhase.REFERENCE_DATA),
+                ):
+                    for asset_id in market_order:
+                        self.markets[asset_id].prepare_session_reference_data()
 
-            for market_key, market in self.markets.items():
-                market.sod()
-                # Security.sod() creates a fresh EventQueue. Give each market/day
-                # its own scenario-derived shuffle stream, independent of global
-                # random state and the order in which queues were instantiated.
-                queue = getattr(market, "event_queue", None)
-                if queue is not None and hasattr(queue, "rand"):
-                    identity = getattr(market, "short_name", None) or str(market_key)
-                    queue.rand.seed(derive_seed(self.seed, "event_queue", f"{identity}:{day}"))
+                with (
+                    timings.measure("sod.participant_initialization"),
+                    controller.phase(SessionPhase.PARTICIPANT_INITIALIZATION),
+                ):
+                    for agent in self.agents.values():
+                        agent.sod()
 
-            for agent_id, agent in self.agents.items():
-                agent.sod()
-
-            self.logger.info(f"\nStart-of-Day day: {day} procedure completed.")
+                with (
+                    timings.measure("sod.session_ready"),
+                    controller.phase(SessionPhase.SESSION_READY),
+                ):
+                    self.logger.info(f"\nStart-of-Day day: {day} procedure completed.")
+        finally:
+            self._session_state = "ready" if controller.completed else "failed"
 
     @simulation_ids
-    def eod(self, day: int):
+    def eod(self, day: int) -> None:
+        SessionContext.require_unmanaged()
+        state = getattr(self, "_session_state", None)
+        if state == "closed" and self.day == day:
+            return
+        if state is not None and (state != "ready" or self.day != day):
+            raise RuntimeError("EoD requires the current ready session")
+        if state == "ready" and self.current_time != self.sim_time:
+            raise RuntimeError("EoD requires all trading ticks to be complete")
         timings = PhaseTimings.for_simulator(self)
         if timings.day != day:
             timings.begin_day(day)
-        with timings.measure("end_of_day.base"):
-            self.logger.info(f"\nStarting End-of-Day procedure day: {day} ...")
-            # Decision snapshots are derived state; do not retain them in EOD checkpoints.
-            self._market_views = {}
+        controller = SessionController(day=day, opening=False)
+        self._session_state = "closing"
+        try:
+            with timings.measure("end_of_day.total"):
+                with (
+                    timings.measure("eod.market_close"),
+                    controller.phase(SessionPhase.MARKET_CLOSE),
+                ):
+                    self.logger.info(f"\nStarting End-of-Day procedure day: {day} ...")
+                    self._market_views = {}
+                    market_order = SessionMarketOrder.ordered(self.markets)
+                    for market in self.markets.values():
+                        market.close_session()
 
-            with timings.measure("end_of_day.market_close_and_persistence"):
-                for market_key, market in self.markets.items():
-                    market.eod()
-                    knowledge = self.market_knowledge_by_asset.get(market_key)
+                with (
+                    timings.measure("eod.price_finalization"),
+                    controller.phase(SessionPhase.PRICE_FINALIZATION),
+                ):
+                    for asset_id in market_order:
+                        self.markets[asset_id].finalize_session_prices()
 
-                    if knowledge is None:
-                        continue
+                with (
+                    timings.measure("eod.contract_settlement"),
+                    controller.phase(SessionPhase.CONTRACT_SETTLEMENT),
+                ):
+                    with timings.measure("eod.contract_settlement.expiry"):
+                        for asset_id in market_order:
+                            self.markets[asset_id].settle_session_contract()
+                    with timings.measure("eod.contract_settlement.variation_margin"):
+                        for agent in self.agents.values():
+                            agent.settle_eod()
 
-                    knowledge.update_eod(
-                        close=market.last_traded_price,
-                        volume=market.trade_stats.get("volume_buy", 0)
-                        + market.trade_stats.get("volume_sell", 0),
-                    )
+                # Derived index histories depend on persisted component prices.
+                with (
+                    timings.measure("eod.market_persistence"),
+                    controller.phase(SessionPhase.MARKET_PERSISTENCE),
+                ):
+                    for asset_id in market_order:
+                        market = self.markets[asset_id]
+                        market.persist_eod()
+                        knowledge = self.market_knowledge_by_asset.get(asset_id)
+                        if knowledge is not None:
+                            knowledge.update_eod(
+                                close=market.last_traded_price,
+                                volume=market.trade_stats.get("volume_buy", 0)
+                                + market.trade_stats.get("volume_sell", 0),
+                            )
 
-            with timings.measure("end_of_day.greeks"):
-                if self.risk_greeks.get("enabled", False):
-                    write_eod_greeks(self, day, self.risk_greeks)
+                with (
+                    timings.measure("eod.portfolio_valuation"),
+                    controller.phase(SessionPhase.PORTFOLIO_VALUATION),
+                ):
+                    for agent in self.agents.values():
+                        agent.value_eod()
 
-            # markets first, then agents - so that the derivatives are already settled and cleared and exercised
-            with timings.measure("end_of_day.agent_close_and_persistence"):
-                for agent_id, agent in self.agents.items():
-                    agent.eod()
+                with (
+                    timings.measure("eod.participant_persistence"),
+                    controller.phase(SessionPhase.PARTICIPANT_PERSISTENCE),
+                ):
+                    for agent in self.agents.values():
+                        agent.persist_eod()
 
-            self.logger.info(f"\nEnd-of-Day day: {day} procedure completed.")
+                with (
+                    timings.measure("eod.risk_calculation"),
+                    controller.phase(SessionPhase.RISK_CALCULATION),
+                ):
+                    self.calculate_eod_risk(day=day)
+
+                with (
+                    timings.measure("eod.session_closed"),
+                    controller.phase(SessionPhase.SESSION_CLOSED),
+                ):
+                    self.logger.info(f"\nEnd-of-Day day: {day} procedure completed.")
+        finally:
+            self._session_state = "closed" if controller.completed else "failed"
         timings.persist(self)
+
+    def calculate_eod_risk(self, *, day: int) -> None:
+        """Risk uses completed, persisted portfolio and market state."""
+        SessionContext.require(SessionPhase.RISK_CALCULATION, day=day)
+        timings = PhaseTimings.for_simulator(self)
+        with timings.measure("end_of_day.greeks"):
+            if self.risk_greeks.get("enabled", False):
+                write_eod_greeks(self, day, self.risk_greeks)
 
     @simulation_ids
     def run(self) -> None:

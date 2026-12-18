@@ -108,11 +108,11 @@ def test_fundamental_uses_scenario_derived_seed(monkeypatch, tmp_path):
 
 def test_eod_writes_hidden_values_without_recalibration(monkeypatch, tmp_path):
     sim, conn = _simulator(monkeypatch, tmp_path)
-    monkeypatch.setattr(Simulator, "eod", lambda self, day: None)
+    monkeypatch.setattr(Simulator, "calculate_eod_risk", lambda self, *, day: None)
     try:
         original = sim.fundamental_calibration_id
-        sim.eod(0)
-        sim.eod(1)
+        sim.calculate_eod_risk(day=0)
+        sim.calculate_eod_risk(day=1)
         assert sim.fundamental_calibration_id == original
         records = load_fundamental_values(repository=sim.repository)
         assert len(records) == 4
@@ -140,9 +140,9 @@ def test_eod_writes_hidden_values_without_recalibration(monkeypatch, tmp_path):
 
 def test_conflicting_eod_value_is_rejected(monkeypatch, tmp_path):
     sim, conn = _simulator(monkeypatch, tmp_path)
-    monkeypatch.setattr(Simulator, "eod", lambda self, day: None)
+    monkeypatch.setattr(Simulator, "calculate_eod_risk", lambda self, *, day: None)
     try:
-        sim.eod(0)
+        sim.calculate_eod_risk(day=0)
         original = [r for r in load_fundamental_values(repository=sim.repository)]
         updated = [dict(row) for row in original]
         updated[0]["market_close"] *= 1.1
@@ -157,11 +157,11 @@ def test_conflicting_eod_value_is_rejected(monkeypatch, tmp_path):
 
 def test_completion_creates_price_discovery_charts(monkeypatch, tmp_path):
     sim, conn = _simulator(monkeypatch, tmp_path)
-    monkeypatch.setattr(Simulator, "eod", lambda self, day: None)
+    monkeypatch.setattr(Simulator, "calculate_eod_risk", lambda self, *, day: None)
     monkeypatch.setattr(Simulator, "end_sim", lambda self: None)
     try:
-        sim.eod(0)
-        sim.eod(1)
+        sim.calculate_eod_risk(day=0)
+        sim.calculate_eod_risk(day=1)
         sim.end_sim()
         paths = list((tmp_path / "fundamental_values").glob("fundamental_*.png"))
         assert len(paths) == 2

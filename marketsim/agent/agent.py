@@ -25,6 +25,7 @@ from marketsim.plot.agent_portfolio_report import (
     plot_agent_history_multicurrency,
 )
 from marketsim.utils.id_generator import id_generator
+from marketsim.utils.session_phases import SessionContext, SessionPhase
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -605,6 +606,7 @@ class Agent(ABC):
             values["unsettled_pnl"] = Price(0)
 
     def sod(self) -> None:
+        SessionContext.require(SessionPhase.PARTICIPANT_INITIALIZATION, day=self.current_day)
         self.logger.info(
             f"Starting agent {self.agent_id} Start-of-Day procedure of day: {self.current_day}"
         )
@@ -641,21 +643,46 @@ class Agent(ABC):
         )
 
     def eod(self) -> None:
-        # End Of Day procedure of the agent
-        # omnipotent, so once called by any market, makes summaries of his all structures
-        # and makes a mark that it has been done
+        """Standalone closing; Simulator executes the hooks across all participants."""
+        SessionContext.require_unmanaged()
         if self.eod_status == "closed":
             return
-        elif self.eod_status == "open":
+        self.settle_eod()
+        self.value_eod()
+        self.persist_eod()
+
+    def settle_eod(self) -> None:
+        if self.eod_status == "closed":
+            return
+        SessionContext.require(SessionPhase.CONTRACT_SETTLEMENT, day=self.current_day)
+        if self.eod_status != "open":
+            raise RuntimeError(f"Cannot settle participant in state {self.eod_status}")
+        self.eod_status = "closing"
+        self.settle_futures_mtm()
+
+    def capture_eod_history(self) -> None:
+        """Optional strategy history hook, after market histories are finalized."""
+
+    def value_eod(self) -> None:
+        if self.eod_status == "closed":
+            return
+        SessionContext.require(SessionPhase.PORTFOLIO_VALUATION, day=self.current_day)
+        if self.eod_status != "closing":
+            raise RuntimeError(f"Cannot value participant in state {self.eod_status}")
+        self.capture_eod_history()
+        self.portfolio_value = self.calculate_portfolio_value(day=self.current_day)
+        self.current_day += 1
+        self.eod_status = "valued"
+
+    def persist_eod(self) -> None:
+        if self.eod_status == "closed":
+            return
+        SessionContext.require(SessionPhase.PARTICIPANT_PERSISTENCE, day=self.current_day - 1)
+        if self.eod_status == "valued":
             self.logger.info(
-                f"Starting agent {self.agent_id} EoD procedure of day: {self.current_day}"
+                f"Starting agent {self.agent_id} EoD persistence of day: {self.current_day - 1}"
             )
-
             self.eod_status = "closed"
-            self.current_day += 1
-
-            # settle all mtm to know the collateral, cash and PnL
-            self.settle_futures_mtm()
 
             # make position history a DF to enable quick filtering
             self.position_history_df = (
@@ -795,9 +822,7 @@ class Agent(ABC):
             self.logger.info(f"eod_cash_df: {eod_cash_df.head()}")
             self.repository.save_eod_cash(eod_cash_df=eod_cash_df)
 
-            # calculate and save portfolio value
-            self.portfolio_value = self.calculate_portfolio_value(day=self.current_day - 1)
-
+            # Persist the value computed at the portfolio valuation barrier.
             eod_portfolio_value_df = pd.DataFrame(
                 [
                     {

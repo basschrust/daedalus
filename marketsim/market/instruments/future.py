@@ -99,33 +99,39 @@ class Future(Security):
             df=df_candlestick, output_file=candlestick_filename, title=self.name
         )
 
-    def sod(self):
-        if self.status == "active":
-            super().sod()
+    def sod(self) -> None:
+        super().sod()
+        self.prepare_session_reference_data()
 
-            if self.eod_status == "open":
-                theoretical_price = self.calculate_theoretical_value()
-                self.traded_prices = {
-                    0: {
-                        "open": Price(theoretical_price),
-                        "low": Price(theoretical_price),
-                        "high": Price(theoretical_price),
-                        "close": Price(theoretical_price),
-                        "theoretical": Price(theoretical_price),
-                        "volume": 0,
-                    }
+    def prepare_session_reference_data(self) -> None:
+        super().prepare_session_reference_data()
+        if self.status == "active" and self.eod_status == "open":
+            theoretical_price = self.calculate_theoretical_value()
+            self.traded_prices = {
+                0: {
+                    "open": Price(theoretical_price),
+                    "low": Price(theoretical_price),
+                    "high": Price(theoretical_price),
+                    "close": Price(theoretical_price),
+                    "theoretical": Price(theoretical_price),
+                    "volume": 0,
                 }
+            }
 
-                self.logger.info(f"Futures SoD completed for day: {self.current_day}")
+            self.logger.info(f"Futures SoD completed for day: {self.current_day}")
 
-    def eod(self):
+    def settle_session_contract(self) -> None:
+        super().settle_session_contract()
+        if self.eod_status == "closing":
+            self.exercise()
+
+    def persist_eod(self) -> None:
         if self.eod_status == "closed":
             return
-        elif self.eod_status == "open":
-            self.exercise()
-            super().eod()
+        if self.eod_status == "closing":
+            super().persist_eod()
 
-            # Security.eod advances current_day before this method returns.
+            # Base persistence advances current_day before this method returns.
             # Persist marks at the session just closed, not tomorrow's tenor.
             self.fill_theoretical_value(valuation_day=self.current_day - 1)
             self.traded_prices_df = (
@@ -169,6 +175,8 @@ class Future(Security):
                 self.cleanup()
 
             self.logger.info(f"Future {self} EoD completed for day: {self.current_day - 1}")
+        else:
+            raise RuntimeError(f"Cannot persist market in state {self.eod_status}")
 
     def exercise(self):
         self.logger.info(f"Checking Future Expiration: {self.name}")

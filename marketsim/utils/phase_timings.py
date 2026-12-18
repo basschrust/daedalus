@@ -1,4 +1,4 @@
-"""Optional, run-local wall-clock diagnostics, independent of simulation state.
+"""Optional, run-local wall-clock and process CPU diagnostics, independent of simulation state.
 
 Timings are inclusive and exclusive (directly timed children subtracted).
 They are never used as logical time, RNG input, or strategy observations.
@@ -11,7 +11,7 @@ import os
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from time import perf_counter_ns
+from time import perf_counter_ns, process_time_ns
 
 
 @dataclass(slots=True)
@@ -20,12 +20,18 @@ class _TimingStats:
     elapsed_ns: int = 0
     exclusive_ns: int = 0
     max_ns: int = 0
+    cpu_ns: int = 0
+    cpu_exclusive_ns: int = 0
+    cpu_max_ns: int = 0
 
-    def add(self, elapsed_ns: int, child_ns: int) -> None:
+    def add(self, *, elapsed_ns: int, child_ns: int, cpu_ns: int, child_cpu_ns: int) -> None:
         self.calls += 1
         self.elapsed_ns += elapsed_ns
         self.exclusive_ns += max(0, elapsed_ns - child_ns)
         self.max_ns = max(self.max_ns, elapsed_ns)
+        self.cpu_ns += cpu_ns
+        self.cpu_exclusive_ns += max(0, cpu_ns - child_cpu_ns)
+        self.cpu_max_ns = max(self.cpu_max_ns, cpu_ns)
 
 
 class PhaseTimings:
@@ -38,7 +44,7 @@ class PhaseTimings:
 
     ENV_VAR = "DAEDALUS_PROFILE_PHASES"
     FILENAME = "phase_timings.csv"
-    COLUMNS = (
+    LEGACY_COLUMNS = (
         "day",
         "stage",
         "calls",
@@ -47,12 +53,18 @@ class PhaseTimings:
         "mean_ms",
         "max_ms",
     )
+    COLUMNS = LEGACY_COLUMNS + (
+        "cpu_inclusive_seconds",
+        "cpu_exclusive_seconds",
+        "cpu_mean_ms",
+        "cpu_max_ms",
+    )
 
     def __init__(self, *, enabled: bool = False) -> None:
         self.enabled = enabled
         self.day: int | None = None
         self._stats: dict[str, _TimingStats] = {}
-        self._children: list[int] = []
+        self._children: list[tuple[int, int]] = []
 
     @classmethod
     def for_simulator(cls, simulator, *, refresh: bool = False) -> PhaseTimings:
@@ -76,19 +88,27 @@ class PhaseTimings:
 
     @contextmanager
     def _measure(self, stage: str):
-        self._children.append(0)
+        self._children.append((0, 0))
         start = perf_counter_ns()
+        cpu_start = process_time_ns()
         try:
             yield
         finally:
+            cpu = process_time_ns() - cpu_start
             elapsed = perf_counter_ns() - start
-            children = self._children.pop()
+            children, child_cpu = self._children.pop()
             if self._children:
-                self._children[-1] += elapsed
+                parent_wall, parent_cpu = self._children[-1]
+                self._children[-1] = (parent_wall + elapsed, parent_cpu + cpu)
             stats = self._stats.get(stage)
             if stats is None:
                 stats = self._stats[stage] = _TimingStats()
-            stats.add(elapsed, children)
+            stats.add(
+                elapsed_ns=elapsed,
+                child_ns=children,
+                cpu_ns=cpu,
+                child_cpu_ns=child_cpu,
+            )
 
     def rows(self) -> list[dict]:
         return [
@@ -100,6 +120,10 @@ class PhaseTimings:
                 "exclusive_seconds": f"{stats.exclusive_ns / 1e9:.9f}",
                 "mean_ms": f"{stats.elapsed_ns / stats.calls / 1e6:.6f}",
                 "max_ms": f"{stats.max_ns / 1e6:.6f}",
+                "cpu_inclusive_seconds": f"{stats.cpu_ns / 1e9:.9f}",
+                "cpu_exclusive_seconds": f"{stats.cpu_exclusive_ns / 1e9:.9f}",
+                "cpu_mean_ms": f"{stats.cpu_ns / stats.calls / 1e6:.6f}",
+                "cpu_max_ms": f"{stats.cpu_max_ns / 1e6:.6f}",
             }
             for stage, stats in sorted(self._stats.items())
         ]
@@ -129,7 +153,7 @@ class PhaseTimings:
         if path.exists():
             with path.open(newline="", encoding="utf-8") as stream:
                 reader = csv.DictReader(stream)
-                if tuple(reader.fieldnames or ()) != self.COLUMNS:
+                if tuple(reader.fieldnames or ()) not in (self.COLUMNS, self.LEGACY_COLUMNS):
                     raise ValueError(f"Incompatible timing CSV schema: {path}")
                 previous = [row for row in reader if int(row["day"]) != self.day]
         rows = previous + self.rows()

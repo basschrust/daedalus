@@ -212,7 +212,7 @@ def test_invalid_event_keys_fail(purpose, asset, slot):
         owner().rng_streams.at(purpose, asset, day=0, tick=0, slot=slot)
 
 
-def test_simulator_dispatches_with_day_and_tick():
+def test_simulator_dispatches_with_day_and_tick(tmp_path):
     from marketsim.simulator.simulator import Simulator
 
     actor = owner()
@@ -226,6 +226,9 @@ def test_simulator_dispatches_with_day_and_tick():
     actor.information_requirements = lambda: ()
     actor.take_action = lambda **kwargs: seen.append((current_logical_time(), bundle(actor)))
     actor.sod = Mock()
+    actor.settle_eod = Mock()
+    actor.value_eod = Mock()
+    actor.persist_eod = Mock()
     actor.record_valuation = Mock()
     # Exercise the actual Simulator, including its read-only market_views property,
     # without creating repositories, markets or configured agents.
@@ -236,10 +239,14 @@ def test_simulator_dispatches_with_day_and_tick():
     sim.day = 0
     sim.current_time = 99
     sim.sim_time = 2
+    sim.output_dir = tmp_path
+    sim.risk_greeks = {}
+    sim.market_knowledge_by_asset = {}
     for day in (2, 3):
         sim.sod(day=day)
         sim.step()
         sim.step()
+        sim.eod(day=day)
     assert [address for address, _ in seen] == [(2, 0), (2, 1), (3, 0), (3, 1)]
     assert [result for _, result in seen] == [at(actor, *address) for address, _ in seen]
 

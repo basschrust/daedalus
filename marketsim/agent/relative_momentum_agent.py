@@ -294,8 +294,8 @@ class RelativeMomentumAgent(Agent):
                 ]
             )
 
-    def eod(self) -> None:
-        # Market.eod() runs before Agent.eod() in Simulator.eod().
+    def capture_eod_history(self) -> None:
+        # All market histories are complete before the portfolio valuation phase.
         for asset_id, market in self.markets.items():
             if market.instrument_class != "stock" or not market.simulation_dates:
                 continue
@@ -316,7 +316,6 @@ class RelativeMomentumAgent(Agent):
             bars = self._simulated_bars.setdefault(asset_id, [])
             if not bars or bars[-1]["date"] != row["date"]:
                 bars.append(row)
-        super().eod()
 
     def __str__(self):
         return f"RelativeMomentum_{self.agent_id}"

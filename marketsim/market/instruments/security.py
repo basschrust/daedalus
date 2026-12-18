@@ -34,6 +34,7 @@ from marketsim.plot.simple_plot import (
     plot_volume_transfers,
 )
 from marketsim.utils.id_generator import id_generator
+from marketsim.utils.session_phases import SessionContext, SessionPhase
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
@@ -1155,9 +1156,14 @@ class Security(ABC):
 
     ##################      SoD  and  EoD      ##########################################
 
-    def sod(self):
+    def sod(self) -> None:
+        """Standalone instrument opening; managed sessions use the phase hooks."""
+        SessionContext.require_unmanaged()
+        self.initialize_session()
 
+    def initialize_session(self) -> None:
         if self.status == "active":
+            SessionContext.require(SessionPhase.INSTRUMENT_INITIALIZATION, day=self.current_day)
             self.logger.info(
                 f"\n\n\nStarting Start-of-Day procedure for {self.name}, day: {self.current_day}"
             )
@@ -1237,29 +1243,53 @@ class Security(ABC):
                         },
                     )
 
-    def eod(self):
-        # End of Day process for the Market - create EoD DataFrames
-        # omnipotent, so once called, makes summaries of his all structures
-        # and makes a mark that it has been done
+    def prepare_session_reference_data(self) -> None:
+        """Derived instruments may supply an opening model/mark in this phase."""
+        SessionContext.require(SessionPhase.REFERENCE_DATA)
+
+    def eod(self) -> None:
+        """Standalone closing follows the same hooks as a managed session."""
+        SessionContext.require_unmanaged()
         if self.eod_status == "closed":
             return
-        elif self.eod_status == "open":
-            self.logger.info(f"Starting EoD procedure of day: {self.current_day}")
+        self.close_session()
+        self.finalize_session_prices()
+        self.settle_session_contract()
+        self.persist_eod()
 
+    def close_session(self) -> None:
+        """Freeze completed trading history without generating new cancellations."""
+        if self.eod_status == "closed":
+            return
+        SessionContext.require(SessionPhase.MARKET_CLOSE, day=self.current_day)
+        if self.eod_status != "open":
+            raise RuntimeError(f"Cannot close market in state {self.eod_status}")
+        self.logger.info(f"Starting EoD procedure of day: {self.current_day}")
+        self.eod_status = "closing"
+        self.traded_prices_df = (
+            pd.DataFrame.from_dict(self.traded_prices, orient="index")
+            .rename_axis("time_tick")
+            .reset_index()[["time_tick", "open", "high", "low", "close", "volume"]]
+        )
+        self.traded_prices_df["asset_id"] = self.asset_id
+        self.traded_prices_df["day"] = self.current_day
+
+    def finalize_session_prices(self) -> None:
+        """Tradable instruments retain their last traded price."""
+        SessionContext.require(SessionPhase.PRICE_FINALIZATION)
+
+    def settle_session_contract(self) -> None:
+        """Cash instruments have no contract expiry operation."""
+        SessionContext.require(SessionPhase.CONTRACT_SETTLEMENT)
+
+    def persist_eod(self) -> None:
+        if self.eod_status == "closed":
+            return
+        SessionContext.require(SessionPhase.MARKET_PERSISTENCE, day=self.current_day)
+        if self.eod_status == "closing":
             self.eod_status = "closed"
             self.current_day += 1
-            self.current_time = 0  # TODO: do we ever need it?
-            # run the EoD procedure
-            # make traded_price a DF to enable quick filtering and joining with agents' positions
-
-            self.traded_prices_df = (
-                pd.DataFrame.from_dict(self.traded_prices, orient="index")
-                .rename_axis("time_tick")
-                .reset_index()[["time_tick", "open", "high", "low", "close", "volume"]]
-            )
-
-            self.traded_prices_df["asset_id"] = self.asset_id
-            self.traded_prices_df["day"] = self.current_day - 1  #
+            self.current_time = 0
 
             # Reading process configuration at every EoD is unnecessary.
             # The entry point resolves .env/CLI once, then freezes this value

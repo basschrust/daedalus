@@ -131,15 +131,18 @@ class Index(Security):
         components_df = pd.DataFrame(components_table)
         self.repository.save_index_components(components_df=components_df)
 
-    def eod(self):
-        if self.eod_status == "closed":
-            return
-        elif self.eod_status == "open":
-            super().eod()
-            self.repository.calculate_index_values(day=self.current_day - 1)
-            self.repository.calculate_eod_index_values(day=self.current_day - 1)
+    def finalize_session_prices(self) -> None:
+        super().finalize_session_prices()
+        if self.eod_status == "closing":
             self.value = self.calculate_value()
             self.last_traded_price = Price(self.value)
+
+    def persist_eod(self) -> None:
+        if self.eod_status == "closed":
+            return
+        super().persist_eod()
+        self.repository.calculate_index_values(day=self.current_day - 1)
+        self.repository.calculate_eod_index_values(day=self.current_day - 1)
 
     def show_summary(self):
         self.logger.info(f"\n\nIndex {str(self)} summary:")

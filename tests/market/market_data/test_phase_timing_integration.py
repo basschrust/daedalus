@@ -26,7 +26,9 @@ class Participant:
         self.order_ids = OwnedOrderIds(owner_id=agent_id)
         self.rng_streams = LogicalTimeStreams(agent_id)
         self.record_valuation = Mock()
-        self.eod = Mock()
+        self.settle_eod = Mock()
+        self.value_eod = Mock()
+        self.persist_eod = Mock()
 
     def information_requirements(self):
         return ()
@@ -90,7 +92,10 @@ def scenario(tmp_path, *, enabled):
     market.event_queue = EventQueue(rand_seed=123, asset_id=7)
     # The real matching engine/audits run, but unrelated DB/accounting is mocked.
     market.record_trade = Mock()
-    market.eod = Mock()
+    market.close_session = Mock()
+    market.finalize_session_prices = Mock()
+    market.settle_session_contract = Mock()
+    market.persist_eod = Mock()
     sim.markets = {7: market}
     sim.agents = market.agents.copy()
     sim.step()
@@ -121,5 +126,9 @@ def test_phase_profiling_preserves_real_matching_and_records_phase_totals(tmp_pa
     assert rows["decision.strategy"]["calls"] == 4
     assert rows["decision.strategy.Participant"]["calls"] == 4
     assert rows["decision.routing"]["calls"] == 4
-    assert rows["end_of_day.base"]["calls"] == 1
+    assert rows["end_of_day.total"]["calls"] == 1
     assert rows["valuation.final_reports"]["calls"] == 1
+
+    assert rows["eod.contract_settlement.variation_margin"]["calls"] == 1
+    assert rows["eod.portfolio_valuation"]["calls"] == 1
+    assert "cpu_inclusive_seconds" in rows["decision"]
