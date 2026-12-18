@@ -8,6 +8,7 @@ import numpy as np
 
 from marketsim.agent.spoofing import SpoofingAgent
 from marketsim.market.price import Price
+from marketsim.portfolio.account import Portfolio
 from marketsim.utils.seed import derive_seed
 from tests.standalone_actions import StandaloneActions
 
@@ -20,6 +21,7 @@ def _order_sides(root_seed: int) -> tuple[int, ...]:
         add_orders=MagicMock(),
     )
     agent = SpoofingAgent.__new__(SpoofingAgent)
+    agent.portfolio = Portfolio(agent_id=31, instrument_classes={})
     agent.agent_id = 31
     agent.current_day = 0
     agent.markets = {market.asset_id: market}

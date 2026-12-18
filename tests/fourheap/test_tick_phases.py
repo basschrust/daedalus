@@ -15,6 +15,7 @@ from marketsim.market.instruments.security import Security
 from marketsim.market.market_data.order_flow_publisher import OrderFlowPublisher
 from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.price import Price
+from marketsim.portfolio.account import Portfolio
 from marketsim.utils.distributed_ids import MarketChildIds
 from marketsim.utils.seed import LogicalTimeStreams
 from marketsim.utils.tick_phases import TickContext, TickController, TickPhase
@@ -172,6 +173,7 @@ def test_shared_sentiment_is_prepared_and_not_changed_by_agent_order():
     market.rng_streams = LogicalTimeStreams(123)
     for i in (1, 2):
         agent = object.__new__(RegimeTraderAgent)
+        agent.portfolio = Portfolio(agent_id=i, instrument_classes={})
         agent.agent_id = i
         agent.current_day = 0
         agent.configuration = {

@@ -9,40 +9,48 @@ from unittest.mock import Mock
 
 import pytest
 
-from marketsim.agent.agent import Agent
 from marketsim.market.instruments.future import Future
 from marketsim.market.instruments.security import Security
+from marketsim.portfolio.account import Portfolio, PortfolioMark
 from marketsim.utils.session_phases import SessionController, SessionPhase
 
 
-class CashLedger:
-    """Minimal position/cash ledger invoking the production Agent methods."""
-
-    update_futures_position = Agent.update_futures_position
-    settle_futures_mtm = Agent.settle_futures_mtm
+class CashLedger(Portfolio):
+    """Use production accounting with detached inputs instead of unbound Agent methods."""
 
     def __init__(self):
-        self.futures_position = {7: 0}
-        self.futures_value = {
-            7: {
-                "avg_initial_price": Decimal("0"),
-                "settlement_price": Decimal("0"),
-                "collateral": Decimal("0"),
-                "unsettled_pnl": Decimal("0"),
-            }
-        }
-        self.futures_value_history = {}
+        super().__init__(agent_id=1, instrument_classes={7: "future"})
         self.current_time = 1
-        self.cash_balance = Decimal("100000")
+        self.cash["PLN"] = Decimal("100000")
         self.markets = {}
 
-    def credit_cash(self, *, currency, amount):
-        assert currency == "PLN"
-        self.cash_balance += Decimal(str(amount))
+    @property
+    def cash_balance(self):
+        return self.cash["PLN"]
 
-    def debit_cash(self, *, currency, amount):
-        assert currency == "PLN"
-        self.cash_balance -= Decimal(str(amount))
+    def update_futures_position(self, *, quantity, contract):
+        self.apply_futures_fill(
+            asset_id=contract.asset_id,
+            quantity=quantity,
+            execution_price=contract.last_traded_price,
+            multiplier=Decimal(contract.multiplier),
+            rate=contract.margin_rate,
+            currency=contract.currency,
+        )
+
+    def settle_futures_mtm(self):
+        super().settle_futures_mtm(
+            marks={
+                asset_id: PortfolioMark(
+                    asset_id=asset_id,
+                    instrument_class="future",
+                    currency=contract.currency,
+                    price=contract.last_traded_price,
+                    multiplier=Decimal(contract.multiplier),
+                )
+                for asset_id, contract in self.markets.items()
+            }
+        )
 
 
 def future(*, price):

@@ -58,7 +58,10 @@ def venue():
     market.market_type = "continuous"
     market.logger = Mock()
     market.agents = {
-        i: SimpleNamespace(agent_id=i, group="peer", apply_execution=Mock()) for i in (1, 2)
+        i: SimpleNamespace(
+            agent_id=i, group="peer", portfolio=Mock(agent_id=i), on_execution=Mock()
+        )
+        for i in (1, 2)
     }
     market.agent_groups = {"peer", "hbl"}
     market.orders_by_agent_type = {group: defaultdict(int) for group in market.agent_groups}

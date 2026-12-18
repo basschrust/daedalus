@@ -9,6 +9,7 @@ from marketsim.agent import hbl_agent
 from marketsim.agent.hbl_agent import HBLAgent
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.price import Price
+from marketsim.portfolio.account import Portfolio
 from tests.standalone_actions import StandaloneActions
 
 
@@ -34,6 +35,7 @@ def test_invalid_hbl_quote_skips_only_that_market(monkeypatch, side, optimized, 
     bad = _market(1, optimized=optimized)
     good = _market(2, optimized=optimized)
     agent = object.__new__(HBLAgent)
+    agent.portfolio = Portfolio(agent_id=7, instrument_classes={})
     agent.markets = {1: bad, 2: good}
     agent.position = {1: 0, 2: 0}
     agent.agent_id = 7

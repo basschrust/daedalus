@@ -10,6 +10,7 @@ from marketsim.market.fourheap.exchange_events import apply_command
 from marketsim.market.fourheap.order import Order
 from marketsim.market.instruments.security import Security
 from marketsim.market.price import Price
+from marketsim.portfolio.account import Portfolio
 
 
 def _order(side: int, qty: int, *, valid_until: int | None = None) -> Order:
@@ -158,6 +159,7 @@ def test_pending_option_hedge_cancellation_cannot_erase_unarrived_order():
     market.event_queue.schedule_activity(order)
 
     hedger = object.__new__(OptionMMZOHAgent)
+    hedger.portfolio = Portfolio(agent_id=order.agent_id, instrument_classes={})
     hedger.agent_id = order.agent_id
     assert hedger._cancel_pending_hedges(market, current_time=2)
     assert market.event_queue.scheduled_activities[5] == [order]

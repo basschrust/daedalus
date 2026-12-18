@@ -62,7 +62,11 @@ def venue(
     market.reference_price = market.last_traded_price = Price(price)
     market.market_type = "continuous"
     market.logger = Mock()
-    market.agents = {3: SimpleNamespace(agent_id=3, group="peer", apply_execution=Mock())}
+    market.agents = {
+        3: SimpleNamespace(
+            agent_id=3, group="peer", portfolio=Mock(agent_id=3), on_execution=Mock()
+        )
+    }
     market.agent_groups = {"peer", "maker"}
     market.orders_by_agent_type = {group: defaultdict(int) for group in market.agent_groups}
     market.trade_stats = {}
@@ -202,7 +206,12 @@ def execute(controller, markets):
     for market in tradable:
         with controller.phase(TickPhase.SETTLEMENT, asset_id=market.asset_id):
             if market.asset_id in batches:
-                settlement.settle_batch(batch=batches[market.asset_id], participants=market.agents)
+                batch = batches[market.asset_id]
+                settlement.settle_batch(
+                    batch=batch, portfolios={i: a.portfolio for i, a in market.agents.items()}
+                )
+                for leg in batch.legs:
+                    market.agents[leg.agent_id].on_execution(execution=leg, terms=batch.terms)
     with controller.phase(TickPhase.VALUATION):
         pass
 

@@ -9,6 +9,7 @@ from marketsim.market.fourheap.event_queue import EventQueue
 from marketsim.market.fourheap.exchange_events import COMMAND_TYPES, apply_command
 from marketsim.market.fourheap.order import Order
 from marketsim.market.instruments.security import Security
+from marketsim.portfolio.account import Portfolio
 from marketsim.simulator import Simulator
 
 
@@ -75,6 +76,7 @@ def hedger(index_delta=100, *, near_expiration=10, day=0):
     near = Market(2, "future", underlying=index, multiplier=20, expiration=near_expiration)
     far = Market(3, "future", underlying=index, multiplier=20, expiration=30)
     agent = object.__new__(OptionMMZOHAgent)
+    agent.portfolio = Portfolio(agent_id=45, instrument_classes={})
     agent.agent_id = 45
     agent.current_day = day
     agent.underlying_markets = {index.asset_id: index}

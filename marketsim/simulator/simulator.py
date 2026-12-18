@@ -905,9 +905,17 @@ class Simulator:
                 ):
                     if market.asset_id in batches:
                         with timings.measure("settlement.apply_batch"):
-                            settlement.settle_batch(
-                                batch=batches[market.asset_id], participants=market.agents
-                            )
+                            batch = batches[market.asset_id]
+                            portfolios = {
+                                agent_id: market.agents[agent_id].portfolio
+                                for agent_id in dict.fromkeys(leg.agent_id for leg in batch.legs)
+                                if agent_id in market.agents
+                            }
+                            settlement.settle_batch(batch=batch, portfolios=portfolios)
+                            for leg in batch.legs:
+                                market.agents[leg.agent_id].on_execution(
+                                    execution=leg, terms=batch.terms
+                                )
 
             # VALUATION: every portfolio sees all settled markets of this tick.
             with timings.measure("valuation"), controller.phase(TickPhase.VALUATION):

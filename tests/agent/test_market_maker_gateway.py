@@ -48,7 +48,11 @@ def venue(asset_id=7, *, amplitude=0.0, price=100, volume=100_000):
     market.reference_price = market.last_traded_price = Price(price)
     market.market_type = "continuous"
     market.logger = Mock()
-    market.agents = {3: SimpleNamespace(agent_id=3, group="peer", apply_execution=Mock())}
+    market.agents = {
+        3: SimpleNamespace(
+            agent_id=3, group="peer", portfolio=Mock(agent_id=3), on_execution=Mock()
+        )
+    }
     market.agent_groups = {"peer", "maker"}
     market.orders_by_agent_type = {group: defaultdict(int) for group in market.agent_groups}
     market.trade_stats = {}

@@ -17,6 +17,7 @@ from marketsim.market.fourheap.order import Order
 from marketsim.market.instruments.security import Security
 from marketsim.market.order_flow_reconciliation import reconcile_order_flow
 from marketsim.market.price import Price
+from marketsim.portfolio.account import Portfolio
 from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds
 
 
@@ -273,6 +274,7 @@ def test_cancel_scope_is_immutable_and_canonical():
 @pytest.mark.parametrize("quantity", [2, 5])
 def test_hedge_reversal_recalculates_using_fills_before_cancellation(quantity, fill_first):
     hedger = object.__new__(OptionMMZOHAgent)
+    hedger.portfolio = Portfolio(agent_id=1, instrument_classes={})
     hedger.agent_id = 1
     hedger.current_day = 0
     hedger.logger = Mock()

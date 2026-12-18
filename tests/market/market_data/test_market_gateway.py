@@ -35,7 +35,8 @@ class Participant:
         self.order_ids = OwnedOrderIds(owner_id=agent_id)
         self.decision = Mock()
         self.record_valuation = Mock()
-        self.apply_execution = Mock()
+        self.portfolio = Mock(agent_id=agent_id)
+        self.on_execution = Mock()
 
     def information_requirements(self):
         return ()
@@ -114,7 +115,12 @@ def execute(controller, markets):
     for asset_id, market in markets.items():
         with controller.phase(TickPhase.SETTLEMENT, asset_id=asset_id):
             if asset_id in batches:
-                settlement.settle_batch(batch=batches[asset_id], participants=market.agents)
+                batch = batches[asset_id]
+                settlement.settle_batch(
+                    batch=batch, portfolios={i: a.portfolio for i, a in market.agents.items()}
+                )
+                for leg in batch.legs:
+                    market.agents[leg.agent_id].on_execution(execution=leg, terms=batch.terms)
     with controller.phase(TickPhase.VALUATION):
         pass
 

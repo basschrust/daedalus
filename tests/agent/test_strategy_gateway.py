@@ -19,6 +19,7 @@ from marketsim.market.gateway.router import MarketMessageRouter
 from marketsim.market.instruments.security import Security
 from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.price import Price
+from marketsim.portfolio.account import Portfolio
 from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds
 from marketsim.utils.seed import LogicalTimeStreams, philox_rng
 from marketsim.utils.tick_phases import TickController, TickPhase
@@ -49,7 +50,11 @@ def market(asset_id=7):
     venue.last_traded_price = Price(100)
     venue.market_type = "continuous"
     venue.logger = Mock()
-    venue.agents = {3: SimpleNamespace(agent_id=3, group="peer", apply_execution=Mock())}
+    venue.agents = {
+        3: SimpleNamespace(
+            agent_id=3, group="peer", portfolio=Mock(agent_id=3), on_execution=Mock()
+        )
+    }
     venue.agent_groups = {"peer", "test"}
     venue.orders_by_agent_type = {key: defaultdict(int) for key in venue.agent_groups}
     venue.trade_stats = {}
@@ -78,6 +83,7 @@ def market(asset_id=7):
 def actor(cls, markets, **config):
     # Exercise the actual decision methods without opening a repository.
     result = object.__new__(cls)
+    result.portfolio = Portfolio(agent_id=17, instrument_classes={})
     result.agent_id = 17
     result.order_ids = OwnedOrderIds(owner_id=17)
     result.group = "test"
@@ -93,7 +99,7 @@ def actor(cls, markets, **config):
     result.rng_streams = LogicalTimeStreams(12345)
     result.logger = Mock()
     result.record_valuation = Mock()
-    result.apply_execution = Mock()
+    result.portfolio.apply_execution = Mock()
     result.lam = 1.0
     result.q_max = 100
     result.mean_volume = 8

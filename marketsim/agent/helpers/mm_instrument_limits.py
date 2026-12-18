@@ -141,8 +141,8 @@ class InstrumentLimitMixin:
             )
         return max(0, buy), max(0, sell)
 
-    def apply_execution(self, *, execution: ExecutionLeg, terms: SettlementTerms) -> None:
-        super().apply_execution(execution=execution, terms=terms)
+    def on_execution(self, *, execution: ExecutionLeg, terms: SettlementTerms) -> None:
+        super().on_execution(execution=execution, terms=terms)
         if execution.asset_id in self.daily_executed_volume_by_asset:
             self.daily_executed_volume_by_asset[execution.asset_id] += execution.quantity
 

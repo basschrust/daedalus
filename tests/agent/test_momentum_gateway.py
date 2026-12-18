@@ -52,7 +52,11 @@ def market(asset_id=7, *, price=110, currency="PLN"):
     venue.last_traded_price = Price(price)
     venue.market_type = "continuous"
     venue.logger = Mock()
-    venue.agents = {3: SimpleNamespace(agent_id=3, group="peer", apply_execution=Mock())}
+    venue.agents = {
+        3: SimpleNamespace(
+            agent_id=3, group="peer", portfolio=Mock(agent_id=3), on_execution=Mock()
+        )
+    }
     venue.agent_groups = {"peer", "test"}
     venue.orders_by_agent_type = {key: defaultdict(int) for key in venue.agent_groups}
     venue.trade_stats = {}

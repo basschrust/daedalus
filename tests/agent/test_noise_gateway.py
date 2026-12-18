@@ -157,7 +157,12 @@ def execute(markets, controller):
     for asset_id, venue in markets.items():
         with controller.phase(TickPhase.SETTLEMENT, asset_id=asset_id):
             if asset_id in batches:
-                settlement.settle_batch(batch=batches[asset_id], participants=venue.agents)
+                batch = batches[asset_id]
+                settlement.settle_batch(
+                    batch=batch, portfolios={i: a.portfolio for i, a in venue.agents.items()}
+                )
+                for leg in batch.legs:
+                    venue.agents[leg.agent_id].on_execution(execution=leg, terms=batch.terms)
     with controller.phase(TickPhase.VALUATION):
         pass
 

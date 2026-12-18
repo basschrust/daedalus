@@ -11,11 +11,13 @@ import pytest
 
 from marketsim.agent.relative_momentum_agent import RelativeMomentumAgent
 from marketsim.agent.strategies.relative_momentum import MomentumSettings
+from marketsim.portfolio.account import Portfolio
 from tests.standalone_actions import StandaloneActions
 
 
 def _agent():
     agent = object.__new__(RelativeMomentumAgent)
+    agent.portfolio = Portfolio(agent_id=123, instrument_classes={})
     agent.current_day = 0
     agent.agent_id = 123
     agent.base_currency = "PLN"

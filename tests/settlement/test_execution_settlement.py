@@ -8,12 +8,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from marketsim.agent.agent import Agent
 from marketsim.agent.passive_agent import PassiveAgent
 from marketsim.market.fourheap.order import Order
 from marketsim.market.fx_rate_provider import FXRateProvider
 from marketsim.market.instruments.security import Security
 from marketsim.market.price import Price
+from marketsim.portfolio.account import Portfolio
 from marketsim.settlement.engine import SettlementEngine
 from marketsim.settlement.execution import ExecutionLeg, SettlementBatch, SettlementTerms
 from marketsim.simulator.simulator import Simulator
@@ -74,7 +74,7 @@ def test_futures_each_fill_uses_its_own_price(accounts):
     legs += pair(seller, buyer, quantity=1, price=120, sequence=2)
     instructions = batch(terms(), legs)
     engine = SettlementEngine(day=0, tick=1)
-    engine.settle_batch(batch=instructions, participants={a.agent_id: a for a in accounts})
+    engine.settle_batch(batch=instructions, portfolios={a.agent_id: a.portfolio for a in accounts})
     assert buyer.futures_position[7] == 3
     assert seller.futures_position[7] == -3
     assert buyer.futures_value[7] == {
@@ -88,7 +88,9 @@ def test_futures_each_fill_uses_its_own_price(accounts):
     assert seller.cash["PLN"] == 100000 - 300 - 720
     assert buyer.trade_history[1][7] == {"trades": 3, "volume": 5}
     with pytest.raises(RuntimeError, match="repeat"):
-        engine.settle_batch(batch=instructions, participants={a.agent_id: a for a in accounts})
+        engine.settle_batch(
+            batch=instructions, portfolios={a.agent_id: a.portfolio for a in accounts}
+        )
 
 
 @pytest.mark.parametrize(("kind", "multiplier"), [("stock", 1), ("etf", 1), ("option", 100)])
@@ -96,7 +98,7 @@ def test_cash_instrument_multiplier_and_currency(accounts, kind, multiplier):
     buyer, seller = accounts
     instructions = batch(terms(kind, "EUR", multiplier), pair(buyer, seller, quantity=3, price=12))
     SettlementEngine(day=0, tick=1).settle_batch(
-        batch=instructions, participants={a.agent_id: a for a in accounts}
+        batch=instructions, portfolios={a.agent_id: a.portfolio for a in accounts}
     )
     assert buyer.position[7] == 3
     assert seller.position[7] == -3
@@ -122,7 +124,7 @@ def test_detached_batch_pickle_and_validation(accounts):
         batch(terms(), (replace(legs[0], day=1), legs[1]))
     with pytest.raises(ValueError, match="Unknown settlement participant"):
         SettlementEngine(day=0, tick=1).settle_batch(
-            batch=instructions, participants={buyer.agent_id: buyer}
+            batch=instructions, portfolios={buyer.agent_id: buyer.portfolio}
         )
     assert buyer.futures_position[7] == 0
     assert buyer.cash["PLN"] == 100000
@@ -132,7 +134,7 @@ def test_self_trade_retains_both_legs(accounts):
     agent = accounts[0]
     instructions = batch(terms("stock", multiplier=1), pair(agent, agent, quantity=4, price=100))
     SettlementEngine(day=0, tick=1).settle_batch(
-        batch=instructions, participants={agent.agent_id: agent}
+        batch=instructions, portfolios={agent.agent_id: agent.portfolio}
     )
     assert agent.position[7] == 0
     assert agent.cash["PLN"] == 100000
@@ -231,7 +233,7 @@ def test_real_simulator_does_not_mutate_portfolios_during_execution(monkeypatch,
         return step(current_time)
 
     markets[1].step = later_market
-    original_apply = Agent.apply_execution
+    original_apply = Portfolio.apply_execution
 
     def observe_settlement(self, *, execution, terms):
         assert TickContext.current().phase == TickPhase.SETTLEMENT
@@ -239,7 +241,7 @@ def test_real_simulator_does_not_mutate_portfolios_during_execution(monkeypatch,
         seen.append(execution.asset_id)
         return original_apply(self, execution=execution, terms=terms)
 
-    monkeypatch.setattr(Agent, "apply_execution", observe_settlement)
+    monkeypatch.setattr(Portfolio, "apply_execution", observe_settlement)
     sim.step()
     assert seen == [m.asset_id for m in markets for _ in range(2)]
     assert all(actors[0].position[m.asset_id] == 3 for m in markets)
