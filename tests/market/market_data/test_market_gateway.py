@@ -18,6 +18,7 @@ from marketsim.market.instruments.security import Security
 from marketsim.market.market_data.participant_publisher import ParticipantViewPublisher
 from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.price import Price
+from marketsim.settlement.engine import SettlementEngine
 from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds
 from marketsim.utils.tick_phases import TickController, TickPhase
 
@@ -34,6 +35,7 @@ class Participant:
         self.order_ids = OwnedOrderIds(owner_id=agent_id)
         self.decision = Mock()
         self.record_valuation = Mock()
+        self.apply_execution = Mock()
 
     def information_requirements(self):
         return ()
@@ -77,7 +79,7 @@ def market_fixture(asset_id=7):
     market.child_ids = MarketChildIds(asset_id)
     market.order_book = market._create_order_book()
     market.event_queue = EventQueue(rand_seed=123, asset_id=asset_id)
-    market.record_trade = Mock()
+    market.record_market_execution = Mock()
     return market
 
 
@@ -100,12 +102,19 @@ def execute(controller, markets):
     with controller.phase(TickPhase.SEAL):
         for market in markets.values():
             market.event_queue.seal_tick(controller.tick)
+    batches = {}
     for asset_id, market in markets.items():
         with controller.phase(TickPhase.EXECUTION, asset_id=asset_id):
             legs = market.step(controller.tick)
+            if legs:
+                batches[asset_id] = market.publish_execution_batch(
+                    matched_orders=legs, tick=controller.tick
+                )
+    settlement = SettlementEngine(day=controller.day, tick=controller.tick)
+    for asset_id, market in markets.items():
         with controller.phase(TickPhase.SETTLEMENT, asset_id=asset_id):
-            for leg in legs:
-                market.record_trade(matched_order=leg)
+            if asset_id in batches:
+                settlement.settle_batch(batch=batches[asset_id], participants=market.agents)
     with controller.phase(TickPhase.VALUATION):
         pass
 

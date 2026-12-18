@@ -33,6 +33,7 @@ from marketsim.plot.simple_plot import (
     plot_order_book,
     plot_volume_transfers,
 )
+from marketsim.settlement.execution import ExecutionLeg, SettlementBatch, SettlementTerms
 from marketsim.utils.id_generator import id_generator
 from marketsim.utils.session_phases import SessionContext, SessionPhase
 from marketsim.utils.tick_phases import TickContext, TickPhase
@@ -774,8 +775,35 @@ class Security(ABC):
             }
         # TODO: update securities_indices which this security is a component of
 
+    def publish_execution_batch(
+        self, *, matched_orders: list[MatchedOrder], tick: int
+    ) -> SettlementBatch:
+        """Publish market-side effects and detach the fills for clearing.
+
+        Preserve the original market traversal and match-leg order. In the
+        managed path this runs before any participant accounting is invoked.
+        """
+        TickContext.require(TickPhase.EXECUTION, asset_id=self.asset_id, tick=tick)
+        batch = SettlementBatch(
+            day=self.current_day,
+            tick=tick,
+            terms=SettlementTerms.from_market(market=self),
+            legs=tuple(ExecutionLeg.from_match(matched_order=fill) for fill in matched_orders),
+        )
+        for matched_order in matched_orders:
+            self.logger.info(f"Matched order {str(matched_order)}")
+            self.record_market_execution(matched_order=matched_order)
+        return batch
+
     def record_trade(self, matched_order: MatchedOrder) -> None:
-        TickContext.require(TickPhase.SETTLEMENT, asset_id=self.asset_id, tick=matched_order.time)
+        """Standalone combined trade recording; managed ticks use settlement batches."""
+        if TickContext.current() is not None:
+            raise RuntimeError("Managed trades must use detached settlement batches")
+        self.record_market_execution(matched_order=matched_order)
+        self.agents[matched_order.order.agent_id].record_trade(matched_order=matched_order)
+
+    def record_market_execution(self, matched_order: MatchedOrder) -> None:
+        TickContext.require(TickPhase.EXECUTION, asset_id=self.asset_id, tick=matched_order.time)
         self.last_traded_price = matched_order.price
 
         # record for plots and summary:
@@ -784,10 +812,7 @@ class Security(ABC):
             # to avoid double-counted volume
             self.record_volume_and_price(matched_order=matched_order)
 
-        # record for each agent:
-        agent_id = matched_order.order.agent_id
-        self.agents[agent_id].record_trade(matched_order=matched_order)
-        # record it by type:
+        # Market statistics retain group attribution, but do not mutate portfolios.
         cp_agent = self.matched_orders_hashed[matched_order.order.matched_with].order.agent_id
         cp_group = self.agents[cp_agent].group
         key = (current_time, self.agents[matched_order.order.agent_id].group, cp_group)

@@ -78,18 +78,18 @@ class TickContext:
 class TickController:
     """One transient controller per Simulator.step; markets keep their own queues.
 
-    The global preparation, decision and seal barriers run once. Execution and
-    settlement then alternate per market, preserving legacy market order. The
-    valuation barrier comes last. A failed phase cannot be retried on this
-    controller: exchange changes are not transactional.
+    Preparation, decision and seal run once. All markets execute before any
+    financial settlement. Settlement visits the same market sequence. The
+    valuation barrier comes after all executed markets have settled. A failed
+    phase cannot be retried on this controller: changes are not transactional.
     """
 
     def __init__(self, *, day: int, tick: int) -> None:
         self.day = day
         self.tick = tick
         self._previous: TickPhase | None = None
-        self._asset_id: int | None = None
-        self._settled: set[int] = set()
+        self._executed: list[int] = []
+        self._settled = 0
         self._failed = False
 
     @contextmanager
@@ -102,8 +102,8 @@ class TickController:
             TickPhase.PREPARATION: (TickPhase.DECISION,),
             TickPhase.DECISION: (TickPhase.SEAL,),
             TickPhase.SEAL: (TickPhase.EXECUTION, TickPhase.VALUATION),
-            TickPhase.EXECUTION: (TickPhase.SETTLEMENT,),
-            TickPhase.SETTLEMENT: (TickPhase.EXECUTION, TickPhase.VALUATION),
+            TickPhase.EXECUTION: (TickPhase.EXECUTION, TickPhase.SETTLEMENT),
+            TickPhase.SETTLEMENT: (TickPhase.SETTLEMENT, TickPhase.VALUATION),
             TickPhase.VALUATION: (),
         }
         if phase not in allowed[previous]:
@@ -111,10 +111,14 @@ class TickController:
         market_phase = phase in (TickPhase.EXECUTION, TickPhase.SETTLEMENT)
         if market_phase != (asset_id is not None):
             raise RuntimeError("Execution/settlement requires exactly one market identity")
-        if phase is TickPhase.EXECUTION and asset_id in self._settled:
-            raise RuntimeError("Market already settled in this tick")
-        if phase is TickPhase.SETTLEMENT and asset_id != self._asset_id:
-            raise RuntimeError("Settlement must follow execution of the same market")
+        if phase is TickPhase.EXECUTION and asset_id in self._executed:
+            raise RuntimeError("Market already executed in this tick")
+        if phase is TickPhase.SETTLEMENT and (
+            self._settled >= len(self._executed) or asset_id != self._executed[self._settled]
+        ):
+            raise RuntimeError("Settlement must follow the completed market execution order")
+        if phase is TickPhase.VALUATION and self._settled != len(self._executed):
+            raise RuntimeError("Valuation requires all market batches to be settled")
         token = TickContext._current.set(TickContext(self.day, self.tick, phase, asset_id=asset_id))
         try:
             yield
@@ -123,9 +127,10 @@ class TickController:
             raise
         else:
             self._previous = phase
-            self._asset_id = asset_id
+            if phase is TickPhase.EXECUTION:
+                self._executed.append(asset_id)
             if phase is TickPhase.SETTLEMENT:
-                self._settled.add(asset_id)
+                self._settled += 1
         finally:
             TickContext._current.reset(token)
 

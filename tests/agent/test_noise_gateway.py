@@ -19,6 +19,7 @@ from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.market_data.trading_parameters_publisher import TradingParametersPublisher
 from marketsim.market.price import Price
 from marketsim.market.private_values.private_values import PrivateValues
+from marketsim.settlement.engine import SettlementEngine
 from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds
 from marketsim.utils.seed import LogicalTimeStreams
 from marketsim.utils.tick_phases import TickController, TickPhase
@@ -70,7 +71,7 @@ def market(asset_id, kind="stock", *, mark=100, theory=100):
     venue.child_ids = MarketChildIds(asset_id)
     venue.order_book = venue._create_order_book()
     venue.event_queue = EventQueue(rand_seed=123, asset_id=asset_id)
-    venue.record_trade = Mock()
+    venue.record_market_execution = Mock()
     if kind in ("future", "option"):
         venue.expiration = 10
         venue.multiplier = 100
@@ -78,6 +79,7 @@ def market(asset_id, kind="stock", *, mark=100, theory=100):
             asset_id=99, instrument_class="index", last_traded_price=Price(100)
         )
     if kind == "future":
+        venue.margin_rate = Decimal("0.10")
         venue.calculate_theoretical_value = Mock(return_value=Price(theory))
     if kind == "option":
         venue.strike = Price(100)
@@ -143,12 +145,19 @@ def execute(markets, controller):
     with controller.phase(TickPhase.SEAL):
         for venue in markets.values():
             venue.event_queue.seal_tick(controller.tick)
+    batches = {}
     for asset_id, venue in markets.items():
         with controller.phase(TickPhase.EXECUTION, asset_id=asset_id):
             legs = venue.step(controller.tick)
+            if legs:
+                batches[asset_id] = venue.publish_execution_batch(
+                    matched_orders=legs, tick=controller.tick
+                )
+    settlement = SettlementEngine(day=controller.day, tick=controller.tick)
+    for asset_id, venue in markets.items():
         with controller.phase(TickPhase.SETTLEMENT, asset_id=asset_id):
-            for leg in legs:
-                venue.record_trade(matched_order=leg)
+            if asset_id in batches:
+                settlement.settle_batch(batch=batches[asset_id], participants=venue.agents)
     with controller.phase(TickPhase.VALUATION):
         pass
 

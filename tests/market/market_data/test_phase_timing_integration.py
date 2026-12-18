@@ -26,6 +26,7 @@ class Participant:
         self.order_ids = OwnedOrderIds(owner_id=agent_id)
         self.rng_streams = LogicalTimeStreams(agent_id)
         self.record_valuation = Mock()
+        self.apply_execution = Mock()
         self.settle_eod = Mock()
         self.value_eod = Mock()
         self.persist_eod = Mock()
@@ -91,7 +92,7 @@ def scenario(tmp_path, *, enabled):
     market.order_book = market._create_order_book()
     market.event_queue = EventQueue(rand_seed=123, asset_id=7)
     # The real matching engine/audits run, but unrelated DB/accounting is mocked.
-    market.record_trade = Mock()
+    market.record_market_execution = Mock()
     market.close_session = Mock()
     market.finalize_session_prices = Mock()
     market.settle_session_contract = Mock()

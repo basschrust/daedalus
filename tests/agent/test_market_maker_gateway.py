@@ -48,7 +48,7 @@ def venue(asset_id=7, *, amplitude=0.0, price=100, volume=100_000):
     market.reference_price = market.last_traded_price = Price(price)
     market.market_type = "continuous"
     market.logger = Mock()
-    market.agents = {3: SimpleNamespace(agent_id=3, group="peer", record_trade=Mock())}
+    market.agents = {3: SimpleNamespace(agent_id=3, group="peer", apply_execution=Mock())}
     market.agent_groups = {"peer", "maker"}
     market.orders_by_agent_type = {group: defaultdict(int) for group in market.agent_groups}
     market.trade_stats = {}
@@ -70,7 +70,7 @@ def venue(asset_id=7, *, amplitude=0.0, price=100, volume=100_000):
     market.child_ids = MarketChildIds(asset_id)
     market.order_book = market._create_order_book()
     market.event_queue = EventQueue(rand_seed=123, asset_id=asset_id)
-    market.record_trade = Mock()
+    market.record_market_execution = Mock()
     market.historical_ohlcv = pd.DataFrame(
         {
             "high": [price * (1 + amplitude)] * 3,
@@ -357,7 +357,7 @@ def test_fill_updates_inventory_and_next_ladder_capacity(monkeypatch):
     market.trade_history_by_groups = defaultdict(
         lambda: defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
     )
-    market.record_trade = Security.record_trade.__get__(market)
+    market.record_market_execution = Security.record_market_execution.__get__(market)
     seen = []
     isolate(agent, seen)
     simulator = object.__new__(Simulator)

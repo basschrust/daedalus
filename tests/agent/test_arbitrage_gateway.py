@@ -57,11 +57,7 @@ def venue(
     market.reference_price = market.last_traded_price = Price(price)
     market.market_type = "continuous"
     market.logger = Mock()
-    market.agents = {
-        3: SimpleNamespace(
-            agent_id=3, group="peer", record_trade=Mock(), record_futures_trade=Mock()
-        )
-    }
+    market.agents = {3: SimpleNamespace(agent_id=3, group="peer", apply_execution=Mock())}
     market.agent_groups = {"peer", "arbitrage"}
     market.orders_by_agent_type = {group: defaultdict(int) for group in market.agent_groups}
     market.trade_stats = {}
@@ -83,7 +79,7 @@ def venue(
     market.child_ids = MarketChildIds(asset_id)
     market.order_book = market._create_order_book()
     market.event_queue = EventQueue(rand_seed=123, asset_id=asset_id)
-    market.record_trade = Mock()
+    market.record_market_execution = Mock()
     if kind == "index":
         market.components = {}
         market.base_index_level = Decimal(3000)
@@ -355,7 +351,7 @@ def test_actual_futures_fill_hedged_at_next_simulator_tick(monkeypatch):
 
     agent, markets, future, stock = scenario(monkeypatch, order_quantity=2)
     # Real futures settlement callback, with a lightweight Security fixture.
-    future.record_trade = Future.record_trade.__get__(future)
+    future.record_market_execution = Future.record_market_execution.__get__(future)
     agent.cash["PLN"] = Price(1_000_000)
     seed_book(future, bid=3030, ask=3031, quantity=1)
     seed_book(stock, bid=99, ask=100)

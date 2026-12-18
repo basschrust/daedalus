@@ -157,10 +157,10 @@ def test_seal_barrier_covers_all_venues_and_execution_is_market_scoped():
         with pytest.raises(RuntimeError):
             markets[1].add_orders([order(1, 0, asset=8)])
         markets[0].step(0)
-    with controller.phase(TickPhase.SETTLEMENT, asset_id=7):
-        pass
     with controller.phase(TickPhase.EXECUTION, asset_id=8):
         markets[1].step(0)
+    with controller.phase(TickPhase.SETTLEMENT, asset_id=7):
+        pass
     with controller.phase(TickPhase.SETTLEMENT, asset_id=8):
         pass
     with controller.phase(TickPhase.VALUATION):

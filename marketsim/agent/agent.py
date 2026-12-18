@@ -24,8 +24,10 @@ from marketsim.market.price import Price
 from marketsim.plot.agent_portfolio_report import (
     plot_agent_history_multicurrency,
 )
+from marketsim.settlement.execution import ExecutionLeg, SettlementTerms
 from marketsim.utils.id_generator import id_generator
 from marketsim.utils.session_phases import SessionContext, SessionPhase
+from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -289,12 +291,28 @@ class Agent(ABC):
         outstanding lots. Closing lots realize variation against that reference.
         New lots carry the execution price as their reference.
         """
-        asset_id = contract.asset_id
+        Agent._apply_futures_fill(
+            self,
+            asset_id=contract.asset_id,
+            quantity=quantity,
+            execution_price=Decimal(str(contract.last_traded_price)),
+            multiplier=Decimal(str(contract.multiplier)),
+            rate=Decimal(str(contract.margin_rate)),
+            currency=contract.currency,
+        )
+
+    def _apply_futures_fill(
+        self,
+        *,
+        asset_id: int,
+        quantity: int,
+        execution_price: Decimal,
+        multiplier: Decimal,
+        rate: Decimal,
+        currency: str,
+    ) -> None:
         old_position = int(self.futures_position[asset_id])
         new_position = old_position + int(quantity)
-        execution_price = Decimal(str(contract.last_traded_price))
-        multiplier = Decimal(str(contract.multiplier))
-        rate = Decimal(str(contract.margin_rate))
         old = self.futures_value[asset_id]
         old_reference = Decimal(str(old["settlement_price"]))
         old_average = Decimal(str(old["avg_initial_price"]))
@@ -310,9 +328,9 @@ class Agent(ABC):
             sign = 1 if old_position > 0 else -1
             realized = Decimal(sign * closing) * (execution_price - old_reference) * multiplier
             if realized > 0:
-                self.credit_cash(currency=contract.currency, amount=realized)
+                self.credit_cash(currency=currency, amount=realized)
             elif realized < 0:
-                self.debit_cash(currency=contract.currency, amount=-realized)
+                self.debit_cash(currency=currency, amount=-realized)
 
         if new_position == 0:
             reference = Decimal("0")
@@ -339,9 +357,9 @@ class Agent(ABC):
         old_collateral = Decimal(str(old["collateral"]))
         difference = collateral - old_collateral
         if difference > 0:
-            self.debit_cash(currency=contract.currency, amount=difference)
+            self.debit_cash(currency=currency, amount=difference)
         elif difference < 0:
-            self.credit_cash(currency=contract.currency, amount=-difference)
+            self.credit_cash(currency=currency, amount=-difference)
 
         self.futures_position[asset_id] = new_position
         self.futures_value[asset_id] = {
@@ -385,96 +403,98 @@ class Agent(ABC):
         self.cash_history[current_time] = copy.deepcopy(self.cash)
 
     def record_trade(self, matched_order: MatchedOrder) -> None:
-        self.current_time = matched_order.time
-        quantity = matched_order.order.order_type * matched_order.order.quantity
-        cash = -Decimal(
-            Decimal(matched_order.price)
-            * matched_order.order.quantity
-            * matched_order.order.order_type
-        )
-
+        """Standalone cash-instrument fill, using the existing market registry."""
+        if TickContext.current() is not None:
+            raise RuntimeError("Managed trades must use apply_execution")
         market = self.markets[matched_order.order.asset_id]
-        if market.instrument_class == "option":
-            cash *= Decimal(str(market.multiplier))
-
-        asset_id = matched_order.order.asset_id
-        self.update_position(
-            quantity=quantity,
-            cash=cash,
-            asset_id=asset_id,
-            currency=self.markets[asset_id].currency,
+        self._record_cash_fill(
+            asset_id=matched_order.order.asset_id,
+            tick=matched_order.time,
+            quantity=matched_order.order.order_type * matched_order.order.quantity,
+            price=Decimal(matched_order.price),
+            multiplier=(
+                Decimal(str(market.multiplier))
+                if market.instrument_class == "option"
+                else Decimal(1)
+            ),
+            currency=market.currency,
         )
-        self.position_history[matched_order.time][matched_order.order.asset_id] = (
-            self.position_history.get(matched_order.time, {}).get(matched_order.order.asset_id, 0)
-            + quantity
-        )
-
-        if matched_order.time in self.trade_history:
-            # just add info
-            old = self.trade_history.get(matched_order.time, {}).get(
-                matched_order.order.asset_id, {}
-            )
-            if old:
-                self.trade_history[matched_order.time][matched_order.order.asset_id] = {
-                    "trades": old["trades"] + 1,
-                    "volume": old["volume"] + abs(matched_order.order.quantity),
-                }
-            else:
-                # first trade on this security on this date:
-                self.trade_history[matched_order.time][matched_order.order.asset_id] = {
-                    "trades": 1,
-                    "volume": abs(matched_order.order.quantity),
-                }
-        else:
-            # first trade this day
-            self.trade_history[matched_order.time] = {
-                matched_order.order.asset_id: {
-                    "trades": 1,
-                    "volume": abs(matched_order.order.quantity),
-                }
-            }
 
     def record_futures_trade(self, matched_order: MatchedOrder) -> None:
+        """Standalone futures fill; preserve the direct accounting fixture API."""
+        if TickContext.current() is not None:
+            raise RuntimeError("Managed trades must use apply_execution")
         self.current_time = matched_order.time
         self.logger.info(f"Recording futures trade on futures {matched_order}")
         quantity = matched_order.order.order_type * matched_order.order.quantity
-        # cash to collateral, both sides - so no matter if bought or sold
-        contract_id = matched_order.order.asset_id
-        contract = self.markets[contract_id]
-        # make sure the key will exist now:
-        self.update_futures_position(quantity=quantity, contract=contract)
-        # TODO: the below history update encapsulate in the above function
-        self.futures_position_history[matched_order.time][contract_id] = (
-            self.futures_position_history.get(matched_order.time, {}).get(
-                matched_order.order.asset_id, 0
-            )
-            + quantity
+        asset_id = matched_order.order.asset_id
+        self.update_futures_position(quantity=quantity, contract=self.markets[asset_id])
+        self._record_fill_history(
+            asset_id=asset_id, tick=matched_order.time, quantity=quantity, futures=True
         )
 
-        if matched_order.time in self.trade_history:
-            # just add info
-            old = self.trade_history.get(matched_order.time, {}).get(
-                matched_order.order.asset_id, {}
+    def apply_execution(self, *, execution: ExecutionLeg, terms: SettlementTerms) -> None:
+        """Apply a financially settled fill without consulting any live market."""
+        context = TickContext.require(
+            TickPhase.SETTLEMENT, asset_id=execution.asset_id, tick=execution.tick
+        )
+        if execution.agent_id != self.agent_id or execution.asset_id != terms.asset_id:
+            raise ValueError("Execution does not belong to this participant or instrument")
+        if execution.day != self.current_day or (
+            context is not None and execution.day != context.day
+        ):
+            raise ValueError("Execution belongs to another session")
+        quantity = execution.side * execution.quantity
+        if terms.instrument_class == "future":
+            self.current_time = execution.tick
+            self.logger.info(f"Recording futures execution {execution}")
+            self._apply_futures_fill(
+                asset_id=execution.asset_id,
+                quantity=quantity,
+                execution_price=execution.price,
+                multiplier=terms.multiplier,
+                rate=terms.margin_rate,
+                currency=terms.currency,
             )
-            if old:
-                self.trade_history[matched_order.time][matched_order.order.asset_id] = {
-                    "trades": old["trades"] + 1,
-                    "volume": old["volume"] + abs(matched_order.order.quantity),
-                }
-            else:
-                # first trade on this security on this date:
-                self.trade_history[matched_order.time][matched_order.order.asset_id] = {
-                    "trades": 1,
-                    "volume": abs(matched_order.order.quantity),
-                }
+            self._record_fill_history(
+                asset_id=execution.asset_id, tick=execution.tick, quantity=quantity, futures=True
+            )
         else:
-            # first trade this day
-            self.trade_history[matched_order.time] = {
-                matched_order.order.asset_id: {
-                    "trades": 1,
-                    "volume": abs(matched_order.order.quantity),
-                }
-            }
+            self._record_cash_fill(
+                asset_id=execution.asset_id,
+                tick=execution.tick,
+                quantity=quantity,
+                price=execution.price,
+                multiplier=terms.multiplier,
+                currency=terms.currency,
+            )
+
+    def _record_cash_fill(
+        self,
+        *,
+        asset_id: int,
+        tick: int,
+        quantity: int,
+        price: Decimal,
+        multiplier: Decimal,
+        currency: str,
+    ) -> None:
+        self.current_time = tick
+        cash = -(price * quantity) * multiplier
+        self.update_position(quantity=quantity, cash=cash, asset_id=asset_id, currency=currency)
+        self._record_fill_history(asset_id=asset_id, tick=tick, quantity=quantity, futures=False)
+
+    def _record_fill_history(
+        self, *, asset_id: int, tick: int, quantity: int, futures: bool
+    ) -> None:
+        history = self.futures_position_history if futures else self.position_history
+        history[tick][asset_id] = history.get(tick, {}).get(asset_id, 0) + quantity
+        trades = self.trade_history.setdefault(tick, {})
+        old = trades.get(asset_id, {})
+        trades[asset_id] = {
+            "trades": old.get("trades", 0) + 1,
+            "volume": old.get("volume", 0) + abs(quantity),
+        }
 
     ######### accounting and eod/sod valuations
 

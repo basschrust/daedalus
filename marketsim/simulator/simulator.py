@@ -40,6 +40,8 @@ from marketsim.market.volume_regime import VolumeRegime
 from marketsim.plot.execution_volumes import plot_execution_volumes_by_asset
 from marketsim.plot.group_flows import plot_group_flows
 from marketsim.risk.eod_greeks import write_eod_greeks
+from marketsim.settlement.engine import SettlementEngine
+from marketsim.settlement.execution import SettlementBatch
 from marketsim.utils.distributed_ids import (
     agent_group_keys,
     plan_from_scenario,
@@ -855,8 +857,9 @@ class Simulator:
                 for market in active_markets:
                     market.event_queue.seal_tick(current_time=tick)
 
-            # Preserve the existing market traversal and per-market settlement order.
-            # No agents decide between these local execution/settlement phases.
+            # Complete matching and market-side publication in the existing
+            # traversal order. Derivative marks still see earlier markets' marks.
+            batches: dict[int, SettlementBatch] = {}
             for market in active_markets:
                 with (
                     timings.measure("execution"),
@@ -878,13 +881,11 @@ class Simulator:
                     with timings.measure("execution.market_step"):
                         new_orders_matched = market.step(current_time=tick)
 
-                with (
-                    timings.measure("settlement"),
-                    controller.phase(TickPhase.SETTLEMENT, asset_id=market.asset_id),
-                ):
-                    for matched_order in new_orders_matched:
-                        market.logger.info(f"Matched order {str(matched_order)}")
-                        market.record_trade(matched_order=matched_order)
+                    if new_orders_matched:
+                        with timings.measure("execution.publish_batch"):
+                            batches[market.asset_id] = market.publish_execution_batch(
+                                matched_orders=new_orders_matched, tick=tick
+                            )
                     market.logger.info(
                         f"After clearing the market the last traded price is: {market.last_traded_price}"
                     )
@@ -892,6 +893,21 @@ class Simulator:
                         f"And the spread: {market.order_book.buy_unmatched.peek()} "
                         f"{market.order_book.sell_unmatched.peek()}"
                     )
+
+            # Financial settlement starts only after every market has executed.
+            # The engine receives detached values and registered recipients,
+            # never mutable exchange orders or market objects.
+            settlement = SettlementEngine(day=self.day, tick=tick)
+            for market in active_markets:
+                with (
+                    timings.measure("settlement"),
+                    controller.phase(TickPhase.SETTLEMENT, asset_id=market.asset_id),
+                ):
+                    if market.asset_id in batches:
+                        with timings.measure("settlement.apply_batch"):
+                            settlement.settle_batch(
+                                batch=batches[market.asset_id], participants=market.agents
+                            )
 
             # VALUATION: every portfolio sees all settled markets of this tick.
             with timings.measure("valuation"), controller.phase(TickPhase.VALUATION):

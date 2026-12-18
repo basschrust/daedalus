@@ -3,6 +3,7 @@
 import pickle
 from collections import defaultdict
 from dataclasses import FrozenInstanceError, replace
+from decimal import Decimal
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -21,6 +22,7 @@ from marketsim.market.market_data.option_maker_publisher import OptionMakerInput
 from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.price import Price
 from marketsim.market.valuation_libs.BlackScholes import BSCall, BSPut
+from marketsim.settlement.engine import SettlementEngine
 from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds
 from marketsim.utils.tick_phases import TickController, TickPhase
 from tests.standalone_actions import StandaloneActions
@@ -60,7 +62,7 @@ def venue(
     market.reference_price = market.last_traded_price = Price(price)
     market.market_type = "continuous"
     market.logger = Mock()
-    market.agents = {3: SimpleNamespace(agent_id=3, group="peer", record_trade=Mock())}
+    market.agents = {3: SimpleNamespace(agent_id=3, group="peer", apply_execution=Mock())}
     market.agent_groups = {"peer", "maker"}
     market.orders_by_agent_type = {group: defaultdict(int) for group in market.agent_groups}
     market.trade_stats = {}
@@ -82,7 +84,7 @@ def venue(
     market.child_ids = MarketChildIds(asset_id)
     market.order_book = market._create_order_book()
     market.event_queue = EventQueue(rand_seed=123, asset_id=asset_id)
-    market.record_trade = Mock()
+    market.record_market_execution = Mock()
     market.historical_ohlcv = pd.DataFrame({"volume": [history]})
     if kind == "index":
         market.components = {}
@@ -98,6 +100,7 @@ def venue(
         market.volatility = 0.20
         market.get_theoretical_price = Mock(return_value=Price(price))
     if kind == "future":
+        market.margin_rate = Decimal("0.10")
         market.calculate_theoretical_value = Mock(return_value=Price(price))
     return market
 
@@ -187,12 +190,19 @@ def execute(controller, markets):
     with controller.phase(TickPhase.SEAL):
         for market in tradable:
             market.event_queue.seal_tick(tick)
+    batches = {}
     for market in tradable:
         with controller.phase(TickPhase.EXECUTION, asset_id=market.asset_id):
             fills = market.step(tick)
+            if fills:
+                batches[market.asset_id] = market.publish_execution_batch(
+                    matched_orders=fills, tick=tick
+                )
+    settlement = SettlementEngine(day=controller.day, tick=tick)
+    for market in tradable:
         with controller.phase(TickPhase.SETTLEMENT, asset_id=market.asset_id):
-            for fill in fills:
-                market.record_trade(matched_order=fill)
+            if market.asset_id in batches:
+                settlement.settle_batch(batch=batches[market.asset_id], participants=market.agents)
     with controller.phase(TickPhase.VALUATION):
         pass
 
@@ -454,7 +464,7 @@ def test_option_fill_reconciles_aggregate_hedge_on_next_simulator_tick(monkeypat
     option.trade_history_by_groups = defaultdict(
         lambda: defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
     )
-    option.record_trade = Security.record_trade.__get__(option)
+    option.record_market_execution = Security.record_market_execution.__get__(option)
     sim = object.__new__(Simulator)
     sim.markets = markets
     sim.agents = {17: agent}

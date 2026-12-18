@@ -52,7 +52,7 @@ def market(asset_id=7, *, price=110, currency="PLN"):
     venue.last_traded_price = Price(price)
     venue.market_type = "continuous"
     venue.logger = Mock()
-    venue.agents = {3: SimpleNamespace(agent_id=3, group="peer")}
+    venue.agents = {3: SimpleNamespace(agent_id=3, group="peer", apply_execution=Mock())}
     venue.agent_groups = {"peer", "test"}
     venue.orders_by_agent_type = {key: defaultdict(int) for key in venue.agent_groups}
     venue.trade_stats = {}
@@ -75,7 +75,7 @@ def market(asset_id=7, *, price=110, currency="PLN"):
     venue.child_ids = MarketChildIds(asset_id)
     venue.order_book = venue._create_order_book()
     venue.event_queue = EventQueue(rand_seed=123, asset_id=asset_id)
-    venue.record_trade = Mock()
+    venue.record_market_execution = Mock()
     venue.simulation_dates = [date(2026, 11, 4), date(2026, 11, 5)]
     venue.completed_daily_closes = []
     venue.historical_ohlcv = pd.DataFrame(

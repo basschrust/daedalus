@@ -57,7 +57,9 @@ def venue():
     market.reference_price = market.last_traded_price = Price(100)
     market.market_type = "continuous"
     market.logger = Mock()
-    market.agents = {i: SimpleNamespace(agent_id=i, group="peer") for i in (1, 2)}
+    market.agents = {
+        i: SimpleNamespace(agent_id=i, group="peer", apply_execution=Mock()) for i in (1, 2)
+    }
     market.agent_groups = {"peer", "hbl"}
     market.orders_by_agent_type = {group: defaultdict(int) for group in market.agent_groups}
     market.trade_stats = {}
@@ -79,7 +81,7 @@ def venue():
     market.child_ids = MarketChildIds(7)
     market.order_book = market._create_order_book()
     market.event_queue = EventQueue(rand_seed=123, asset_id=7)
-    market.record_trade = Mock()
+    market.record_market_execution = Mock()
     return market
 
 

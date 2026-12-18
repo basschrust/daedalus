@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from marketsim.market.historical_volume import historical_volume
+from marketsim.settlement.execution import ExecutionLeg, SettlementTerms
 
 
 class InstrumentLimitMixin:
@@ -139,6 +140,11 @@ class InstrumentLimitMixin:
                 self.blocked_quote_calls_by_asset.get(asset_id, 0) + 1
             )
         return max(0, buy), max(0, sell)
+
+    def apply_execution(self, *, execution: ExecutionLeg, terms: SettlementTerms) -> None:
+        super().apply_execution(execution=execution, terms=terms)
+        if execution.asset_id in self.daily_executed_volume_by_asset:
+            self.daily_executed_volume_by_asset[execution.asset_id] += execution.quantity
 
     def record_trade(self, matched_order):
         super().record_trade(matched_order)

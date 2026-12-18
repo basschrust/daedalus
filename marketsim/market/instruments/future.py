@@ -10,6 +10,7 @@ from marketsim.market.instruments.index import Index
 from marketsim.market.instruments.security import Security
 from marketsim.market.price import Price
 from marketsim.plot.candle import plot_candlestick_derivative
+from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
     from marketsim.database.connectors.duckdb_storage import Repository
@@ -61,16 +62,19 @@ class Future(Security):
         self.repository.save_future(self)
 
     def record_trade(self, matched_order: MatchedOrder) -> None:
+        """Standalone combined recording, retaining the existing futures API."""
+        if TickContext.current() is not None:
+            raise RuntimeError("Managed trades must use detached settlement batches")
+        self.record_market_execution(matched_order=matched_order)
+        self.agents[matched_order.order.agent_id].record_futures_trade(matched_order=matched_order)
+
+    def record_market_execution(self, matched_order: MatchedOrder) -> None:
+        TickContext.require(TickPhase.EXECUTION, asset_id=self.asset_id, tick=matched_order.time)
         self.logger.info(f"Recording trade on futures {matched_order}")
         self.last_traded_price = matched_order.price
         # Matching emits a fill for each counterparty; volume is one-sided.
         if matched_order.order.order_type == 1:
             self.record_volume_and_price(matched_order=matched_order)
-
-        agent_id = matched_order.order.agent_id
-        self.agents[agent_id].record_futures_trade(
-            matched_order=matched_order,
-        )
 
     def fill_theoretical_value(self, *, valuation_day: int | None = None):
         # Preserve the intraday mark of the underlying index when available.

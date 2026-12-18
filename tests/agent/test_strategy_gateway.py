@@ -49,7 +49,7 @@ def market(asset_id=7):
     venue.last_traded_price = Price(100)
     venue.market_type = "continuous"
     venue.logger = Mock()
-    venue.agents = {3: SimpleNamespace(agent_id=3, group="peer")}
+    venue.agents = {3: SimpleNamespace(agent_id=3, group="peer", apply_execution=Mock())}
     venue.agent_groups = {"peer", "test"}
     venue.orders_by_agent_type = {key: defaultdict(int) for key in venue.agent_groups}
     venue.trade_stats = {}
@@ -70,7 +70,7 @@ def market(asset_id=7):
     venue.child_ids = MarketChildIds(asset_id)
     venue.order_book = venue._create_order_book()
     venue.event_queue = EventQueue(rand_seed=123, asset_id=asset_id)
-    venue.record_trade = Mock()
+    venue.record_market_execution = Mock()
     venue.rng_streams = LogicalTimeStreams(456)
     return venue
 
@@ -93,6 +93,7 @@ def actor(cls, markets, **config):
     result.rng_streams = LogicalTimeStreams(12345)
     result.logger = Mock()
     result.record_valuation = Mock()
+    result.apply_execution = Mock()
     result.lam = 1.0
     result.q_max = 100
     result.mean_volume = 8
@@ -362,5 +363,5 @@ def test_simulator_dispatch_and_real_matching():
     assert len(seen) == 1
     assert len(records(markets)) == 1
     assert venue._executions
-    assert venue.record_trade.called
+    assert venue.record_market_execution.called
     assert agent.record_valuation.called
