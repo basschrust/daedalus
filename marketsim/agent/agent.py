@@ -1,57 +1,45 @@
 from __future__ import annotations
 
-import copy
 import json
 import math
 from abc import ABC, abstractmethod
-from collections import defaultdict
 from datetime import datetime, timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
 
-from marketsim.agent.rng import poisson
-from marketsim.agent.stock_volume_calibration import calibrated_mean_order_size
+from marketsim.agent.helpers.rng import poisson
+from marketsim.agent.helpers.stock_volume_calibration import calibrated_mean_order_size
 from marketsim.database.agent_execution_activity import load_agent_daily_trade_value
+from marketsim.database.risk import performance_store
 from marketsim.loggers.basic import setup_agent_logger
 from marketsim.market import FXRateProvider
 from marketsim.market.knowledge.market_knowledge import MarketKnowledge
+from marketsim.market.market_data.observation_requirements import ObservationRequest
 from marketsim.market.price import Price
 from marketsim.plot.agent_portfolio_report import (
     plot_agent_history_multicurrency,
 )
+from marketsim.portfolio.account import Portfolio, PortfolioMark
+from marketsim.portfolio.persistence import PortfolioPersistence
+from marketsim.settlement.execution import ExecutionLeg, SettlementTerms
 from marketsim.utils.id_generator import id_generator
+from marketsim.utils.session_phases import SessionContext, SessionPhase
+from marketsim.utils.tick_phases import TickContext
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from database.connectors.duckdb_storage import Repository
 
     from marketsim.market import Future, Security
     from marketsim.market.fourheap import MatchedOrder
-
-
-def to_money(value) -> Decimal:
-    amount = Decimal(str(value))
-
-    if not amount.is_finite():
-        raise ValueError("Cash amount must be finite")
-
-    return amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-
-
-def validate_update(quantity: int, cash: Price) -> None:
-    if not math.isfinite(cash):
-        raise ValueError(f"cash must be finite (not NaN or ±inf) as here: {cash}")
-
-    if quantity <= 0:
-        if cash < 0:
-            raise ValueError("Cash cannot be negative if quantity is negative!")
-
-    if quantity >= 0:
-        if cash > 0:
-            raise ValueError("Cash cannot be positive if quantity is positive!")
+    from marketsim.market.gateway.market_gateway import MarketGateway
+    from marketsim.market.market_data.market_view import MarketView
+    from marketsim.market.market_data.participant_view import ParticipantView
 
 
 class Agent(ABC):
@@ -77,7 +65,14 @@ class Agent(ABC):
         #         "Agent sim_time must be initialized by Simulator"
         #     )
         self.sim_time = sim_time
-        self.agent_id = id_generator.next_agent()
+        self.markets = {market.asset_id: market for market in markets}
+        self.portfolio = Portfolio(
+            agent_id=id_generator.next_agent(),
+            instrument_classes={
+                asset_id: market.instrument_class for asset_id, market in self.markets.items()
+            },
+            base_currency=base_currency,
+        )
         self.order_ids = id_generator.root_ids_for(self.agent_id)
         self.rng: np.random.Generator | None = None  # injected by Simulator.add_agents
 
@@ -85,60 +80,14 @@ class Agent(ABC):
         self.name = name if name is not None else f"{self.agent_id}_{self.group}"
         self.configuration = configuration
 
-        self.markets = {market.asset_id: market for market in markets}  # converting to dict
         self.abandoned_markets = {}
-
-        self.trade_history = {}  # dict of lists/dicts {time: [trades over that day, volume bought, volume sold]}
-
-        self.portfolio_value = Price(0)
-        self.portfolio_value_history = defaultdict(Price)
-
-        self.position = {m_id: 0 for m_id in self.markets}  # TODO: stocks or all instruments?
-        # for the MtM daily contracts:
-        self.futures_position = {
-            m_id: 0 for m_id, m in self.markets.items() if m.instrument_class == "future"
-        }
-        self.futures_value = {
-            m_id: {
-                "avg_initial_price": Price(0),
-                "settlement_price": Price(0),
-                "collateral": Price(0),
-                "unsettled_pnl": Price(0),
-            }
-            for m_id in self.futures_position
-        }
-
-        # all assets:
-        self.position_history = defaultdict(dict)
-        self.position_history[0] = {
-            m_id: 0 for m_id in self.markets
-        }  # valid one day! {time: {asset_id: number_of_shares}}
-        # at the end of tick
-        self.position_history_df = None  # TODO: is needed as attribute - local var suffices?
-        # futures (or derivatives):
-        self.futures_position_history = defaultdict(dict)
-        self.futures_position_history[0] = {
-            m_id: 0 for m_id, m in self.markets.items() if m.instrument_class == "future"
-        }
-        self.futures_value_history = defaultdict(dict)
-
-        # cash - multicurrency
-        self.cash = {
-            "USD": Price(0),
-            "EUR": Price(0),
-            "PLN": Price(0),
-        }
-        self.cash_history = defaultdict(dict)
 
         self.repository = repository
 
         self.eod_status = "open"  # open/closed  to make eod procedure idempotent
         # TODO: start with closed - no trading before sod() is finished !
-        self.current_day = 0
-        self.current_time = 0
 
         self.output_dir = output_dir
-        self.base_currency = base_currency.upper()
         self.fx_rate_provider = fx_rate_provider
 
         self.market_knowledge = market_knowledge or {}
@@ -149,16 +98,134 @@ class Agent(ABC):
 
     ####### init ends here  ###########
 
+    # Transitional lifecycle/reporting accessors: there is only one financial state.
     @property
-    def cash(self) -> dict:
-        # raise
-        return self._cash
+    def agent_id(self) -> int:
+        return self.portfolio.agent_id
+
+    @agent_id.setter
+    def agent_id(self, value: int) -> None:
+        self.portfolio.agent_id = value
+
+    @property
+    def base_currency(self) -> str:
+        return self.portfolio.base_currency
+
+    @base_currency.setter
+    def base_currency(self, value: str) -> None:
+        self.portfolio.base_currency = value
+
+    @property
+    def current_day(self) -> int:
+        return self.portfolio.current_day
+
+    @current_day.setter
+    def current_day(self, value: int) -> None:
+        self.portfolio.current_day = value
+
+    @property
+    def current_time(self) -> int:
+        return self.portfolio.current_time
+
+    @current_time.setter
+    def current_time(self, value: int) -> None:
+        self.portfolio.current_time = value
+
+    @property
+    def cash(self) -> dict[str, Decimal]:
+        return self.portfolio.cash
 
     @cash.setter
-    def cash(self, value: dict) -> None:
-        # print(f"Agent {id(self)} cash: {self._cash} -> {value}")
-        # traceback.print_stack(limit=2)
-        self._cash = value
+    def cash(self, value: dict[str, Decimal]) -> None:
+        self.portfolio.cash = value
+
+    @property
+    def position(self) -> dict[int, int]:
+        return self.portfolio.position
+
+    @position.setter
+    def position(self, value: dict[int, int]) -> None:
+        self.portfolio.position = value
+
+    @property
+    def futures_position(self) -> dict[int, int]:
+        return self.portfolio.futures_position
+
+    @futures_position.setter
+    def futures_position(self, value: dict[int, int]) -> None:
+        self.portfolio.futures_position = value
+
+    @property
+    def futures_value(self) -> dict[int, dict[str, Decimal]]:
+        return self.portfolio.futures_value
+
+    @futures_value.setter
+    def futures_value(self, value: dict[int, dict[str, Decimal]]) -> None:
+        self.portfolio.futures_value = value
+
+    @property
+    def portfolio_value(self) -> Decimal:
+        return self.portfolio.portfolio_value
+
+    @portfolio_value.setter
+    def portfolio_value(self, value: Decimal) -> None:
+        self.portfolio.portfolio_value = value
+
+    @property
+    def portfolio_value_history(self) -> dict[int, Decimal]:
+        return self.portfolio.portfolio_value_history
+
+    @portfolio_value_history.setter
+    def portfolio_value_history(self, value: dict[int, Decimal]) -> None:
+        self.portfolio.portfolio_value_history = value
+
+    @property
+    def cash_history(self) -> dict[int, dict[str, Decimal]]:
+        return self.portfolio.cash_history
+
+    @cash_history.setter
+    def cash_history(self, value: dict[int, dict[str, Decimal]]) -> None:
+        self.portfolio.cash_history = value
+
+    @property
+    def position_history(self) -> dict[int, dict[int, int]]:
+        return self.portfolio.position_history
+
+    @position_history.setter
+    def position_history(self, value: dict[int, dict[int, int]]) -> None:
+        self.portfolio.position_history = value
+
+    @property
+    def futures_position_history(self) -> dict[int, dict[int, int]]:
+        return self.portfolio.futures_position_history
+
+    @futures_position_history.setter
+    def futures_position_history(self, value: dict[int, dict[int, int]]) -> None:
+        self.portfolio.futures_position_history = value
+
+    @property
+    def futures_value_history(self) -> dict[int, dict[int, dict[str, Decimal]]]:
+        return self.portfolio.futures_value_history
+
+    @futures_value_history.setter
+    def futures_value_history(self, value: dict[int, dict[int, dict[str, Decimal]]]) -> None:
+        self.portfolio.futures_value_history = value
+
+    @property
+    def trade_history(self) -> dict[int, dict[int, dict[str, int]]]:
+        return self.portfolio.trade_history
+
+    @trade_history.setter
+    def trade_history(self, value: dict[int, dict[int, dict[str, int]]]) -> None:
+        self.portfolio.trade_history = value
+
+    @property
+    def position_history_df(self) -> pd.DataFrame | None:
+        return self.portfolio.position_history_df
+
+    @property
+    def futures_position_history_df(self) -> pd.DataFrame | None:
+        return self.portfolio.futures_position_history_df
 
     @abstractmethod
     def get_id(self) -> int:
@@ -171,10 +238,20 @@ class Agent(ABC):
             self.order_ids = id_generator.root_ids_for(self.agent_id)
         return self.order_ids.next_root()
 
+    def information_requirements(self) -> tuple[ObservationRequest, ...]:
+        """Optional observation channels; public and own-account views are standard."""
+        return ()
+
     @abstractmethod
-    def take_action(self, current_time: int) -> None:
-        # for each of its markets put the orders of the agent
-        pass
+    def take_action(
+        self,
+        *,
+        market_views: Mapping[int, MarketView],
+        participant_view: ParticipantView,
+        gateway: MarketGateway,
+    ) -> None:
+        """Decide from detached observations and submit instructions via the gateway."""
+        raise NotImplementedError
 
     @abstractmethod
     def get_pos_value(self) -> float:
@@ -185,16 +262,10 @@ class Agent(ABC):
     ##################################################################################
 
     def get_cash_balance(self, *, currency: str | None = None) -> Decimal:
-        currency = currency or self.base_currency
-        return Decimal(str(self.cash.get(currency, 0)))
+        return self.portfolio.get_cash_balance(currency=currency)
 
     def credit_cash(self, *, amount: Decimal, currency: str = "PLN") -> None:
-        amount = to_money(amount)
-
-        if amount < 0:
-            raise ValueError("Credit amount cannot be negative")
-
-        self.cash[currency] = self.get_cash_balance(currency=currency) + amount
+        self.portfolio.credit_cash(amount=amount, currency=currency)
 
     def debit_cash(
         self,
@@ -203,22 +274,10 @@ class Agent(ABC):
         currency: str = "PLN",
         allow_negative: bool = True,
     ) -> None:
-        amount = to_money(amount)
-
-        if amount < 0:
-            raise ValueError("Debit amount cannot be negative")
-
-        balance = self.get_cash_balance(currency=currency)
-
-        if not allow_negative and balance < amount:
-            raise ValueError(
-                f"Insufficient {currency} cash: available={balance}, required={amount}"
-            )
-
-        self.cash[currency] = balance - amount
+        self.portfolio.debit_cash(amount=amount, currency=currency, allow_negative=allow_negative)
 
     def get_cash_balance_all_currencies(self) -> dict:
-        return self.cash
+        return self.portfolio.get_cash_balance_all_currencies()
 
     def transfer_cash(
         self,
@@ -229,20 +288,11 @@ class Agent(ABC):
         allow_negative: bool = True,
     ) -> None:
         """Transfer cash between two agents."""
-        amount = to_money(amount)
-
-        if amount < 0:
-            raise ValueError("Transfer amount cannot be negative")
-
-        self.debit_cash(
+        self.portfolio.transfer_cash(
+            recipient=recipient.portfolio,
             currency=currency,
             amount=amount,
             allow_negative=allow_negative,
-        )
-
-        recipient.credit_cash(
-            currency=currency,
-            amount=amount,
         )
 
     #### position manipulation
@@ -250,15 +300,9 @@ class Agent(ABC):
     def update_position(
         self, *, quantity: int, cash: Price, asset_id: int, currency: str = "PLN"
     ) -> None:
-        validate_update(quantity=quantity, cash=cash)
-        if asset_id not in self.position:
-            raise ValueError(f"Position:  {self.position}. {asset_id} not in position")
-        self.position[asset_id] += quantity
-        # self.cash += cash
-        if cash > 0:
-            self.credit_cash(currency=currency, amount=cash)
-        else:
-            self.debit_cash(currency=currency, amount=-cash)
+        self.portfolio.update_position(
+            quantity=quantity, cash=cash, asset_id=asset_id, currency=currency
+        )
 
     def update_futures_position(
         self,
@@ -266,74 +310,14 @@ class Agent(ABC):
         quantity: int,
         contract: Future,
     ) -> None:
-        """Apply a futures fill without losing P&L on partial/full closes.
-
-        The settlement reference is the weighted opening reference for
-        outstanding lots. Closing lots realize variation against that reference.
-        New lots carry the execution price as their reference.
-        """
-        asset_id = contract.asset_id
-        old_position = int(self.futures_position[asset_id])
-        new_position = old_position + int(quantity)
-        execution_price = Decimal(str(contract.last_traded_price))
-        multiplier = Decimal(str(contract.multiplier))
-        rate = Decimal(str(contract.margin_rate))
-        old = self.futures_value[asset_id]
-        old_reference = Decimal(str(old["settlement_price"]))
-        old_average = Decimal(str(old["avg_initial_price"]))
-
-        # When a trade offsets an existing position, settle its P&L exactly
-        # once at the execution price (before modifying its reference).
-        closing = (
-            min(abs(old_position), abs(quantity))
-            if old_position and quantity and (old_position > 0) != (quantity > 0)
-            else 0
+        self.portfolio.apply_futures_fill(
+            asset_id=contract.asset_id,
+            quantity=quantity,
+            execution_price=Decimal(str(contract.last_traded_price)),
+            multiplier=Decimal(str(contract.multiplier)),
+            rate=Decimal(str(contract.margin_rate)),
+            currency=contract.currency,
         )
-        if closing:
-            sign = 1 if old_position > 0 else -1
-            realized = Decimal(sign * closing) * (execution_price - old_reference) * multiplier
-            if realized > 0:
-                self.credit_cash(currency=contract.currency, amount=realized)
-            elif realized < 0:
-                self.debit_cash(currency=contract.currency, amount=-realized)
-
-        if new_position == 0:
-            reference = Decimal("0")
-            average = Decimal("0")
-        elif old_position == 0 or (old_position > 0) != (new_position > 0):
-            # New position or reversal after fully closing old contracts.
-            reference = execution_price
-            average = execution_price
-        elif abs(new_position) > abs(old_position):
-            # Add new lots, retaining the already accrued gains on old lots.
-            reference = (
-                Decimal(abs(old_position)) * old_reference
-                + Decimal(abs(quantity)) * execution_price
-            ) / Decimal(abs(new_position))
-            average = (
-                Decimal(abs(old_position)) * old_average + Decimal(abs(quantity)) * execution_price
-            ) / Decimal(abs(new_position))
-        else:
-            # Reduction retains the reference of the remaining lots.
-            reference = old_reference
-            average = old_average
-
-        collateral = Decimal(abs(new_position)) * execution_price * multiplier * rate
-        old_collateral = Decimal(str(old["collateral"]))
-        difference = collateral - old_collateral
-        if difference > 0:
-            self.debit_cash(currency=contract.currency, amount=difference)
-        elif difference < 0:
-            self.credit_cash(currency=contract.currency, amount=-difference)
-
-        self.futures_position[asset_id] = new_position
-        self.futures_value[asset_id] = {
-            "avg_initial_price": average,
-            "settlement_price": reference,
-            "collateral": collateral,
-            "unsettled_pnl": (Decimal(new_position) * multiplier * (execution_price - reference)),
-        }
-        self.futures_value_history[self.current_time] = copy.deepcopy(self.futures_value)
 
     def reset(self) -> None:
         self.position = {m_id: 0 for m_id in self.markets}
@@ -344,120 +328,56 @@ class Agent(ABC):
         return False
 
     def record_valuation(self, current_time: int) -> None:
-        self.current_time = current_time
-        # Refresh unsettled variation as the futures market price changes.
-        for asset_id, position in self.futures_position.items():
-            if not position or asset_id not in self.markets:
-                continue
-            contract = self.markets[asset_id]
-            values = self.futures_value[asset_id]
-            values["unsettled_pnl"] = (
-                Decimal(position)
-                * Decimal(str(contract.multiplier))
-                * (
-                    Decimal(str(contract.last_traded_price))
-                    - Decimal(str(values["settlement_price"]))
-                )
-            )
-        # saving value of agents portfolio
-        self.portfolio_value = self.calculate_portfolio_value()
-
-        self.portfolio_value_history[current_time] = self.portfolio_value
-        self.position_history[current_time] = copy.deepcopy(self.position)
-        self.futures_position_history[current_time] = copy.deepcopy(self.futures_position)
-        self.cash_history[current_time] = copy.deepcopy(self.cash)
+        self.portfolio.record_valuation(
+            current_time=current_time,
+            marks=self._portfolio_marks(refresh_futures=True),
+            fx_rate_provider=self.fx_rate_provider,
+        )
+        self._warn_negative_equity(self.portfolio_value, day=self.current_day)
 
     def record_trade(self, matched_order: MatchedOrder) -> None:
-        self.current_time = matched_order.time
-        quantity = matched_order.order.order_type * matched_order.order.quantity
-        cash = -Decimal(
-            Decimal(matched_order.price)
-            * matched_order.order.quantity
-            * matched_order.order.order_type
-        )
-
+        """Standalone cash-instrument fill, using the existing market registry."""
+        if TickContext.current() is not None:
+            raise RuntimeError("Managed trades must settle through the portfolio")
         market = self.markets[matched_order.order.asset_id]
-        if market.instrument_class == "option":
-            cash *= Decimal(str(market.multiplier))
-
-        asset_id = matched_order.order.asset_id
-        self.update_position(
-            quantity=quantity,
-            cash=cash,
-            asset_id=asset_id,
-            currency=self.markets[asset_id].currency,
+        self.portfolio.record_cash_fill(
+            asset_id=matched_order.order.asset_id,
+            tick=matched_order.time,
+            quantity=matched_order.order.order_type * matched_order.order.quantity,
+            price=Decimal(matched_order.price),
+            multiplier=(
+                Decimal(str(market.multiplier))
+                if market.instrument_class == "option"
+                else Decimal(1)
+            ),
+            currency=market.currency,
         )
-        self.position_history[matched_order.time][matched_order.order.asset_id] = (
-            self.position_history.get(matched_order.time, {}).get(matched_order.order.asset_id, 0)
-            + quantity
-        )
-
-        if matched_order.time in self.trade_history:
-            # just add info
-            old = self.trade_history.get(matched_order.time, {}).get(
-                matched_order.order.asset_id, {}
-            )
-            if old:
-                self.trade_history[matched_order.time][matched_order.order.asset_id] = {
-                    "trades": old["trades"] + 1,
-                    "volume": old["volume"] + abs(matched_order.order.quantity),
-                }
-            else:
-                # first trade on this security on this date:
-                self.trade_history[matched_order.time][matched_order.order.asset_id] = {
-                    "trades": 1,
-                    "volume": abs(matched_order.order.quantity),
-                }
-        else:
-            # first trade this day
-            self.trade_history[matched_order.time] = {
-                matched_order.order.asset_id: {
-                    "trades": 1,
-                    "volume": abs(matched_order.order.quantity),
-                }
-            }
 
     def record_futures_trade(self, matched_order: MatchedOrder) -> None:
-        self.current_time = matched_order.time
+        """Standalone futures fill; preserve the direct accounting fixture API."""
+        if TickContext.current() is not None:
+            raise RuntimeError("Managed trades must settle through the portfolio")
+        contract = self.markets[matched_order.order.asset_id]
         self.logger.info(f"Recording futures trade on futures {matched_order}")
-        quantity = matched_order.order.order_type * matched_order.order.quantity
-        # cash to collateral, both sides - so no matter if bought or sold
-        contract_id = matched_order.order.asset_id
-        contract = self.markets[contract_id]
-        # make sure the key will exist now:
-        self.update_futures_position(quantity=quantity, contract=contract)
-        # TODO: the below history update encapsulate in the above function
-        self.futures_position_history[matched_order.time][contract_id] = (
-            self.futures_position_history.get(matched_order.time, {}).get(
-                matched_order.order.asset_id, 0
-            )
-            + quantity
+        self.portfolio.record_futures_fill(
+            asset_id=contract.asset_id,
+            tick=matched_order.time,
+            quantity=matched_order.order.order_type * matched_order.order.quantity,
+            execution_price=Decimal(str(contract.last_traded_price)),
+            multiplier=Decimal(str(contract.multiplier)),
+            rate=Decimal(str(contract.margin_rate)),
+            currency=contract.currency,
         )
 
-        if matched_order.time in self.trade_history:
-            # just add info
-            old = self.trade_history.get(matched_order.time, {}).get(
-                matched_order.order.asset_id, {}
-            )
-            if old:
-                self.trade_history[matched_order.time][matched_order.order.asset_id] = {
-                    "trades": old["trades"] + 1,
-                    "volume": old["volume"] + abs(matched_order.order.quantity),
-                }
-            else:
-                # first trade on this security on this date:
-                self.trade_history[matched_order.time][matched_order.order.asset_id] = {
-                    "trades": 1,
-                    "volume": abs(matched_order.order.quantity),
-                }
-        else:
-            # first trade this day
-            self.trade_history[matched_order.time] = {
-                matched_order.order.asset_id: {
-                    "trades": 1,
-                    "volume": abs(matched_order.order.quantity),
-                }
-            }
+    def apply_execution(self, *, execution: ExecutionLeg, terms: SettlementTerms) -> None:
+        """Standalone adapter. Managed settlement operates on portfolios directly."""
+        if TickContext.current() is not None:
+            raise RuntimeError("Managed settlement must target the portfolio directly")
+        self.portfolio.apply_execution(execution=execution, terms=terms)
+        self.on_execution(execution=execution, terms=terms)
+
+    def on_execution(self, *, execution: ExecutionLeg, terms: SettlementTerms) -> None:
+        """Strategy feedback after financial settlement; no accounting responsibility."""
 
     ######### accounting and eod/sod valuations
 
@@ -466,137 +386,79 @@ class Agent(ABC):
         # but currently works reliably for the current day
         if day is None:
             day = self.current_day
-        if self.fx_rate_provider is None:
-            raise ValueError("FXRateProvider is required for portfolio valuation")
+        total = self.portfolio.calculate_value(
+            marks=self._portfolio_marks(),
+            fx_rate_provider=self.fx_rate_provider,
+            day=day,
+        )
+        self._warn_negative_equity(total, day=day)
+        return total
 
-        total = Decimal("0")
-
-        # Cash balances
-        for currency, balance in self.cash.items():
-            if balance == 0:
-                continue
-            # Convert nonzero balance
-            total += self.fx_rate_provider.convert(
-                Decimal(str(balance)),
-                day=day,
-                base=currency,
-                quote=self.base_currency,
+    def _portfolio_marks(self, *, refresh_futures: bool = False) -> dict[int, PortfolioMark]:
+        # Only positions that contribute (or can accrue variation) need marks.
+        asset_ids = {asset_id for asset_id, quantity in self.position.items() if quantity}
+        if refresh_futures:
+            asset_ids.update(
+                asset_id
+                for asset_id, quantity in self.futures_position.items()
+                if quantity and asset_id in self.markets
             )
-
-        # Security positions
-        for asset_id, quantity in self.position.items():
-            # Zero positions do not contribute to portfolio value.
-            if quantity == 0:
-                continue
-
+        asset_ids.update(
+            asset_id
+            for asset_id, values in self.futures_value.items()
+            if Decimal(str(values["collateral"])) + Decimal(str(values["unsettled_pnl"])) != 0
+        )
+        marks = {}
+        for asset_id in asset_ids:
             market = self.markets[asset_id]
-
-            # Futures are valued separately through collateral and unsettled P&L.
-            if market.instrument_class == "future":
-                continue
-
-            native_value = Decimal(quantity) * Decimal(str(market.last_traded_price))
-            if market.instrument_class == "option":
-                native_value *= Decimal(str(market.multiplier))
-
-            total += self.fx_rate_provider.convert(
-                native_value,
-                day=day,
-                base=market.currency,
-                quote=self.base_currency,
+            kind = market.instrument_class
+            marks[asset_id] = PortfolioMark(
+                asset_id=asset_id,
+                instrument_class=kind,
+                currency=market.currency,
+                price=Decimal(str(market.last_traded_price)),
+                multiplier=(
+                    Decimal(str(market.multiplier)) if kind in ("future", "option") else Decimal(1)
+                ),
             )
+        return marks
 
-        # Futures: collateral + unsettled P&L
-        for asset_id, values in self.futures_value.items():
-            native_value = Decimal(str(values["collateral"])) + Decimal(
-                str(values["unsettled_pnl"])
-            )
-
-            # Zero-value contracts contribute nothing to portfolio value.
-            # No market lookup or FX conversion is necessary.
-            if native_value == 0:
-                continue
-
-            market = self.markets[asset_id]
-
-            total += self.fx_rate_provider.convert(
-                native_value,
-                day=day,
-                base=market.currency,
-                quote=self.base_currency,
-            )
-
+    def _warn_negative_equity(self, total: Decimal, *, day: int) -> None:
         if total < Decimal("-1000000"):
             self.logger.warning(
                 "Large negative portfolio value: "
-                f"agent={self.agent_id}, "
-                f"day={day}, "
-                f"equity={total}, "
-                f"cash={self.cash}, "
-                f"futures_positions={self.futures_position}, "
-                f"futures_values={self.futures_value}"
+                f"agent={self.agent_id}, day={day}, equity={total}, cash={self.cash}, "
+                f"futures_positions={self.futures_position}, futures_values={self.futures_value}"
             )
-        return total.quantize(Decimal("0.01"))
 
     def settle(self, contract: Future) -> None:
         # final day settlement
-        ft_val = self.futures_value[contract.asset_id]
-        freed_cash = ft_val["collateral"] + ft_val["unsettled_pnl"]
-        if freed_cash > 0:
-            self.credit_cash(currency=contract.currency, amount=freed_cash)
-        else:
-            self.debit_cash(currency=contract.currency, amount=-freed_cash)
-        # what about settlement_price?
-        self.futures_position[contract.asset_id] = 0
-        self.futures_value.pop(contract.asset_id)  # delete the contract from analysis
+        self.portfolio.expire_future(asset_id=contract.asset_id, currency=contract.currency)
         self.abandoned_markets[contract.asset_id] = contract
         self.markets.pop(contract.asset_id)
         # TODO: porftolio value
 
     def settle_futures_mtm(self) -> None:
-        """
-        Settle daily variation margin for all active futures.
-
-        Each contract is settled against its previous
-        settlement reference price.
-        """
-        for asset_id, position in self.futures_position.items():
-            if position == 0:
-                continue
-
-            contract = self.markets[asset_id]
-            values = self.futures_value[asset_id]
-
-            previous_price = values["settlement_price"]
-            current_price = contract.last_traded_price
-
-            vm = (
-                Decimal(position)
-                * Decimal(str(contract.multiplier))
-                * (Decimal(str(current_price)) - Decimal(str(previous_price)))
-            )
-
-            # Daily cash settlement
-            if vm > 0:
-                self.credit_cash(amount=vm, currency=contract.currency)
-            else:
-                self.debit_cash(amount=-vm, currency=contract.currency)
-
-            # Roll the reference price forward
-            values["settlement_price"] = current_price
-
-            # Variation margin has been paid
-            values["unsettled_pnl"] = Price(0)
+        self.portfolio.settle_futures_mtm(
+            marks={
+                asset_id: PortfolioMark(
+                    asset_id=asset_id,
+                    instrument_class="future",
+                    currency=contract.currency,
+                    price=Decimal(str(contract.last_traded_price)),
+                    multiplier=Decimal(str(contract.multiplier)),
+                )
+                for asset_id, quantity in self.futures_position.items()
+                if quantity
+                for contract in (self.markets[asset_id],)
+            }
+        )
 
     def sod(self) -> None:
+        SessionContext.require(SessionPhase.PARTICIPANT_INITIALIZATION, day=self.current_day)
         self.logger.info(
             f"Starting agent {self.agent_id} Start-of-Day procedure of day: {self.current_day}"
         )
-        self.current_time = 0
-
-        self.portfolio_value_history = defaultdict(Price)
-        self.cash_history = defaultdict(dict)
-
         # drop expired securities from portfolio
         expired_securities = {
             m_id: market for m_id, market in self.markets.items() if market.status == "expired"
@@ -611,13 +473,11 @@ class Agent(ABC):
         )
         self.logger.info(self.markets)
 
-        self.position_history = defaultdict(dict)
-        self.position_history[0] = {m_id: 0 for m_id in self.markets}
-
-        self.futures_position_history[0] = {
-            m_id: 0 for m_id, market in self.markets.items() if market.instrument_class == "future"
-        }
-        self.futures_value_history[0] = {}
+        self.portfolio.initialize_session(
+            instrument_classes={
+                asset_id: market.instrument_class for asset_id, market in self.markets.items()
+            }
+        )
 
         self.eod_status = "open"
         self.logger.info(
@@ -625,179 +485,56 @@ class Agent(ABC):
         )
 
     def eod(self) -> None:
-        # End Of Day procedure of the agent
-        # omnipotent, so once called by any market, makes summaries of his all structures
-        # and makes a mark that it has been done
+        """Standalone closing; Simulator executes the hooks across all participants."""
+        SessionContext.require_unmanaged()
         if self.eod_status == "closed":
             return
-        elif self.eod_status == "open":
-            self.logger.info(
-                f"Starting agent {self.agent_id} EoD procedure of day: {self.current_day}"
-            )
+        self.settle_eod()
+        self.value_eod()
+        self.persist_eod()
 
+    def settle_eod(self) -> None:
+        if self.eod_status == "closed":
+            return
+        SessionContext.require(SessionPhase.CONTRACT_SETTLEMENT, day=self.current_day)
+        if self.eod_status != "open":
+            raise RuntimeError(f"Cannot settle participant in state {self.eod_status}")
+        self.eod_status = "closing"
+        self.settle_futures_mtm()
+
+    def capture_eod_history(self) -> None:
+        """Optional strategy history hook, after market histories are finalized."""
+
+    def value_eod(self) -> None:
+        if self.eod_status == "closed":
+            return
+        SessionContext.require(SessionPhase.PORTFOLIO_VALUATION, day=self.current_day)
+        if self.eod_status != "closing":
+            raise RuntimeError(f"Cannot value participant in state {self.eod_status}")
+        self.capture_eod_history()
+        self.portfolio_value = self.calculate_portfolio_value(day=self.current_day)
+        self.current_day += 1
+        self.eod_status = "valued"
+
+    def persist_eod(self) -> None:
+        if self.eod_status == "closed":
+            return
+        SessionContext.require(SessionPhase.PARTICIPANT_PERSISTENCE, day=self.current_day - 1)
+        if self.eod_status == "valued":
+            self.logger.info(
+                f"Starting agent {self.agent_id} EoD persistence of day: {self.current_day - 1}"
+            )
             self.eod_status = "closed"
-            self.current_day += 1
 
-            # settle all mtm to know the collateral, cash and PnL
-            self.settle_futures_mtm()
-
-            # make position history a DF to enable quick filtering
-            self.position_history_df = (
-                pd.DataFrame.from_dict(self.position_history, orient="index")
-                .rename_axis("time_tick")
-                .reset_index()
-                .melt(
-                    id_vars="time_tick",
-                    var_name="asset_id",
-                    value_name="position",
-                )
+            PortfolioPersistence.persist(
+                portfolio=self.portfolio,
+                repository=self.repository,
+                logger=self.logger,
+                day=self.current_day - 1,
             )
-
-            self.position_history_df["agent_id"] = self.agent_id
-            self.position_history_df["day"] = self.current_day - 1
-
-            self.logger.info(f"Position_history_df: {self.position_history_df.head()}")
-            self.repository.save_position_history(position_history_df=self.position_history_df)
-
-            # and futures history
-            self.futures_position_history_df = (
-                pd.DataFrame.from_dict(self.futures_position_history, orient="index")
-                .rename_axis("time_tick")
-                .reset_index()
-                .melt(
-                    id_vars="time_tick",
-                    var_name="asset_id",
-                    value_name="position",
-                )
-            )
-
-            self.futures_position_history_df["agent_id"] = self.agent_id
-            self.futures_position_history_df["day"] = self.current_day - 1
-
-            self.logger.info(
-                f"futures_position_history_df: {self.futures_position_history_df.head()}"
-            )
-            self.repository.save_futures_position_history(
-                position_history_df=self.futures_position_history_df
-            )
-
-            futures_position_df = pd.DataFrame(
-                self.futures_position.items(),
-                columns=["asset_id", "position"],
-            )
-            futures_position_df["agent_id"] = self.agent_id
-            futures_position_df["day"] = self.current_day - 1
-            self.logger.info("")
-            self.repository.save_eod_futures_position(eod_position_df=futures_position_df)
-
-            # saving the values of futures
-            rows = []
-            for time_tick, contracts in self.futures_value_history.items():
-                for asset_id, values in contracts.items():
-                    rows.append(
-                        {
-                            "day": self.current_day - 1,
-                            "time_tick": time_tick,
-                            "agent_id": self.agent_id,
-                            "asset_id": asset_id,
-                            "position": self.futures_position_history.get(time_tick, {}).get(
-                                asset_id, 0
-                            ),
-                            **values,
-                        }
-                    )
-            if rows:
-                # unbelievable - can this happen for agents not trading futures?
-                futures_value_history_df = pd.DataFrame(rows)
-                self.repository.save_futures_value_history(
-                    futures_value_df=futures_value_history_df
-                )
-
-            eod_futures_value_df = pd.DataFrame(
-                [
-                    {
-                        "day": self.current_day - 1,
-                        "agent_id": self.agent_id,
-                        "asset_id": asset_id,
-                        "position": self.futures_position.get(asset_id, 0),
-                        **values,
-                    }
-                    for asset_id, values in self.futures_value.items()
-                ]
-            )
-            if not eod_futures_value_df.empty:
-                self.logger.info(f"Save eod_futures_value_df: {eod_futures_value_df}")
-                self.repository.save_eod_futures_value(eod_futures_value_df=eod_futures_value_df)
-
-            eod_position_df = pd.DataFrame(
-                self.position.items(),
-                columns=["asset_id", "position"],
-            )
-            eod_position_df["agent_id"] = self.agent_id
-            eod_position_df["day"] = self.current_day - 1
-            self.repository.save_eod_position(eod_position_df=eod_position_df)
-
-            # portfolio_value_history:
-            # by SQL or in Python?
-
-            value_history_df = pd.DataFrame.from_dict(
-                self.portfolio_value_history, orient="index", columns=["portfolio_value"]
-            )
-            value_history_df["time_tick"] = value_history_df.index
-            value_history_df["day"] = self.current_day - 1
-            value_history_df["agent_id"] = self.agent_id
-            self.logger.info(f"Portfolio value history: {value_history_df.head()}")
-
-            self.repository.save_portfolio_value_history(
-                portfolio_value_history_df=value_history_df
-            )
-
-            # cash history
-            cash_history_df = pd.DataFrame.from_dict(
-                self.cash_history, orient="index", columns=["cash", "currency"]
-            )
-            cash_history_df["time_tick"] = cash_history_df.index
-            cash_history_df["day"] = self.current_day - 1
-            cash_history_df["agent_id"] = self.agent_id
-
-            self.logger.info(f"Cash history: {cash_history_df.head()}")
-
-            self.repository.save_cash_history(cash_history_df=cash_history_df)
-
-            # save eod_cash and eod_portfolio_value
-            rows = []
-            for ccy, amount in self.get_cash_balance_all_currencies().items():
-                rows.append(
-                    {
-                        "day": self.current_day - 1,
-                        "agent_id": self.agent_id,
-                        "cash": amount,
-                        "currency": ccy,
-                    }
-                )
-            eod_cash_df = pd.DataFrame(rows)
-            self.logger.info(f"eod_cash_df: {eod_cash_df.head()}")
-            self.repository.save_eod_cash(eod_cash_df=eod_cash_df)
-
-            # calculate and save portfolio value
-            self.portfolio_value = self.calculate_portfolio_value(day=self.current_day - 1)
-
-            eod_portfolio_value_df = pd.DataFrame(
-                [
-                    {
-                        "day": self.current_day - 1,
-                        "agent_id": self.agent_id,
-                        "portfolio_value": self.portfolio_value,
-                    }
-                ]
-            )
-            self.logger.info(f"eod_portfolio_value_df: {eod_portfolio_value_df.head()}")
-            self.repository.save_eod_portfolio_value(eod_portfolio_value_df=eod_portfolio_value_df)
 
             # Persist performance only after EoD equity and positions are committed.
-            from marketsim.database.risk.performance_store import record_performance
-
-            record_performance(self, day=self.current_day - 1)
+            performance_store.record_performance(self, day=self.current_day - 1)
 
             self.logger.info(
                 f"EoD agent {self.agent_id} procedure of day: {self.current_day - 1} completed."

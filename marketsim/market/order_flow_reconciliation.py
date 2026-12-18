@@ -281,8 +281,9 @@ def reconcile_order_flow(
             abs_diff=abs(diff) if diff is not None else None,
         )
 
-    # 6. The current exchange timeline contains arrivals and executions.
-    # Future order-event persistence will extend this list with cancellations.
+    # 6. The exchange timeline includes every processed command (even a
+    # rejection/no-op), order arrival and execution. Legacy direct withdrawals
+    # and validity expiry retain their existing audit semantics.
     arrivals = list(getattr(market, "_order_arrivals", []))
     arrival_seq: dict[int, tuple[int, int]] = {}
     timeline: list[tuple[int, int]] = []
@@ -310,6 +311,17 @@ def reconcile_order_flow(
             bad_arrivals += 1
         elif by_id[arrived_oid]["root_order_id"] != by_id[aggressor]["root_order_id"]:
             bad_arrivals += 1
+    for result in getattr(market, "_exchange_command_results", ()):
+        command = result.command
+        if (
+            type(result.event_seq) is not int
+            or command.day != day
+            or command.asset_id != market.asset_id
+            or result.status not in {"APPLIED", "REJECTED", "NO_OP"}
+        ):
+            bad_arrivals += 1
+            continue
+        timeline.append((result.event_seq, command.time))
     sequences = [seq for seq, _ in timeline]
     duplicate_total = sum(n - 1 for n in Counter(sequences).values() if n > 1)
     expected_last = int(market._exchange_event_seq)

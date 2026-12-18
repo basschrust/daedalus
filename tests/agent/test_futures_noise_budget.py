@@ -8,6 +8,7 @@ import pandas as pd
 from marketsim.agent.noise_agent import NoiseAgent
 from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY
+from tests.standalone_actions import StandaloneActions
 
 
 def test_futures_history_budget_is_shared_across_group(tmp_path):
@@ -51,8 +52,8 @@ def test_futures_history_budget_is_shared_across_group(tmp_path):
         patch("marketsim.agent.noise_agent.np.random.normal", return_value=0),
     ):
         for agent in agents:
-            agent.take_action(current_time=1)
-            agent.take_action(current_time=2)
+            StandaloneActions.run(agent, current_time=1)
+            StandaloneActions.run(agent, current_time=2)
 
     # 1000 historical daily contracts * 0.006 group participation = 6.
     orders = [call.args[0][0] for call in market.add_orders.call_args_list]
@@ -78,7 +79,7 @@ def test_futures_zero_historical_volume_produces_no_noise_orders(tmp_path):
             output_dir=tmp_path,
         )
     with patch("marketsim.agent.noise_agent.random.random", return_value=0):
-        agent.take_action(current_time=1)
+        StandaloneActions.run(agent, current_time=1)
     market.add_orders.assert_not_called()
 
 
@@ -114,7 +115,7 @@ def test_futures_history_calibration_not_capped_by_synthetic_defaults(tmp_path):
         patch("marketsim.agent.noise_agent.np.random.poisson", return_value=30) as poisson,
         patch("marketsim.agent.noise_agent.np.random.normal", return_value=0),
     ):
-        agent.take_action(current_time=1)
+        StandaloneActions.run(agent, current_time=1)
     order = market.add_orders.call_args.args[0][0]
     assert poisson.call_args.args == (10.0,)
     assert order.quantity == 30
@@ -159,6 +160,6 @@ def test_explicit_futures_limits_are_still_respected(tmp_path):
         patch("marketsim.agent.noise_agent.np.random.poisson", return_value=20) as poisson,
         patch("marketsim.agent.noise_agent.np.random.normal", return_value=0),
     ):
-        agent.take_action(current_time=1)
+        StandaloneActions.run(agent, current_time=1)
     assert poisson.call_args.args == (2.0,)
     assert market.add_orders.call_args.args[0][0].quantity == 3

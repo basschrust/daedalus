@@ -47,8 +47,8 @@ def test_passive_action_never_touches_markets_or_randomness(tmp_path, monkeypatc
     # Any market access in take_action, even iteration, is forbidden.
     agent.markets = Mock()
     agent.next_order_id = Mock(side_effect=AssertionError("Passive agent allocated an order"))
-    for tick in range(100):
-        assert agent.take_action(current_time=tick) is None
+    for _ in range(100):
+        assert agent.take_action(market_views={}, participant_view=Mock(), gateway=Mock()) is None
     assert not agent.markets.mock_calls
     agent.next_order_id.assert_not_called()
     assert owner.snapshot() == initial_ids
@@ -124,6 +124,7 @@ def test_passive_yaml_group_preserves_real_trading_trajectory(tmp_path, monkeypa
             right = b.agents[agent_id]
             assert left.actor_key == right.actor_key
             assert rng_state(left) == rng_state(right)
+            assert left.rng_streams.snapshot() == right.rng_streams.snapshot()
             assert left.order_ids.snapshot() == right.order_ids.snapshot()
             assert left.position == right.position
             assert left.cash == right.cash
@@ -138,7 +139,6 @@ def test_passive_yaml_group_preserves_real_trading_trajectory(tmp_path, monkeypa
             assert left.traded_prices == right.traded_prices
             assert left.last_traded_price == right.last_traded_price
             assert left.event_queue.rand.getstate() == right.event_queue.rand.getstate()
-            assert left.rng_streams.snapshot() == right.rng_streams.snapshot()
             assert left.child_ids.snapshot() == right.child_ids.snapshot()
         assert rng_state(passive) == unused_rng
         assert passive.order_ids.snapshot() == unused_ids

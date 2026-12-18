@@ -1,19 +1,23 @@
-"""Insertion-invariant, tick-isolated order scheduling with an explicit close barrier.
+"""Insertion-invariant, tick-isolated exchange event scheduling with an explicit close barrier.
 
 The simulator already collects agent actions before it calls market.step(). The
 queue atomically seals a tick before handing its batch to matching. Distributed
 orchestrators must await all expected producer completions BEFORE sealing; a
-late submission for a sealed tick is an error, never silently deferred.
+late submission or command for a sealed tick is an error, never silently deferred.
 """
 
 from __future__ import annotations
 
 import hashlib
 from collections import defaultdict
+from dataclasses import replace
+from json import dumps
 from threading import Lock
-from typing import TYPE_CHECKING, List
+from typing import TYPE_CHECKING
 
+from marketsim.market.fourheap.exchange_events import COMMAND_TYPES, Command, OwnOrderObservation
 from marketsim.utils.seed import counter_rng, philox_rng
+from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
     from marketsim.market.fourheap.order import Order
@@ -51,16 +55,38 @@ class _TrackedRandom:
 
 
 class EventQueue:
-    def __init__(self, rand_seed: int | None = None):
+    def __init__(self, rand_seed: int | None = None, *, asset_id: int | None = None):
         # Simulator.sod() sets an independent market/day seed on this object.
         self.rand = _TrackedRandom(0 if rand_seed is None else rand_seed)
-        self.scheduled_activities = defaultdict(list)
+        self.asset_id = asset_id
+        # The unarrived inbox is private to the exchange.
+        self._scheduled_activities = defaultdict(list)
+        self._scheduled_commands: dict[int, dict[tuple[int, str], Command]] = {}
         self._closed_through = -1
         self._lock = Lock()
         # Smallest useful checkpoint/debug record: just the most recent batch.
         self.last_batch: dict | None = None
 
-    def schedule_activity(self, order: Order):
+    @property
+    def scheduled_activities(self):
+        """Legacy standalone diagnostics; never an agent observation API."""
+        if TickContext.current() is not None:
+            raise RuntimeError("The unarrived exchange inbox is private during a managed tick")
+        return self._scheduled_activities
+
+    @scheduled_activities.setter
+    def scheduled_activities(self, value):
+        if TickContext.current() is not None:
+            raise RuntimeError("The unarrived exchange inbox is private during a managed tick")
+        self._scheduled_activities = value
+
+    def schedule_activity(self, order: Order | Command, *, _from_market: bool = False):
+        if isinstance(order, COMMAND_TYPES):
+            self.schedule_command(order, _from_market=_from_market)
+            return
+        TickContext.require_submission(order, asset_id=self.asset_id)
+        if TickContext.current() is not None and not _from_market:
+            raise RuntimeError("Managed orders must be submitted through the market")
         tick = int(order.time)
         with self._lock:
             if tick <= self._closed_through:
@@ -68,7 +94,55 @@ class EventQueue:
                     f"Cannot submit order {getattr(order, 'order_id', None)} "
                     f"for sealed tick {tick}; last sealed tick={self._closed_through}"
                 )
-            self.scheduled_activities[tick].append(order)
+            self._scheduled_activities[tick].append(order)
+
+    def schedule_command(self, command: Command, *, _from_market: bool = False) -> None:
+        if not isinstance(command, COMMAND_TYPES):
+            raise TypeError("Unsupported exchange command")
+        TickContext.require_submission(command, asset_id=self.asset_id)
+        if TickContext.current() is not None and not _from_market:
+            raise RuntimeError("Managed commands must be submitted through the market")
+        with self._lock:
+            if command.time <= self._closed_through:
+                raise RuntimeError(f"Cannot submit command for sealed tick {command.time}")
+            bucket = self._scheduled_commands.setdefault(command.time, {})
+            if command.identity in bucket:
+                raise ValueError(f"Duplicate exchange command identity: {command.identity}")
+            bucket[command.identity] = command
+
+    def own_pending_orders(
+        self, *, agent_id: int, current_time: int
+    ) -> tuple[OwnOrderObservation, ...]:
+        """Return detached observations of only the requesting owner's orders.
+
+        The caller must enforce the decision/execution barrier; the lock guards
+        the inbox, not concurrently mutated LOB orders. No queue references leak.
+        An unarrived instruction remains a potential exposure until the venue
+        processes it; never infer that it has been cancelled from its validity.
+        """
+        TickContext.require_owner(agent_id, tick=current_time)
+        with self._lock:
+            observations = tuple(
+                OwnOrderObservation.from_order(order, awaiting_arrival=True)
+                for tick, orders in self._scheduled_activities.items()
+                if tick >= current_time
+                for order in orders
+                if order.agent_id == agent_id and order.quantity > 0
+            )
+        return tuple(sorted(observations, key=lambda order: order.order_id))
+
+    def own_pending_commands(self, *, agent_id: int, current_time: int) -> tuple[Command, ...]:
+        """Owner-scoped copies of control requests awaiting exchange arrival."""
+        TickContext.require_owner(agent_id, tick=current_time)
+        with self._lock:
+            commands = tuple(
+                replace(command)
+                for tick, bucket in self._scheduled_commands.items()
+                if tick >= current_time
+                for command in bucket.values()
+                if command.agent_id == agent_id
+            )
+        return tuple(sorted(commands, key=lambda command: (command.time, command.request_id)))
 
     def seal_tick(self, current_time: int) -> None:
         """Declare that all producers have finished submitting for this tick.
@@ -76,10 +150,11 @@ class EventQueue:
         The caller must enforce the producer-completion barrier. This is a local
         atomic close, *not* an interprocess coordination primitive.
         """
+        TickContext.require(TickPhase.SEAL, asset_id=self.asset_id, tick=current_time)
         with self._lock:
             self._closed_through = max(self._closed_through, current_time)
 
-    def step(self) -> List[Order]:
+    def step(self) -> list[Order | Command]:
         raise NotImplementedError
 
     @staticmethod
@@ -118,33 +193,56 @@ class EventQueue:
         rng = counter_rng(tick_seed, "event_queue_priority", "order", order_id)
         return int(rng.bit_generator.random_raw())
 
-    def get_activities(self, current_time: int) -> list[Order]:
-        # Atomic seal and removal: no producer can append after the batch opens.
+    def get_activities(self, current_time: int) -> list[Order | Command]:
+        context = TickContext.require(
+            TickPhase.EXECUTION, asset_id=self.asset_id, tick=current_time
+        )
+        # Standalone callers still auto-seal. Managed ticks require the global barrier.
         with self._lock:
+            if context is not None and self._closed_through < current_time:
+                raise RuntimeError("Managed exchange batch has not been sealed")
             self._closed_through = max(self._closed_through, current_time)
-            activities = self.scheduled_activities.pop(current_time, [])
+            activities = self._scheduled_activities.pop(current_time, [])
+            commands = list(self._scheduled_commands.pop(current_time, {}).values())
 
         activities.sort(key=self._canonical_order_key)
         canonical_ids = tuple(self._order_identity(order) for order in activities)
         tick_seed = self._tick_seed(current_time)
 
-        def priority_key(order: Order) -> tuple[int, int]:
-            order_id = self._order_identity(order)
-            return self._order_priority(tick_seed, order_id), order_id
+        def priority_key(event: Order | Command) -> tuple:
+            if isinstance(event, COMMAND_TYPES):
+                # Separate domain: adding a command cannot shift order priorities.
+                # JSON encodes an unambiguous semantic identity, not a draw counter.
+                identity = dumps(event.identity, separators=(",", ":"))
+                rng = counter_rng(tick_seed, "exchange_command_priority", identity, 0)
+                return int(rng.bit_generator.random_raw()), 1, event.identity
+            order_id = self._order_identity(event)
+            return self._order_priority(tick_seed, order_id), 0, order_id
 
-        # Inserting/removing any other order leaves these keys unchanged.
-        # The unique order ID provides a deterministic tie-break on collision.
+        activities.extend(commands)
+        # Interleave orders and control requests by addressed priorities. Existing
+        # order-only batches retain their exact historical ordering contract.
         activities.sort(key=priority_key)
-        for seq_num, order in enumerate(activities, start=1):
-            # This sequence is the actual post-priority processing position.
-            # Order.copy_and_decrease() passes it to partial-fill remainders.
-            order.seq_num = seq_num
+        for seq_num, event in enumerate(activities, start=1):
+            if not isinstance(event, COMMAND_TYPES):
+                event.seq_num = seq_num
         self.last_batch = {
             "tick": current_time,
             "seed": tick_seed,
             "canonical_ids": canonical_ids,
-            "shuffled_ids": tuple(self._order_identity(order) for order in activities),
+            "shuffled_ids": tuple(
+                self._order_identity(event)
+                for event in activities
+                if not isinstance(event, COMMAND_TYPES)
+            ),
         }
+        if commands:
+            self.last_batch["shuffled_events"] = tuple(
+                (type(event).__name__, event.identity)
+                if isinstance(event, COMMAND_TYPES)
+                else ("Order", self._order_identity(event))
+                for event in activities
+            )
         return activities
 
     def debug_snapshot(self) -> dict:
@@ -154,10 +252,14 @@ class EventQueue:
     def __getstate__(self) -> dict:
         with self._lock:
             state = self.__dict__.copy()
+            state.pop("_scheduled_activities", None)
             state["scheduled_activities"] = defaultdict(
                 list,
-                {tick: list(orders) for tick, orders in self.scheduled_activities.items()},
+                {tick: list(orders) for tick, orders in self._scheduled_activities.items()},
             )
+            state["_scheduled_commands"] = {
+                tick: dict(commands) for tick, commands in self._scheduled_commands.items()
+            }
         state.pop("_lock", None)
         # Persist the seed explicitly for independently keyed per-tick streams.
         # The Philox state is serialized by its NumPy Generator.
@@ -166,7 +268,13 @@ class EventQueue:
 
     def __setstate__(self, state: dict) -> None:
         base_seed = state.pop("_saved_base_seed", None)
+        pending = state.pop("scheduled_activities", None)
         self.__dict__.update(state)
+        self.__dict__.setdefault("asset_id", None)
+        self.__dict__.setdefault(
+            "_scheduled_activities", pending if pending is not None else defaultdict(list)
+        )
+        self.__dict__.setdefault("_scheduled_commands", {})
         if base_seed is not None:
             self.rand.seed_value = base_seed
         self._lock = Lock()

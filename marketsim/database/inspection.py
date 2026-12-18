@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+from getpass import getpass
 from pathlib import Path
 
 import duckdb
@@ -83,9 +85,6 @@ def inspect_run_summary(db_path: Path) -> None:
 
 def test_snowflake_connection() -> None:
     """Original manual Snowflake connection diagnostic, moved under database."""
-    import os
-    from getpass import getpass
-
     import snowflake.connector
 
     conn = snowflake.connector.connect(

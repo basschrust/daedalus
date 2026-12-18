@@ -2,27 +2,56 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from marketsim.agent.agent import Agent
-from marketsim.agent.helpers.mm_instrument_limits import InstrumentLimitMixin, historical_volume
-from marketsim.agent.helpers.option_liquidity import option_otm_distance, otm_penalty
+from marketsim.agent.helpers.mm_instrument_limits import InstrumentLimitMixin
+from marketsim.agent.helpers.option_liquidity import otm_penalty
 from marketsim.market import FXRateProvider, Price, Security
 from marketsim.market.fourheap.constants import BUY, SELL
+from marketsim.market.fourheap.exchange_events import CancelAllOrders, OwnOrderObservation
 from marketsim.market.fourheap.order import Order
+from marketsim.market.historical_volume import historical_volume
+from marketsim.market.market_data.observation_requirements import (
+    ObservationChannel,
+    ObservationRequest,
+)
 from marketsim.market.valuation_libs.BlackScholes import BSCall, BSPut
+from marketsim.utils.tick_phases import TickContext
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from database.connectors.duckdb_storage import Repository
+
+    from marketsim.market.gateway.market_gateway import MarketGateway
+    from marketsim.market.market_data.market_view import MarketView
+    from marketsim.market.market_data.participant_view import (
+        OptionMakerInputsView,
+        OwnOrderView,
+        ParticipantView,
+        PositionView,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _UnderlyingRebalanceState:
+    day: int
+    tick: int
+    last_rebalance_tick: int
+    cumulative_volume: int
+    due: bool
 
 
 class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
-    ### Market Maker Zero Order Hold Agent for Options! -
-    # A MM which just takes into account last traded price and sets new order ladder
-    # symmetrically on both sides of this last traded price in each rebalance period
-    ###
+    """Quote individual option series and hedge aggregate risk per underlying."""
+
+    def information_requirements(self) -> tuple[ObservationRequest, ...]:
+        return (ObservationRequest(ObservationChannel.OPTION_MODEL),)
+
     def __init__(
         self,
         *,
@@ -91,8 +120,9 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
         self.rebalance_period = final_configuration["rebalance_period"]
         self.rebalance_by = final_configuration["rebalance_by"]  # time or volume
         self.rebalance_volume = final_configuration["rebalance_volume"]
-        self.last_rebalance_time = 0
-        self.cum_volume = 0
+        # Quote refresh is coordinated per underlying, not per series or agent.
+        self._rebalance_by_underlying: dict[int, _UnderlyingRebalanceState] = {}
+        self.net_delta_by_underlying: dict[int, float] = {}
 
         self.volume = final_configuration["volume"]
 
@@ -117,185 +147,428 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
     def get_id(self) -> int:
         return self.agent_id
 
-    def should_rebalance(self, *, current_time: int, market: Security) -> bool:
-        if current_time == 0:
-            return True
-        if self.rebalance_by == "time":
-            if current_time % self.rebalance_period == 0:
-                return True
+    def _underlying_should_rebalance(
+        self, *, underlying_id: int, day: int, tick: int, previous_volume: int
+    ) -> bool:
+        """Advance one underlying's quote clock exactly once per logical tick."""
+        states = getattr(self, "_rebalance_by_underlying", None)
+        if states is None:  # Older checkpoints and standalone fixtures.
+            states = self._rebalance_by_underlying = {}
+        state = states.get(underlying_id)
+        if state is not None and state.day == day:
+            if tick < state.tick:
+                raise ValueError("Option maker rebalance clock cannot go backwards")
+            if tick == state.tick:
+                return state.due
+            last, volume = state.last_rebalance_tick, state.cumulative_volume
+        else:
+            last, volume = 0, 0
+        if tick == 0:
+            due = True
+        elif self.rebalance_by == "time":
+            due = tick % self.rebalance_period == 0
         elif self.rebalance_by == "volume":
-            # in case of low trading volume period rebalance by time anyway:
-            if current_time - self.last_rebalance_time >= self.rebalance_period:
-                # TODO: prepare a more sophisticated time comparison function
-                self.last_rebalance_time = current_time
-                self.cum_volume = 0
-                return True
-            # TODO: make the calculation, but what about methods - own, global, side, cash?
-            self.cum_volume += market.traded_prices.get(current_time - 1, {}).get("volume", 0)
-            if self.cum_volume >= self.rebalance_volume:
-                self.last_rebalance_time = current_time
-                self.cum_volume = 0
-                return True
-        return False
+            volume += previous_volume
+            due = tick - last >= self.rebalance_period or volume >= self.rebalance_volume
+        else:
+            due = False
+        if due:
+            last, volume = tick, 0
+        states[underlying_id] = _UnderlyingRebalanceState(day, tick, last, volume, due)
+        return due
 
-    def take_action(self, current_time: int):
-        for option_id, option_market in self.option_markets.items():
-            orders = []
-            # add orders only in rebalance periods:
-            if self.should_rebalance(current_time=current_time, market=option_market):
-                # AK - clear previous orders (should we?)
-                self.logger.info(
-                    "Withdrawing previous orders ()"
-                )  # how to check number of orders of this agent?
-                option_market.withdraw_all(agent_id=self.agent_id)
-                # AK - don't withdraw, but also don't blindly add new orders - just ensure they are balanced
-                # that's basically the same to just withdraw all and create new, the problem might be with timing
-                # - we could loose the slot in the queue of waiting orders
+    def should_rebalance(self, *, current_time: int, market: Security) -> bool:
+        """Standalone compatibility; all series of an underlying share one clock."""
+        underlying_id = market.underlying.asset_id
+        previous_volume = 0
+        if current_time and self.rebalance_by == "volume":
+            previous_volume = sum(
+                int(getattr(option, "traded_prices", {}).get(current_time - 1, {}).get("volume", 0))
+                for option in self.option_markets.values()
+                if option.underlying.asset_id == underlying_id
+                and getattr(option, "status", "active") == "active"
+            )
+        return self._underlying_should_rebalance(
+            underlying_id=underlying_id,
+            day=self.current_day,
+            tick=current_time,
+            previous_volume=previous_volume,
+        )
 
-                # Get the best bid and best ask
-                best_ask = option_market.order_book.get_best_ask()
-                best_bid = option_market.order_book.get_best_bid()
+    @staticmethod
+    def _unit_greeks(
+        *,
+        spot: float,
+        strike: Decimal,
+        rate: float,
+        volatility: float,
+        expiration: int,
+        day: int,
+        option_side: str,
+    ) -> dict:
+        """Use the existing Greek convention (252 sessions), distinct from the mark."""
+        if option_side not in ("CALL", "PUT"):
+            raise ValueError(f"Unsupported option side: {option_side}")
+        model = BSCall if option_side == "CALL" else BSPut
+        return model(
+            S=spot,
+            K=strike,
+            r=rate,
+            volatility=volatility,
+            Time=max(0, expiration - day) / 252,
+            d=0.0,
+        )
 
-                self.logger.info(f"Best bid {best_bid}, best ask: {best_ask}")
+    def _quote_ladder(
+        self,
+        *,
+        option_id: int,
+        estimate: Decimal | float,
+        best_bid: Decimal | float | None,
+        best_ask: Decimal | float | None,
+        spot: float,
+        sigma: float,
+        delta: float,
+        distance: float,
+        position: int | None = None,
+    ) -> list[tuple[int, Price, int]]:
+        """Series-specific quotes, shared by managed and standalone decisions."""
+        estimate = Price(estimate)
+        threshold = float(self.configuration["option_otm_threshold"])
+        spread_penalty = otm_penalty(
+            distance,
+            threshold=threshold,
+            strength=float(self.configuration["option_otm_spread_strength"]),
+        )
+        size_penalty = otm_penalty(
+            distance,
+            threshold=threshold,
+            strength=float(self.configuration["option_otm_size_strength"]),
+        )
+        premium_risk = (
+            0.08
+            * abs(delta)
+            * spot
+            * sigma
+            * math.sqrt(self.rebalance_period / (max(1, self.sim_time or 40) * 252))
+        )
+        width = Decimal(str(max(float(self.omega), 0.02 * float(estimate), premium_risk)))
+        width *= Decimal(str(spread_penalty))
+        st, bt = estimate + Decimal("0.5") * width, estimate - Decimal("0.5") * width
+        if best_bid is not None and math.isfinite(float(best_bid)):
+            st = max(st, Price(best_bid))
+        if best_ask is not None and math.isfinite(float(best_ask)):
+            bt = min(bt, Price(best_ask))
+        desired = max(1, int(self.volume_by_asset[option_id] / size_penalty))
+        available = max(
+            0,
+            self.daily_volume_limit_by_asset[option_id]
+            - self.daily_executed_volume_by_asset[option_id],
+        )
+        levels = 1 if available < 4 * self.K else self.K
+        if levels == 1:
+            desired = max(desired, available // 2)
+        if position is None:
+            buy, sell = self.limited_quote_sizes(option_id, desired, levels)
+        else:
+            buy, sell = self.limited_quote_sizes(option_id, desired, levels, position=position)
+        quotes = []
+        # Preserve alternating bid/ask root-ID allocation and the existing cent grid.
+        for k in range(levels):
+            bid = Price(bt - (k + 1) * self.xi)
+            if bid > 0 and buy > 0:
+                quotes.append((BUY, bid, buy))
+            if sell > 0:
+                ask = Price(st + (k + 1) * self.xi)
+                if ask > 0:
+                    quotes.append((SELL, ask, sell))
+        return quotes
 
-                # estimate = self.market.last_traded_price
-                # TODO: get the theoretical price
-                estimate = Price(option_market.get_theoretical_price())
-
-                self.logger.info(f"Last traded price: {estimate}")
-                threshold = float(self.configuration["option_otm_threshold"])
-                active_otm_policy = (
-                    float(self.configuration["option_otm_spread_strength"]) > 0
-                    or float(self.configuration["option_otm_size_strength"]) > 0
+    def take_action(
+        self,
+        *,
+        market_views: Mapping[int, MarketView],
+        participant_view: ParticipantView,
+        gateway: MarketGateway,
+    ) -> None:
+        """Refresh grouped ladders and reconcile aggregate hedges from frozen inputs."""
+        inputs = participant_view.option_maker_inputs
+        if inputs is None:
+            raise RuntimeError("Missing option market-maker observations")
+        if (participant_view.agent_id, participant_view.day, participant_view.tick) != (
+            gateway.agent_id,
+            gateway.day,
+            gateway.tick,
+        ) or gateway.agent_id != self.agent_id:
+            raise RuntimeError("Option maker observations disagree with the decision clock/owner")
+        positions = {p.asset_id: p for p in participant_view.positions}
+        due = self._refresh_due_by_underlying(inputs, market_views, gateway)
+        self._calculate_observed_greeks(
+            market_views=market_views,
+            inputs=inputs,
+            positions=positions,
+            day=gateway.day,
+        )
+        for series in inputs.series:
+            asset_id = series.asset_id
+            view = market_views[asset_id]
+            underlying_id = view.instrument.underlying_asset_id
+            if asset_id not in gateway.asset_ids or not due[underlying_id]:
+                continue
+            if view.theoretical_price is None:
+                raise RuntimeError(f"Missing theoretical price for option {asset_id}")
+            gateway.cancel_all(
+                asset_id=asset_id,
+                request_id="withdraw-old-quotes",
+                resting_before_tick=gateway.tick,
+            )
+            quotes = self._quote_ladder(
+                option_id=asset_id,
+                estimate=view.theoretical_price,
+                best_bid=view.best_bid,
+                best_ask=view.best_ask,
+                spot=float(market_views[underlying_id].last_traded_price),
+                sigma=series.volatility,
+                delta=float(self.greeks[asset_id]["delta"]),
+                distance=series.otm_distance,
+                position=positions[asset_id].quantity,
+            )
+            for side, price, quantity in quotes:
+                gateway.submit_order(
+                    asset_id=asset_id,
+                    order_id=self.next_order_id(),
+                    order_type=side,
+                    quantity=quantity,
+                    price=price,
                 )
-                distance = option_otm_distance(option_market) if active_otm_policy else 0.0
-                spread_penalty = otm_penalty(
-                    distance,
-                    threshold=threshold,
-                    strength=float(self.configuration["option_otm_spread_strength"]),
-                )
-                size_penalty = otm_penalty(
-                    distance,
-                    threshold=threshold,
-                    strength=float(self.configuration["option_otm_size_strength"]),
-                )
-                HALF = Decimal("0.5")
-                # Spread and depth respond to standardized OTM distance.
-                # The spread is an absolute premium spread, not a percentage of
-                # an option premium which can approach zero far OTM.
-                # Option spreads reflect the premium and its exposure to one
-                # quote interval of underlying volatility, not stock amplitude.
-                spot = float(option_market.underlying.last_traded_price)
-                sigma = float(option_market.volatility)
-                years = max(0, option_market.expiration - self.current_day) / 252
-                greek_model = BSCall if option_market.option_side == "CALL" else BSPut
-                delta = float(
-                    greek_model(
-                        S=spot,
-                        K=option_market.strike,
-                        r=option_market.r,
-                        volatility=sigma,
-                        Time=years,
-                        d=0.0,
-                    )["delta"]
-                )
-                premium_risk = (
-                    0.08
-                    * abs(delta)
-                    * spot
-                    * sigma
-                    * math.sqrt(self.rebalance_period / (max(1, self.sim_time or 40) * 252))
-                )
-                width = Decimal(
-                    str(
-                        max(
-                            float(self.omega),
-                            0.02 * float(estimate),
-                            premium_risk,
-                        )
-                    )
-                ) * Decimal(str(spread_penalty))
-                st = estimate + HALF * width
-                bt = estimate - HALF * width
-                if best_bid is not None and math.isfinite(float(best_bid)):
-                    st = max(st, Price(best_bid))
-                if best_ask is not None and math.isfinite(float(best_ask)):
-                    bt = min(bt, Price(best_ask))
+        # Always hedge actual settled inventory, not hypothetical quote fills.
+        self._hedge_observed(
+            market_views=market_views,
+            inputs=inputs,
+            positions=positions,
+            participant_view=participant_view,
+            gateway=gateway,
+        )
 
-                self.logger.info(f"Setting basic spread to: {bt}, {st}")
-                desired = max(1, int(self.volume_by_asset[option_id] / size_penalty))
-                available = max(
+    def _refresh_due_by_underlying(
+        self,
+        inputs: OptionMakerInputsView,
+        market_views: Mapping[int, MarketView],
+        gateway: MarketGateway,
+    ) -> dict[int, bool]:
+        grouped_volume = dict.fromkeys(inputs.underlying_ids, 0)
+        # Sum completed option-series volume only, in native contract units.
+        # The underlying or futures volume has different units and is excluded.
+        if gateway.tick and self.rebalance_by == "volume":
+            for series in inputs.series:
+                if series.asset_id not in gateway.asset_ids:
+                    continue
+                view = market_views[series.asset_id]
+                grouped_volume[view.instrument.underlying_asset_id] += next(
+                    (
+                        bar.volume
+                        for bar in reversed(view.recent_bars)
+                        if bar.tick == gateway.tick - 1
+                    ),
                     0,
-                    self.daily_volume_limit_by_asset[option_id]
-                    - self.daily_executed_volume_by_asset[option_id],
                 )
-                # Sparse books need one useful top-of-book quote, not three
-                # levels whose integer-division sizes collapse to zero.
-                levels = 1 if available < 4 * self.K else self.K
-                if levels == 1:
-                    desired = max(desired, available // 2)
-                buy_volume, sell_volume = self.limited_quote_sizes(option_id, desired, levels)
-                # TODO: adjust the spread for position rebalancing
-                # if abs(self.position) > self.q_max/2:
-                #     if self.position > 0:
-                #         # the MM position is very long - needs to sell, so move the prices up
-                #         st = st + HALF * self.omega
-                #         bt = bt + HALF * self.omega
-                #         if self.position > 3/4 * self.q_max:
-                #             # if getting close to max we also limit the volume of buy orders:
-                #             buy_volume = int(buy_volume /2)
-                #             if self.position > self.q_max:
-                #                 # if we exceeded the q_max then volume should be only symbolic
-                #                 buy_volume = 1
-                #     else:
-                #         # the MM position is very short - has to buy more, lower the prices
-                #         st = st - HALF * self.omega
-                #         bt = bt - HALF * self.omega
-                #         if self.position < -3/4 * self.q_max:
-                #             sell_volume = int(sell_volume /2)
-                #             if self.position < - self.q_max:
-                #                 sell_volume = 1
+        return {
+            asset_id: self._underlying_should_rebalance(
+                underlying_id=asset_id,
+                day=gateway.day,
+                tick=gateway.tick,
+                previous_volume=volume,
+            )
+            for asset_id, volume in grouped_volume.items()
+        }
 
-                self.logger.info(f"Basic spread (option market) adjusted to: {bt}, {st}")
+    def _calculate_observed_greeks(
+        self,
+        *,
+        market_views: Mapping[int, MarketView],
+        inputs: OptionMakerInputsView,
+        positions: Mapping[int, PositionView],
+        day: int,
+    ) -> None:
+        """Aggregate native-contract Greeks times multipliers, by underlying."""
+        self.greeks = defaultdict(dict)
+        self.greeks_agg = defaultdict(
+            dict,
+            {
+                asset_id: {
+                    "delta": positions[asset_id].quantity,
+                    "gamma": 0.0,
+                    "theta": 0.0,
+                    "vega": 0.0,
+                    "rho": 0.0,
+                }
+                for asset_id in inputs.underlying_ids
+            },
+        )
+        for series in inputs.series:
+            view = market_views[series.asset_id]
+            instrument = view.instrument
+            underlying_id = instrument.underlying_asset_id
+            multiplier = float(instrument.multiplier)
+            if not math.isfinite(multiplier) or multiplier <= 0:
+                raise ValueError(f"Invalid option multiplier: {series.asset_id}")
+            greeks = self._unit_greeks(
+                spot=float(market_views[underlying_id].last_traded_price),
+                strike=instrument.strike,
+                rate=series.rate,
+                volatility=series.volatility,
+                expiration=instrument.expiration_day,
+                day=day,
+                option_side=instrument.option_side,
+            )
+            self.greeks[series.asset_id] = greeks
+            quantity = positions[series.asset_id].quantity
+            for letter in self.greeks_agg[underlying_id]:
+                self.greeks_agg[underlying_id][letter] += (
+                    float(greeks[letter]) * quantity * multiplier
+                )
 
-                for k in range(levels):
-                    price_bid = Price(bt - (k + 1) * self.xi)
-                    if price_bid > 0 and buy_volume > 0:
-                        orders.append(
-                            Order(
-                                order_id=self.next_order_id(),
-                                price=price_bid,
-                                quantity=buy_volume,  # 7,#1, # we ćould raise the quantity in each ladder step...
-                                agent_id=self.agent_id,
-                                day=self.current_day,
-                                time=current_time,
-                                order_type=BUY,
-                                asset_id=option_id,
-                            )
-                        )
-                    if sell_volume > 0:
-                        orders.append(
-                            Order(
-                                order_id=self.next_order_id(),
-                                price=Price(st + (k + 1) * self.xi),
-                                quantity=sell_volume,  # 7,#1,
-                                agent_id=self.agent_id,
-                                day=self.current_day,
-                                time=current_time,
-                                order_type=SELL,
-                                asset_id=option_id,
-                            )
-                        )
+    @staticmethod
+    def _hedge_reconciliation(
+        desired: int, pending: tuple[OwnOrderObservation, ...] | tuple[OwnOrderView, ...]
+    ) -> tuple[bool, int]:
+        """Return (cancel and wait, additional signed quantity)."""
+        signed = sum(order.order_type * order.quantity for order in pending)
+        gross = sum(order.quantity for order in pending)
+        if pending and (
+            desired == 0
+            or (desired > 0) != (signed > 0)
+            or gross != abs(signed)
+            or abs(signed) > abs(desired)
+        ):
+            return True, 0
+        return False, desired - signed
 
-            # adding orders to the option market:
-            option_market.add_orders(orders)
+    def _cancel_observed_hedges(
+        self, *, asset_id: int, pending: tuple[OwnOrderView, ...], gateway: MarketGateway
+    ) -> bool:
+        if not pending or asset_id not in gateway.asset_ids:
+            return False
+        gateway.submit(
+            CancelAllOrders(
+                agent_id=self.agent_id,
+                asset_id=asset_id,
+                day=gateway.day,
+                time=gateway.tick,
+                request_id="hedge-replace",
+                reason="STRATEGY_REPLACED",
+                root_order_ids=tuple(sorted({order.root_order_id for order in pending})),
+            )
+        )
+        return True
 
-        # calculate Greeks
-        self.calculate_greeks()
-        # delta / gamma hedge
-        self.hedge(current_time=current_time)
+    def _submit_observed_hedge(
+        self,
+        *,
+        view: MarketView,
+        desired: int,
+        participant_view: ParticipantView,
+        gateway: MarketGateway,
+    ) -> None:
+        if view.asset_id not in gateway.asset_ids:
+            return
+        pending = participant_view.orders_for(view.asset_id)
+        cancel, adjustment = self._hedge_reconciliation(desired, pending)
+        if cancel:
+            self._cancel_observed_hedges(asset_id=view.asset_id, pending=pending, gateway=gateway)
+            return  # Do not assume the cancellation wins the race with a fill.
+        if adjustment:
+            price = Price(view.last_traded_price)
+            if price <= 0:
+                raise ValueError(f"Invalid hedge reference price for {view.asset_id}")
+            gateway.submit_order(
+                asset_id=view.asset_id,
+                order_id=self.next_order_id(),
+                price=price,
+                quantity=abs(adjustment),
+                order_type=BUY if adjustment > 0 else SELL,
+                valid_until=gateway.tick + 10,
+            )
 
-        # Index exposure is hedged with futures; basis arbitrage is handled by arbitrageurs.
+    def _hedge_observed(
+        self,
+        *,
+        market_views: Mapping[int, MarketView],
+        inputs: OptionMakerInputsView,
+        positions: Mapping[int, PositionView],
+        participant_view: ParticipantView,
+        gateway: MarketGateway,
+    ) -> None:
+        """One delta reconciliation per underlying, including all hedge expiries."""
+        matching = {asset_id: [] for asset_id in inputs.underlying_ids}
+        for future_id in inputs.hedge_future_ids:
+            future = market_views[future_id]
+            matching[future.instrument.underlying_asset_id].append(future)
+        self.net_delta_by_underlying = {}
+        for asset_id in inputs.underlying_ids:
+            underlying = market_views[asset_id]
+            delta = float(self.greeks_agg[asset_id]["delta"])
+            futures = matching[asset_id]
+            # Include old and new series positions, whether or not currently selected.
+            futures_delta = 0.0
+            for future in futures:
+                multiplier = float(future.instrument.multiplier)
+                if not math.isfinite(multiplier) or multiplier <= 0:
+                    raise ValueError(f"Invalid hedge futures multiplier: {future.asset_id}")
+                pos = positions.get(future.asset_id)
+                futures_delta += (pos.futures_quantity if pos is not None else 0) * multiplier
+            net_delta = delta + futures_delta
+            self.net_delta_by_underlying[asset_id] = net_delta
+            direct_stock_hedge = underlying.instrument.is_tradable
+            active = [
+                future
+                for future in futures
+                if future.asset_id in gateway.asset_ids
+                and future.instrument.expiration_day > gateway.day
+            ]
+            selected = (
+                None
+                if direct_stock_hedge
+                else min(
+                    active,
+                    key=lambda future: (future.instrument.expiration_day, future.asset_id),
+                    default=None,
+                )
+            )
+            waiting_for_roll = False
+            for future in futures:
+                if selected is not None and future.asset_id == selected.asset_id:
+                    continue
+                if self._cancel_observed_hedges(
+                    asset_id=future.asset_id,
+                    pending=participant_view.orders_for(future.asset_id),
+                    gateway=gateway,
+                ):
+                    waiting_for_roll = True
+            if waiting_for_roll:
+                continue
+            if direct_stock_hedge:
+                self._submit_observed_hedge(
+                    view=underlying,
+                    desired=-int(net_delta),
+                    participant_view=participant_view,
+                    gateway=gateway,
+                )
+                continue
+            if selected is None:
+                if abs(net_delta) > 0.5:
+                    self.logger.warning(
+                        f"No active future for index {underlying.instrument.short_name}; "
+                        f"unhedged option delta={net_delta:.2f}"
+                    )
+                continue
+            desired = round(-net_delta / float(selected.instrument.multiplier))
+            self._submit_observed_hedge(
+                view=selected,
+                desired=desired,
+                participant_view=participant_view,
+                gateway=gateway,
+            )
 
     def get_pos_value(self) -> float:
         raise
@@ -306,6 +579,9 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
 
     ### the Derivative agent typical methods:
     def calculate_greeks(self, *, as_of_day: int | None = None):
+        """Legacy standalone observation path; managed decisions use frozen inputs."""
+        if TickContext.current() is not None:
+            raise RuntimeError("Managed OptionMMZOHAgent Greeks must use ParticipantView")
         as_of_day = as_of_day if as_of_day is not None else self.current_day
         for asset_id, market in self.underlying_markets.items():
             self.greeks_agg[asset_id] = {
@@ -319,25 +595,15 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
         for option_id, option_market in self.option_markets.items():
             underlying_market = self.underlying_markets[self.derivatives_map[option_id]]
             underlying_id = underlying_market.asset_id
-            # TODO: the volatility should be taken calculated/estimated from underlying
-            if option_market.option_side == "CALL":
-                self.greeks[option_id] = BSCall(
-                    S=underlying_market.last_traded_price,
-                    K=option_market.strike,
-                    r=option_market.r,
-                    volatility=option_market.volatility,
-                    Time=(option_market.expiration - as_of_day) / 252,
-                    d=0.0,
-                )
-            elif option_market.option_side == "PUT":
-                self.greeks[option_id] = BSPut(
-                    S=underlying_market.last_traded_price,
-                    K=option_market.strike,
-                    r=option_market.r,
-                    volatility=option_market.volatility,
-                    Time=(option_market.expiration - as_of_day) / 252,
-                    d=0.0,
-                )
+            self.greeks[option_id] = self._unit_greeks(
+                spot=float(underlying_market.last_traded_price),
+                strike=option_market.strike,
+                rate=option_market.r,
+                volatility=option_market.volatility,
+                expiration=option_market.expiration,
+                day=as_of_day,
+                option_side=option_market.option_side,
+            )
 
             # now add and aggregate for the underlying
             for greek_letter in self.greeks_agg[underlying_id]:
@@ -351,77 +617,55 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
         self.logger.info(f"Position: {self.position}")
         self.logger.info(f"Greeks aggregated: {self.greeks_agg}")
 
-    def _pending_hedge_orders(self, market: Security, current_time: int) -> list[Order]:
-        """Own unfilled orders, both waiting in the book and awaiting this tick."""
-        pending: dict[int, Order] = {}
-        book = market.order_book
-        if book is not None:
-            for queue in (book.buy_unmatched, book.sell_unmatched):
-                for order in queue.order_dict.values():
-                    if order.agent_id == self.agent_id and (
-                        order.valid_until is None or order.valid_until >= current_time
-                    ):
-                        pending[order.order_id] = order
+    def _pending_hedge_orders(
+        self, market: Security, current_time: int
+    ) -> tuple[OwnOrderObservation, ...]:
+        """Observe own outstanding orders, never the exchange's mutable inbox."""
+        return market.own_open_orders(agent_id=self.agent_id, current_time=current_time)
 
-        for tick, activities in market.event_queue.scheduled_activities.items():
-            if tick < current_time:
-                continue
-            for order in activities:
-                if order.agent_id == self.agent_id and (
-                    order.valid_until is None or order.valid_until >= current_time
-                ):
-                    pending[order.order_id] = order
-        return list(pending.values())
+    def _cancel_pending_hedges(
+        self,
+        market: Security,
+        current_time: int,
+        *,
+        pending: tuple[OwnOrderObservation, ...] | None = None,
+    ) -> bool:
+        """Request cancellation and wait for execution/settlement before replacing.
 
-    def _cancel_pending_hedges(self, market: Security, current_time: int | None = None) -> None:
-        """Cancel unfilled hedge orders, including orders not yet in the book."""
-        activities = market.event_queue.scheduled_activities
-        for tick, orders in list(activities.items()):
-            retained = [order for order in orders if order.agent_id != self.agent_id]
-            cancelled = [order for order in orders if order.agent_id == self.agent_id]
-            for order in cancelled:
-                if hasattr(market, "_record_order_audit"):
-                    market._record_order_audit(
-                        "cancelled", order, "STRATEGY_REPLACED", current_time
-                    )
-            if retained:
-                activities[tick] = retained
-            else:
-                activities.pop(tick, None)
-        if market.order_book is not None:
-            # Inspect the actual unmatched queues: a partially filled order
-            # can acquire a new order ID absent from FourHeap.agent_id_map.
-            for queue in (
-                market.order_book.buy_unmatched,
-                market.order_book.sell_unmatched,
-            ):
-                for order_id, order in list(queue.order_dict.items()):
-                    if order.agent_id == self.agent_id:
-                        if hasattr(market, "_record_order_audit"):
-                            market._record_order_audit(
-                                "cancelled", order, "STRATEGY_REPLACED", current_time
-                            )
-                        market.order_book.remove(order_id)
+        Requests can lose the race with a fill or a not-yet-arrived order.
+        The following decision re-observes live quantities and settled positions.
+        Inactive/expired markets cannot execute further commands.
+        """
+        if market.status != "active" or not market.is_tradable:
+            return False
+        if pending is None:
+            pending = self._pending_hedge_orders(market, current_time)
+        if not pending:
+            return False
+        market.submit_command(
+            CancelAllOrders(
+                agent_id=self.agent_id,
+                asset_id=market.asset_id,
+                day=market.current_day,
+                time=current_time,
+                request_id="hedge-replace",
+                root_order_ids=tuple(sorted({order.root_order_id for order in pending})),
+                reason="STRATEGY_REPLACED",
+            )
+        )
+        return True
 
     def _submit_hedge_adjustment(
         self, *, market: Security, desired: int, current_time: int
     ) -> None:
         """Reconcile target adjustment against open orders before quoting again."""
         pending = self._pending_hedge_orders(market, current_time)
-        pending_signed = sum(order.order_type * order.quantity for order in pending)
-        pending_gross = sum(order.quantity for order in pending)
-        # A reversal, over-sized order or opposite-side pair is stale. Replace
-        # it rather than entering an offsetting order and risking both fills.
-        if pending and (
-            desired == 0
-            or (desired > 0) != (pending_signed > 0)
-            or pending_gross != abs(pending_signed)
-            or abs(pending_signed) > abs(desired)
-        ):
-            self._cancel_pending_hedges(market, current_time=current_time)
-            pending_signed = 0
+        cancel, adjustment = self._hedge_reconciliation(desired, pending)
+        if cancel:
+            self._cancel_pending_hedges(market, current_time=current_time, pending=pending)
+            # Do not assume success or submit an opposing hedge in this tick.
+            return
 
-        adjustment = desired - pending_signed
         if adjustment == 0:
             return
         order = Order(
@@ -439,7 +683,9 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
         market.add_orders([order])
 
     def hedge(self, *, current_time: int) -> None:
-        """Hedge stocks directly and non-tradable indices via matching futures."""
+        """Standalone hedge adapter; managed decisions use the gateway."""
+        if TickContext.current() is not None:
+            raise RuntimeError("Managed OptionMMZOHAgent hedges must use MarketGateway")
         for index_id, underlying in self.underlying_markets.items():
             delta = float(self.greeks_agg[index_id]["delta"])
             if underlying.is_tradable:
@@ -464,7 +710,7 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
             if not active:
                 for future in matching:
                     if future.order_book is not None:
-                        self._cancel_pending_hedges(future)
+                        self._cancel_pending_hedges(future, current_time=current_time)
                 if abs(delta) > 0.5:
                     self.logger.warning(
                         f"No active future for index {underlying.short_name}; "
@@ -475,9 +721,14 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
             # Prefer the earliest expiration; other futures positions still
             # contribute to the total delta exposure, including across rolls.
             selected = min(active, key=lambda f: (int(f.expiration), f.asset_id))
+            waiting_for_roll = False
             for future in matching:
                 if future.asset_id != selected.asset_id and future.order_book is not None:
-                    self._cancel_pending_hedges(future)
+                    if self._cancel_pending_hedges(future, current_time=current_time):
+                        waiting_for_roll = True
+            if waiting_for_roll:
+                # Avoid simultaneously filling an old-series and new-series hedge.
+                continue
             futures_delta = sum(
                 self.futures_position.get(future.asset_id, 0) * float(future.multiplier)
                 for future in matching
@@ -491,6 +742,7 @@ class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
             )
 
     def sod(self):
+        self._rebalance_by_underlying = {}
         expired_options = [
             m_id for m_id, market in self.option_markets.items() if market.status == "expired"
         ]

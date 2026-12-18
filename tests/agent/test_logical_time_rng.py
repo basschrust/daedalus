@@ -9,16 +9,16 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from marketsim.agent.rng import (
+from marketsim.agent.helpers.rng import (
     choice,
     current_logical_time,
     logical_tick,
     normal,
     poisson,
     random_value,
-    run_agent_action,
 )
 from marketsim.utils.seed import LogicalTimeStreams, derive_seed, logical_event_index, philox_rng
+from tests.standalone_actions import StandaloneActions
 
 
 def owner(agent_id=17, seed=67):
@@ -160,12 +160,12 @@ def test_scope_reset_after_nested_call_or_exception():
 
 def test_dispatch_provides_exact_coordinates_and_does_not_consume_globals():
     actor = owner()
-    actor.take_action = lambda current_time: (current_time, current_logical_time(), bundle(actor))
     py_state = random.getstate()
     np_state = pickle.dumps(np.random.get_state())
     compatibility = pickle.dumps(actor.rng.bit_generator.state)
     snapshot = actor.rng_streams.snapshot()
-    assert run_agent_action(actor, day=3, tick=10) == (10, (3, 10), at(actor, 3, 10))
+    with logical_tick(day=3, tick=10):
+        assert (current_logical_time(), bundle(actor)) == ((3, 10), at(actor, 3, 10))
     assert current_logical_time() is None
     assert random.getstate() == py_state
     assert pickle.dumps(np.random.get_state()) == np_state
@@ -212,19 +212,41 @@ def test_invalid_event_keys_fail(purpose, asset, slot):
         owner().rng_streams.at(purpose, asset, day=0, tick=0, slot=slot)
 
 
-def test_simulator_dispatches_with_day_and_tick():
+def test_simulator_dispatches_with_day_and_tick(tmp_path):
     from marketsim.simulator.simulator import Simulator
 
     actor = owner()
     seen = []
-    actor.take_action = lambda current_time: seen.append((current_logical_time(), bundle(actor)))
+    actor.agent_id = 17
+    actor.position = {}
+    actor.futures_position = {}
+    actor.futures_value = {}
+    actor.cash = {}
+    actor.base_currency = "PLN"
+    actor.information_requirements = lambda: ()
+    actor.take_action = lambda **kwargs: seen.append((current_logical_time(), bundle(actor)))
     actor.sod = Mock()
+    actor.settle_eod = Mock()
+    actor.value_eod = Mock()
+    actor.persist_eod = Mock()
     actor.record_valuation = Mock()
-    sim = SimpleNamespace(agents={17: actor}, markets={}, logger=Mock(), day=0, current_time=99)
+    # Exercise the actual Simulator, including its read-only market_views property,
+    # without creating repositories, markets or configured agents.
+    sim = object.__new__(Simulator)
+    sim.agents = {17: actor}
+    sim.markets = {}
+    sim.logger = Mock()
+    sim.day = 0
+    sim.current_time = 99
+    sim.sim_time = 2
+    sim.output_dir = tmp_path
+    sim.risk_greeks = {}
+    sim.market_knowledge_by_asset = {}
     for day in (2, 3):
-        Simulator.sod(sim, day=day)
-        Simulator.step(sim)
-        Simulator.step(sim)
+        sim.sod(day=day)
+        sim.step()
+        sim.step()
+        sim.eod(day=day)
     assert [address for address, _ in seen] == [(2, 0), (2, 1), (3, 0), (3, 1)]
     assert [result for _, result in seen] == [at(actor, *address) for address, _ in seen]
 
@@ -284,7 +306,7 @@ def test_real_noise_agent_skipping_ticks_preserves_common_tick_orders(tmp_path, 
         agent.private_values.stream_seed = derive_seed(67, "agent_private_values", agent.agent_id)
         for tick in range(100):
             if tick not in skipped:
-                run_agent_action(agent, day=0, tick=tick)
+                StandaloneActions.at(agent, day=0, tick=tick)
         return orders
 
     skipped = set(range(0, 100, 3))

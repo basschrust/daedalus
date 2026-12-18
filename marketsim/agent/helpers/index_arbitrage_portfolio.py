@@ -1,52 +1,60 @@
 from __future__ import annotations
 
 from decimal import ROUND_HALF_UP, Decimal
+from typing import TYPE_CHECKING
 
-from marketsim.market.instruments.future import Future
+if TYPE_CHECKING:
+    from marketsim.market.instruments.future import Future
 
 
-def index_hedge_quantities(
-    future: Future,
-    contracts: int,
-) -> dict[int, int]:
-    """Whole-share stock hedge for a signed futures position.
+class FuturesHedgePortfolio:
+    """Replication math independent of the exchange and trading strategy."""
 
-    Positive contracts -> short stock basket.
-    Negative contracts -> long stock basket.
+    @staticmethod
+    def index_coefficients(index) -> tuple[tuple[int, Decimal], ...]:
+        """Trusted extraction of the index's valuation coefficients."""
+        components = index.components
+        weight_sum = sum(Decimal(str(c["weight"])) for c in components.values())
+        if weight_sum <= 0:
+            raise ValueError("Invalid index component weights")
+        result = []
+        for asset_id, component in components.items():
+            weight = Decimal(str(component["weight"]))
+            if index.base_index_level is None:
+                coefficient = weight
+            else:
+                base_price = Decimal(str(component["base_price"]))
+                if base_price <= 0:
+                    raise ValueError("Invalid component base price")
+                coefficient = index.base_index_level * weight / (base_price * weight_sum)
+            result.append((asset_id, Decimal(coefficient)))
+        return tuple(result)
 
-    Returns target stock positions, not orders.
-    """
-    index = future.underlying
-    components = index.components
+    @staticmethod
+    def quantities(
+        *, contracts: int, multiplier: Decimal, coefficients: tuple[tuple[int, Decimal], ...]
+    ) -> dict[int, int]:
+        """Signed whole-share targets for one futures position.
 
-    weight_sum = sum(Decimal(str(c["weight"])) for c in components.values())
+        Preserve the original rounding per contract series before netting
+        across maturities. A positive futures position needs a short basket.
+        """
+        if not multiplier.is_finite() or multiplier <= 0:
+            raise ValueError("Invalid futures multiplier")
+        return {
+            asset_id: int(
+                (-Decimal(contracts) * multiplier * coefficient).to_integral_value(
+                    rounding=ROUND_HALF_UP
+                )
+            )
+            for asset_id, coefficient in coefficients
+        }
 
-    if weight_sum <= 0:
-        raise ValueError("Invalid index component weights")
 
-    multiplier = Decimal(str(future.multiplier))
-
-    if multiplier <= 0:
-        raise ValueError("Invalid futures multiplier")
-
-    result = {}
-
-    for asset_id, component in components.items():
-        weight = Decimal(str(component["weight"]))
-
-        if index.base_index_level is None:
-            coefficient = weight
-        else:
-            base_price = Decimal(str(component["base_price"]))
-
-            if base_price <= 0:
-                raise ValueError("Invalid component base price")
-
-            coefficient = index.base_index_level * weight / (base_price * weight_sum)
-
-        # Opposite exposure to the futures position.
-        target = -Decimal(contracts) * multiplier * coefficient
-
-        result[asset_id] = int(target.to_integral_value(rounding=ROUND_HALF_UP))
-
-    return result
+def index_hedge_quantities(future: Future, contracts: int) -> dict[int, int]:
+    """Legacy exchange-object adapter; managed decisions use detached coefficients."""
+    return FuturesHedgePortfolio.quantities(
+        contracts=contracts,
+        multiplier=Decimal(str(future.multiplier)),
+        coefficients=FuturesHedgePortfolio.index_coefficients(future.underlying),
+    )

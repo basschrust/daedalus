@@ -172,21 +172,85 @@ def _ledger(stage: Path, price: float = 100.0):
         return tuple(item.sha256 for item in fingerprint_market_outcomes(conn))
 
 
+def _legacy_registry(root: Path, stage: Path) -> tuple[int, int]:
+    """Construct the pre-fingerprint schema with its original constraints.
+
+    Do not downgrade a modern schema with DROP COLUMN: DuckDB disallows
+    that operation on the parent table once the stage FK exists.
+    """
+    import duckdb
+
+    from marketsim.database.run_registry import master_path
+
+    with duckdb.connect(str(master_path(root))) as conn:
+        conn.execute("CREATE SEQUENCE simulation_run_id_seq START 1")
+        conn.execute("CREATE SEQUENCE simulation_stage_id_seq START 1")
+        conn.execute("""
+            CREATE TABLE simulation_runs (
+                run_id INTEGER PRIMARY KEY DEFAULT nextval('simulation_run_id_seq'),
+                run_directory VARCHAR NOT NULL UNIQUE,
+                dataset_id VARCHAR,
+                scenario_name VARCHAR NOT NULL,
+                config_sha256 VARCHAR,
+                historical_cutoff DATE,
+                started_at TIMESTAMPTZ,
+                finished_at TIMESTAMPTZ,
+                status VARCHAR NOT NULL CHECK (status IN ('running','paused','completed','failed')),
+                days_planned INTEGER,
+                days_completed INTEGER NOT NULL DEFAULT 0,
+                steps_per_day INTEGER,
+                steps_completed BIGINT NOT NULL DEFAULT 0,
+                assets_count INTEGER,
+                agents_count INTEGER,
+                elapsed_seconds DOUBLE,
+                seed BIGINT,
+                source_commit VARCHAR,
+                python_version VARCHAR,
+                duckdb_version VARCHAR
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE simulation_stages (
+                stage_id INTEGER PRIMARY KEY DEFAULT nextval('simulation_stage_id_seq'),
+                run_id INTEGER NOT NULL REFERENCES simulation_runs(run_id),
+                stage_directory VARCHAR NOT NULL UNIQUE,
+                from_day INTEGER NOT NULL DEFAULT 0,
+                through_day INTEGER NOT NULL DEFAULT 0,
+                status VARCHAR NOT NULL CHECK (status IN ('running','paused','completed','failed')),
+                started_at TIMESTAMPTZ,
+                finished_at TIMESTAMPTZ,
+                elapsed_seconds DOUBLE,
+                CHECK (through_day >= from_day)
+            )
+        """)
+        run_id = conn.execute(
+            """INSERT INTO simulation_runs
+                (run_directory, scenario_name, started_at, finished_at, status,
+                 days_planned, days_completed, steps_per_day, steps_completed, seed)
+                VALUES (?, 'unknown', ?, ?, 'completed', 2, 2, 5, 10, 67)
+                RETURNING run_id""",
+            [str(stage.resolve()), FINISH, FINISH],
+        ).fetchone()[0]
+        stage_id = conn.execute(
+            """INSERT INTO simulation_stages
+                (run_id, stage_directory, through_day, status, started_at, finished_at)
+                VALUES (?, ?, 2, 'completed', ?, ?) RETURNING stage_id""",
+            [run_id, str(stage.resolve()), FINISH, FINISH],
+        ).fetchone()[0]
+        for table in ("simulation_runs", "simulation_stages"):
+            columns = {row[1] for row in conn.execute(f"PRAGMA table_info('{table}')").fetchall()}
+            assert not columns.intersection({"ohlcv_sha256", "executions_sha256", "orders_sha256"})
+    return run_id, stage_id
+
+
 def test_registry_backfill_migrates_in_place_and_keeps_real_times(tmp_path):
     duckdb = pytest.importorskip("duckdb")
-    from marketsim.database.run_registry import master_path, observe_stage, repair_registry_metadata
+    from marketsim.database.run_registry import master_path, repair_registry_metadata
 
     stage = tmp_path / "output" / "run_0001"
     _scenario(stage)
     expected = _ledger(stage)
-    # Simulate the legacy broken registration. The second observation repairs it.
-    run_id, stage_id = observe_stage(
-        root=tmp_path, stage_dir=stage, status="completed", started_at=FINISH, finished_at=FINISH
-    )
-    with duckdb.connect(str(master_path(tmp_path))) as conn:
-        for table in ("simulation_stages", "simulation_runs"):
-            for column in ("ohlcv_sha256", "executions_sha256", "orders_sha256"):
-                conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+    run_id, stage_id = _legacy_registry(tmp_path, stage)
     _worker_timing(stage, dataset_id="wig20")
     assert repair_registry_metadata(tmp_path) == {"processed": 1, "errors": {}}
     assert repair_registry_metadata(tmp_path) == {"processed": 1, "errors": {}}
@@ -201,6 +265,18 @@ def test_registry_backfill_migrates_in_place_and_keeps_real_times(tmp_path):
             ohlcv_sha256, executions_sha256, orders_sha256 FROM simulation_stages""").fetchone()
             == (stage_id, START, FINISH, 123.0, *expected)
         )
+        assert conn.execute("SELECT run_id, stage_id FROM simulation_stages").fetchall() == [
+            (run_id, stage_id)
+        ]
+        assert conn.execute("SELECT COUNT(*) FROM simulation_runs").fetchone() == (1,)
+    # The migration must not weaken the original referential integrity.
+    with duckdb.connect(str(master_path(tmp_path))) as conn:
+        with pytest.raises(duckdb.ConstraintException):
+            conn.execute(
+                "INSERT INTO simulation_stages (run_id, stage_directory, status) "
+                "VALUES (?, ?, 'completed')",
+                [run_id + 1000, str(stage / "orphan")],
+            )
 
 
 def test_latest_stage_hashes_and_repeated_report(tmp_path):

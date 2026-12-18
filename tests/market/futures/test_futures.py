@@ -6,6 +6,7 @@ import pytest
 from marketsim.agent import NoiseAgent
 from marketsim.market.fourheap.constants import BUY
 from marketsim.market.price import Price
+from tests.standalone_actions import StandaloneActions
 
 
 @pytest.fixture
@@ -80,7 +81,7 @@ def act(agent, *, side=BUY, poisson=2, activity_draw=0.0):
             return_value=0.0,
         ),
     ):
-        agent.take_action(current_time=1)
+        StandaloneActions.run(agent, current_time=1)
 
 
 def submitted_order(market):

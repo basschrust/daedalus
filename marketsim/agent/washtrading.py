@@ -8,18 +8,33 @@ from typing import TYPE_CHECKING
 import numpy as np  # noqa: F401 - legacy test patch target
 
 from marketsim.agent.agent import Agent
-from marketsim.agent.rng import choice, poisson, random_value
+from marketsim.agent.helpers.rng import choice, poisson, random_value
 from marketsim.market import FXRateProvider, Price
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
+from marketsim.market.gateway.messages import OrderInstruction
+from marketsim.market.market_data.observation_requirements import (
+    ObservationChannel,
+    ObservationRequest,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from database.connectors.duckdb_storage import Repository
 
+    from marketsim.market.gateway.market_gateway import MarketGateway
+    from marketsim.market.market_data.market_view import MarketView
+    from marketsim.market.market_data.participant_view import ParticipantView
     from marketsim.market.security import Security
 
 
 class WashTradingAgent(Agent):
+    requires_pool_positions = True
+
+    def information_requirements(self) -> tuple[ObservationRequest, ...]:
+        return (ObservationRequest(ObservationChannel.SCENARIO_SIGNALS),)
+
     def __init__(
         self,
         *,
@@ -79,14 +94,39 @@ class WashTradingAgent(Agent):
     def get_id(self) -> int:
         return self.agent_id
 
-    def take_action(self, current_time: int):
+    def take_action(
+        self,
+        *,
+        market_views: Mapping[int, MarketView],
+        participant_view: ParticipantView,
+        gateway: MarketGateway,
+    ) -> None:
+        if (participant_view.agent_id, participant_view.day, participant_view.tick) != (
+            self.agent_id,
+            gateway.day,
+            gateway.tick,
+        ) or gateway.agent_id != self.agent_id:
+            raise RuntimeError("Decision observations belong to another actor or tick")
+        inputs = {entry.asset_id: entry for entry in participant_view.strategy_inputs}
+        views = {asset_id: market_views[asset_id] for asset_id in inputs}
+        self._decide(
+            current_time=gateway.tick,
+            day=gateway.day,
+            markets=views,
+            positions={p.asset_id: p.quantity for p in participant_view.positions},
+            inputs=inputs,
+            gateway=gateway,
+        )
+
+    def _decide(self, *, current_time, day, markets, positions, inputs=None, gateway=None) -> None:
+        order_class = Order if gateway is None else OrderInstruction
         # TODO: parameters per each market
         # period = self.manipulation_boundaries["manipulation_period"]
-        orders = []
         length = (
             self.manipulation_period_end - self.manipulation_period_start
         )  # let' make it kiss (keep it silly simple)
-        for asset_id, market in self.markets.items():
+        for asset_id, market in markets.items():
+            orders = []
             # TODO: they should not manipulate in the same day times every day :)
             if self.manipulation_period_start <= current_time <= self.manipulation_period_end:
                 # so act as designed
@@ -99,12 +139,21 @@ class WashTradingAgent(Agent):
                     # TODO: if the position is heavily unbalanced set more aggressive price, too
                     if current_time % 3 == 1:
                         # in odd time ticks calculate volume & price and make order of one side
-                        market.withdraw_all(agent_id=self.agent_id)  # cancel also only in odd ticks
+                        if gateway is None:
+                            market.withdraw_all(agent_id=self.agent_id)
+                        else:
+                            gateway.cancel_all(
+                                asset_id=asset_id,
+                                request_id="withdraw-old-quotes",
+                                resting_before_tick=current_time,
+                            )
 
                         if self.manipulation_type == "PULL_UP":
                             self.quantity = int(
-                                (self.q_max - abs(self.position[asset_id])) / (length * self.lam)
+                                (self.q_max - abs(positions[asset_id])) / (length * self.lam)
                             )
+                            if gateway is not None and self.quantity <= 0:
+                                continue
                             # TODO: check if this liquidity check gives the reached or exceeded volumes (what happens on boundaries)
                             self.price_to_reach = market.order_book.get_ask_at_volume(
                                 self.quantity / 4
@@ -115,18 +164,22 @@ class WashTradingAgent(Agent):
 
                             if self.manipulation_side == "BUY":
                                 if self.price_to_reach > 0 and self.quantity > 0:
-                                    order = Order(
+                                    order = order_class(
                                         order_id=self.next_order_id(),
                                         price=self.price_to_reach,
-                                        quantity=self.quantity,
+                                        quantity=int(self.quantity),
                                         agent_id=self.agent_id,
                                         asset_id=asset_id,
-                                        day=self.current_day,
+                                        day=day,
                                         time=current_time,
                                         order_type=1 if self.manipulation_side == "BUY" else -1,
                                     )
                                     orders.append(order)
-                                    market.add_orders(orders)
+                                    if gateway is None:
+                                        market.add_orders(orders)
+                                    else:
+                                        for instruction in orders:
+                                            gateway.submit(instruction)
                                     return
                             else:
                                 self.price_to_reach = max(
@@ -135,8 +188,10 @@ class WashTradingAgent(Agent):
 
                         elif self.manipulation_type == "PUSH_DOWN":
                             self.quantity = int(
-                                (self.q_max - abs(self.position[asset_id])) / (length * self.lam)
+                                (self.q_max - abs(positions[asset_id])) / (length * self.lam)
                             )
+                            if gateway is not None and self.quantity <= 0:
+                                continue
                             self.price_to_reach = market.order_book.get_bid_at_volume(
                                 self.quantity / 4
                             )
@@ -153,18 +208,22 @@ class WashTradingAgent(Agent):
                                 self.price_to_reach = self.price_to_reach + Price(0.01)
                             else:
                                 if self.price_to_reach > 0 and self.quantity > 0:
-                                    order = Order(
+                                    order = order_class(
                                         order_id=self.next_order_id(),
                                         price=self.price_to_reach,
-                                        quantity=self.quantity,
+                                        quantity=int(self.quantity),
                                         agent_id=self.agent_id,
                                         asset_id=asset_id,
-                                        day=self.current_day,
+                                        day=day,
                                         time=current_time,
                                         order_type=1 if self.manipulation_side == "BUY" else -1,
                                     )
                                     orders.append(order)
-                                    market.add_orders(orders)
+                                    if gateway is None:
+                                        market.add_orders(orders)
+                                    else:
+                                        for instruction in orders:
+                                            gateway.submit(instruction)
                                     return
 
                         else:
@@ -176,13 +235,13 @@ class WashTradingAgent(Agent):
                                 self.quantity = 0
                             else:
                                 if self.price_to_reach > 0 and self.quantity > 0:
-                                    order = Order(
+                                    order = order_class(
                                         order_id=self.next_order_id(),
                                         price=self.price_to_reach,
-                                        quantity=self.quantity,
+                                        quantity=int(self.quantity),
                                         agent_id=self.agent_id,
                                         asset_id=asset_id,
-                                        day=self.current_day,
+                                        day=day,
                                         time=current_time,
                                         order_type=1 if self.manipulation_side == "BUY" else -1,
                                     )
@@ -193,13 +252,13 @@ class WashTradingAgent(Agent):
                                 self.quantity = 0
                             else:
                                 if self.price_to_reach > 0 and self.quantity > 0:
-                                    order = Order(
+                                    order = order_class(
                                         order_id=self.next_order_id(),
                                         price=self.price_to_reach,
-                                        quantity=self.quantity,
+                                        quantity=int(self.quantity),
                                         agent_id=self.agent_id,
                                         asset_id=asset_id,
-                                        day=self.current_day,
+                                        day=day,
                                         time=current_time,
                                         order_type=1 if self.manipulation_side == "BUY" else -1,
                                     )
@@ -224,7 +283,7 @@ class WashTradingAgent(Agent):
                                 purpose="order_quantity",
                                 asset_id=asset_id,
                             )
-                            if abs(self.position[asset_id]) < self.q_max
+                            if abs(positions[asset_id]) < self.q_max
                             else 1
                         )
                     else:
@@ -234,12 +293,18 @@ class WashTradingAgent(Agent):
                         # till the end of the simulation, it should depend on the momentary liquidity
 
                         # taking into account the total position of the WT pool
-                        pool_position = self.wt_pool.get_position(asset_id=asset_id)
+                        pool_position = (
+                            inputs[asset_id].pool_position
+                            if gateway is not None
+                            else self.wt_pool.get_position(asset_id=asset_id)
+                        )
+                        if pool_position is None:
+                            raise RuntimeError("Missing authorized simulated pool position")
                         quantity = 0
                         if pool_position > 10:
                             if side == SELL:
                                 quantity = int(
-                                    (self.q_max - abs(self.position[asset_id]))
+                                    (self.q_max - abs(positions[asset_id]))
                                     * (
                                         0.5
                                         + 0.5
@@ -252,7 +317,7 @@ class WashTradingAgent(Agent):
                         if pool_position < 10:
                             if side == BUY:
                                 quantity = int(
-                                    (self.q_max - abs(self.position[asset_id]))
+                                    (self.q_max - abs(positions[asset_id]))
                                     * (
                                         0.5
                                         + 0.5
@@ -272,18 +337,22 @@ class WashTradingAgent(Agent):
                     )
 
                     if price > 0 and quantity > 0:
-                        order = Order(
+                        order = order_class(
                             order_id=self.next_order_id(),
                             price=price,
-                            quantity=quantity,
+                            quantity=int(quantity),
                             agent_id=self.agent_id,
                             asset_id=asset_id,
-                            day=self.current_day,
+                            day=day,
                             time=current_time,
-                            order_type=side,
+                            order_type=int(side),
                         )
                         orders.append(order)
-            market.add_orders(orders)
+            if gateway is None:
+                market.add_orders(orders)
+            else:
+                for instruction in orders:
+                    gateway.submit(instruction)
 
     def __str__(self):
         return f"WT_{self.pool_id}_{self.agent_id}"

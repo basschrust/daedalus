@@ -6,10 +6,6 @@ Price rounding remains unchanged in this reference-data-only stage.
 from decimal import ROUND_HALF_UP, Decimal
 
 
-def D(value):
-    return Decimal(str(value))
-
-
 class Price(Decimal):
     TICK_SIZE = Decimal("0.01")  # TODO: make it configurable on Market level
 

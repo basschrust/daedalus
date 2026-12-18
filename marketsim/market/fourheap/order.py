@@ -135,10 +135,10 @@ class Order:
         self.update_quantity_filled(self.quantity - transact_quantity)
         return new_order
 
-    def __eq__(self, other: Order | None) -> bool:
-        if other is None:
-            return False
-        return self.order_id == other.order_id
+    def __eq__(self, other: object) -> bool:
+        # Mixed exchange batches contain control commands as well as orders.
+        # Preserve identity-based equality for legacy order-like objects.
+        return self.order_id == getattr(other, "order_id", None)
 
     def __gt__(self, other: Order) -> bool:
         if self.order_type == -1 and other.order_type == -1:

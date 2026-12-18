@@ -343,6 +343,7 @@ def _execute_member(*, root: Path, member: dict, python: str) -> tuple[str, int]
         previous.get("elapsed_seconds") if member.get("_resume_from_checkpoint") else 0.0
     )
     process_started = time.monotonic()
+    io_stage = "initial worker timing"
     try:
         # Persist the first launch boundary even if the worker is killed. A
         # killed attempt has unknown duration, not a fabricated zero duration.
@@ -357,6 +358,7 @@ def _execute_member(*, root: Path, member: dict, python: str) -> tuple[str, int]
                 "exit_code": None,
             },
         )
+        io_stage = "worker execution"
         with log_path.open(
             "a" if member.get("_resume_from_checkpoint") else "w", encoding="utf-8"
         ) as log:
@@ -393,6 +395,7 @@ def _execute_member(*, root: Path, member: dict, python: str) -> tuple[str, int]
                         check=False,
                     )
                     code = result.returncode
+        io_stage = "final worker timing"
         wall_seconds = round(time.monotonic() - process_started, 6)
         _write_json(
             timing_path,
@@ -411,7 +414,9 @@ def _execute_member(*, root: Path, member: dict, python: str) -> tuple[str, int]
         )
         return member["member"], code
     except OSError as exc:
-        log_path.write_text(f"Worker could not start: {exc}\n", encoding="utf-8")
+        # Preserve any child output already written, including successful EODs.
+        with log_path.open("a", encoding="utf-8") as log:
+            log.write(f"\nWorker I/O failed during {io_stage}: {exc!r}\n")
         return member["member"], 127
 
 
@@ -605,7 +610,11 @@ def _write_timing_summary(output: Path, members: list[dict]) -> None:
         cp_time = sum(float(r["checkpoint_seconds"]) for r in checkpoints)
         worker_timing_file = Path(member["run_dir"]) / "worker_timing.json"
         worker_timing = None
-        if worker_timing_file.is_file():
+        # A running worker owns this file and atomically replaces it on exit.
+        # On Windows, opening the destination in the parent can make os.replace
+        # fail with a sharing violation in the worker. Final wall time is only
+        # meaningful after the worker's future has been collected anyway.
+        if member["status"] in {"completed", "failed"} and worker_timing_file.is_file():
             try:
                 worker_timing = json.loads(worker_timing_file.read_text(encoding="utf-8")).get(
                     "wall_seconds"

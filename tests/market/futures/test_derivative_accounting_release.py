@@ -3,43 +3,54 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from marketsim.agent.agent import Agent
 from marketsim.market.instruments.future import Future
 from marketsim.market.instruments.security import Security
+from marketsim.portfolio.account import Portfolio, PortfolioMark
+from marketsim.utils.session_phases import SessionController, SessionPhase
 
 
-class CashLedger:
-    """Minimal position/cash ledger invoking the production Agent methods."""
-
-    update_futures_position = Agent.update_futures_position
-    settle_futures_mtm = Agent.settle_futures_mtm
+class CashLedger(Portfolio):
+    """Use production accounting with detached inputs instead of unbound Agent methods."""
 
     def __init__(self):
-        self.futures_position = {7: 0}
-        self.futures_value = {
-            7: {
-                "avg_initial_price": Decimal("0"),
-                "settlement_price": Decimal("0"),
-                "collateral": Decimal("0"),
-                "unsettled_pnl": Decimal("0"),
-            }
-        }
-        self.futures_value_history = {}
+        super().__init__(agent_id=1, instrument_classes={7: "future"})
         self.current_time = 1
-        self.cash_balance = Decimal("100000")
+        self.cash["PLN"] = Decimal("100000")
         self.markets = {}
 
-    def credit_cash(self, *, currency, amount):
-        assert currency == "PLN"
-        self.cash_balance += Decimal(str(amount))
+    @property
+    def cash_balance(self):
+        return self.cash["PLN"]
 
-    def debit_cash(self, *, currency, amount):
-        assert currency == "PLN"
-        self.cash_balance -= Decimal(str(amount))
+    def update_futures_position(self, *, quantity, contract):
+        self.apply_futures_fill(
+            asset_id=contract.asset_id,
+            quantity=quantity,
+            execution_price=contract.last_traded_price,
+            multiplier=Decimal(contract.multiplier),
+            rate=contract.margin_rate,
+            currency=contract.currency,
+        )
+
+    def settle_futures_mtm(self):
+        super().settle_futures_mtm(
+            marks={
+                asset_id: PortfolioMark(
+                    asset_id=asset_id,
+                    instrument_class="future",
+                    currency=contract.currency,
+                    price=contract.last_traded_price,
+                    multiplier=Decimal(contract.multiplier),
+                )
+                for asset_id, contract in self.markets.items()
+            }
+        )
 
 
 def future(*, price):
@@ -98,6 +109,8 @@ def test_futures_full_close_releases_margin_and_keeps_realized_profit():
 def test_futures_candle_volume_recorded_once_for_two_counterparties():
     class Market:
         record_trade = Future.record_trade
+        record_market_execution = Future.record_market_execution
+        asset_id = 7
 
         def __init__(self):
             self.logger = SimpleNamespace(info=lambda *a, **k: None)
@@ -115,6 +128,7 @@ def test_futures_candle_volume_recorded_once_for_two_counterparties():
         market.record_trade(
             SimpleNamespace(
                 price=Decimal("120"),
+                time=1,
                 order=SimpleNamespace(agent_id=agent_id, order_type=side, quantity=7),
             )
         )
@@ -183,36 +197,30 @@ def test_unbalanced_open_interest_fails_loudly():
         Security.derivative_open_interest_row(market, day=1)
 
 
-def test_new_market_initializes_submitted_orders_before_sod():
-    """Option market makers can submit orders before the market's first SoD."""
-    import ast
-    from pathlib import Path
+@pytest.mark.parametrize("managed", [False, True])
+def test_new_market_initializes_submitted_orders_before_sod(tmp_path: Path, managed: bool) -> None:
+    """The ledger exists before first SoD and is fresh for each session."""
+    market = Security(name="TEST", repository=Mock(), output_dir=tmp_path)
+    assert market.submitted_orders == []
 
-    source = (
-        Path(__file__).resolve().parents[3] / "marketsim/market/instruments/security.py"
-    ).read_text()
-    tree = ast.parse(source)
-    market = next(
-        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Security"
-    )
-    constructor = next(
-        node
-        for node in market.body
-        if isinstance(node, ast.FunctionDef) and node.name == "__init__"
-    )
-    daily = next(
-        node for node in market.body if isinstance(node, ast.FunctionDef) and node.name == "sod"
-    )
+    for day in range(2):
+        previous_orders = market.submitted_orders
+        previous_orders.append({"day": day, "order_id": 71})
+        market.current_day = day
+        market.eod_status = "closed"
+        if managed:
+            controller = SessionController(day=day, opening=True)
+            for phase in SessionController.SOD:
+                with controller.phase(phase):
+                    if phase is SessionPhase.INSTRUMENT_INITIALIZATION:
+                        market.initialize_session()
+                    elif phase is SessionPhase.REFERENCE_DATA:
+                        market.prepare_session_reference_data()
+            assert controller.completed
+        else:
+            market.sod()
 
-    def assignments(fn):
-        return [
-            node
-            for node in ast.walk(fn)
-            if isinstance(node, ast.Assign)
-            and any(
-                isinstance(t, ast.Attribute) and t.attr == "submitted_orders" for t in node.targets
-            )
-        ]
-
-    assert assignments(constructor), "submitted_orders must be available before first SoD"
-    assert assignments(daily), "submitted_orders must reset at start of each trading day"
+        assert market.eod_status == "open"
+        assert market.submitted_orders == []
+        assert market.submitted_orders is not previous_orders
+        assert previous_orders == [{"day": day, "order_id": 71}]

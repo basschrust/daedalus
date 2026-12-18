@@ -8,8 +8,9 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from marketsim.agent.rng import choice, normal, poisson, random_value
+from marketsim.agent.helpers.rng import choice, normal, poisson, random_value
 from marketsim.utils.seed import PurposeStreams, derive_seed, philox_rng
+from tests.standalone_actions import StandaloneActions
 
 
 def owner(agent_id=17, seed=67):
@@ -202,7 +203,7 @@ def test_real_noise_agent_extra_asset_keeps_original_asset_draws(monkeypatch, tm
         agent.rng_streams = owner(agent.agent_id).rng_streams
         agent.private_values.stream_seed = derive_seed(67, "agent_private_values", agent.agent_id)
         for tick in range(100):
-            agent.take_action(tick)
+            StandaloneActions.run(agent, tick)
         return orders[0], tuple(state for state in agent.rng_streams.snapshot()[1] if state[1] == 0)
 
     baseline = scenario([0])

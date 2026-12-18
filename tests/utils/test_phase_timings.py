@@ -1,0 +1,118 @@
+import csv
+import pickle
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from marketsim.utils.phase_timings import PhaseTimings
+
+
+def test_nested_timings_distinguish_inclusive_and_exclusive(monkeypatch):
+    clock = iter([0, 10, 30, 50, 90, 100])
+    monkeypatch.setattr("marketsim.utils.phase_timings.perf_counter_ns", lambda: next(clock))
+    cpu_clock = iter([0, 3, 9, 11, 16, 20])
+    monkeypatch.setattr("marketsim.utils.phase_timings.process_time_ns", lambda: next(cpu_clock))
+    profiler = PhaseTimings(enabled=True)
+    profiler.begin_day(0)
+    with profiler.measure("tick.total"):
+        with profiler.measure("decision"):
+            pass
+        with profiler.measure("decision"):
+            pass
+    stats = {row["stage"]: row for row in profiler.rows()}
+    assert stats["tick.total"]["inclusive_seconds"] == "0.000000100"
+    assert stats["tick.total"]["exclusive_seconds"] == "0.000000040"
+    assert stats["decision"]["calls"] == 2
+    assert stats["decision"]["inclusive_seconds"] == "0.000000060"
+    assert stats["decision"]["max_ms"] == "0.000040"
+    assert stats["tick.total"]["cpu_inclusive_seconds"] == "0.000000020"
+    assert stats["tick.total"]["cpu_exclusive_seconds"] == "0.000000009"
+
+
+def test_disabled_mode_neither_reads_clock_nor_writes(monkeypatch, tmp_path):
+    clock = Mock(side_effect=AssertionError("disabled timing read clock"))
+    monkeypatch.setattr("marketsim.utils.phase_timings.perf_counter_ns", clock)
+    monkeypatch.setattr("marketsim.utils.phase_timings.process_time_ns", clock)
+    profiler = PhaseTimings()
+    profiler.begin_day(0)
+    with profiler.measure("decision"):
+        pass
+    profiler.flush(tmp_path)
+    assert profiler.rows() == []
+    assert not list(tmp_path.iterdir())
+    clock.assert_not_called()
+
+
+def test_flush_preserves_previous_days_and_replaces_replayed_day(tmp_path):
+    profiler = PhaseTimings(enabled=True)
+    for day, stage in [(0, "old"), (1, "seal"), (0, "new"), (-1, "finalization.base")]:
+        profiler.begin_day(day)
+        with profiler.measure(stage):
+            pass
+        profiler.flush(tmp_path)
+    with (tmp_path / profiler.FILENAME).open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+    assert [(row["day"], row["stage"]) for row in rows] == [
+        ("0", "new"),
+        ("1", "seal"),
+        ("-1", "finalization.base"),
+    ]
+    assert not (tmp_path / "phase_timings.csv.tmp").exists()
+
+
+def test_exception_unwinds_timing_stack_and_checkpoint_is_serializable():
+    profiler = PhaseTimings(enabled=True)
+    profiler.begin_day(7)
+    with pytest.raises(RuntimeError, match="test failure"), profiler.measure("tick.total"):
+        with profiler.measure("decision"):
+            raise RuntimeError("test failure")
+    restored = pickle.loads(pickle.dumps(profiler))
+    assert restored.rows() == profiler.rows()
+    restored.begin_day(8)
+    assert restored.rows() == []
+
+
+def test_env_switch_is_simulator_local_and_refreshes_at_session_boundary(monkeypatch):
+    monkeypatch.delenv(PhaseTimings.ENV_VAR, raising=False)
+    first, second = SimpleNamespace(), SimpleNamespace()
+    assert not PhaseTimings.for_simulator(first).enabled
+    monkeypatch.setenv(PhaseTimings.ENV_VAR, "true")
+    assert PhaseTimings.for_simulator(second).enabled
+    assert not PhaseTimings.for_simulator(first).enabled
+    assert PhaseTimings.for_simulator(first, refresh=True).enabled
+    assert first._phase_timings is not second._phase_timings
+    monkeypatch.setenv(PhaseTimings.ENV_VAR, "typo")
+    with pytest.raises(ValueError, match=PhaseTimings.ENV_VAR):
+        PhaseTimings.for_simulator(first, refresh=True)
+
+
+def test_locked_diagnostics_report_does_not_abort_simulation(monkeypatch, tmp_path):
+    profiler = PhaseTimings(enabled=True)
+    profiler.begin_day(0)
+    with profiler.measure("tick.total"):
+        pass
+    simulator = SimpleNamespace(output_dir=tmp_path, logger=Mock())
+    monkeypatch.setattr(
+        "marketsim.utils.phase_timings.os.replace", Mock(side_effect=PermissionError("locked"))
+    )
+    profiler.persist(simulator)
+    simulator.logger.warning.assert_called_once()
+    assert not list(tmp_path.iterdir())
+
+
+def test_legacy_csv_preserves_unknown_cpu_time(tmp_path):
+    profiler = PhaseTimings(enabled=True)
+    path = tmp_path / profiler.FILENAME
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=profiler.LEGACY_COLUMNS)
+        writer.writeheader()
+        writer.writerow(dict.fromkeys(profiler.LEGACY_COLUMNS, "0") | {"stage": "old"})
+    profiler.begin_day(1)
+    with profiler.measure("new"):
+        pass
+    profiler.flush(tmp_path)
+    with path.open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+    assert rows[0]["cpu_inclusive_seconds"] == ""
+    assert float(rows[1]["cpu_inclusive_seconds"]) >= 0

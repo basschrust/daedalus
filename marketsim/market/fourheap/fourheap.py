@@ -12,6 +12,7 @@ from marketsim.market.fourheap.order_queue import OrderQueue
 from marketsim.market.price import Price
 from marketsim.utils.distributed_ids import MarketChildIds
 from marketsim.utils.id_generator import id_generator
+from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
     from marketsim.market.fourheap import MatchedOrder, Order
@@ -77,6 +78,7 @@ class FourHeap:
             )
 
     def handle_new_order(self, order: Order) -> None:
+        TickContext.require(TickPhase.EXECUTION, asset_id=self.market_id)
         self.logger.debug("handle_new_order order_id={}", order.order_id)
 
         orders_matched = (
@@ -151,6 +153,7 @@ class FourHeap:
             order = remaining_order
 
     def handle_replace(self, order: Order) -> None:
+        TickContext.require(TickPhase.EXECUTION, asset_id=self.market_id)
         raise  # is it ever used in coninuous mode? yes, but no after the fix on L55 above on 29.7.2026
         # now developing this for the opening/closing phase
         self.logger.info(f"handle_replace {order}")
@@ -177,6 +180,7 @@ class FourHeap:
                 self.insert(new_order)
 
     def insert(self, order: Order, trading_phase: str = "continuous") -> None:
+        TickContext.require(TickPhase.EXECUTION, asset_id=self.market_id)
         # very important method in continuous market - determines the price in CDA (Cont.Double Auction)
         if self.market_id is not None:
             assert order.asset_id == self.market_id, (
@@ -237,6 +241,9 @@ class FourHeap:
     def remove(
         self, order_id: int, *, reason: str = "AGENT_WITHDRAWAL", tick: int | None = None
     ) -> None:
+        TickContext.require(
+            TickPhase.PREPARATION, TickPhase.EXECUTION, asset_id=self.market_id, tick=tick
+        )
         if self.buy_unmatched.contains(order_id):
             order = self.buy_unmatched.order_dict[order_id]
             self.buy_unmatched.remove(order_id)
@@ -285,6 +292,7 @@ class FourHeap:
                     b_quantity = b.quantity
 
     def withdraw_all(self, agent_id: int) -> None:
+        TickContext.require(TickPhase.EXECUTION, asset_id=self.market_id)
         # Check if agent has any orders before trying to remove them
         if agent_id in self.agent_id_map and self.agent_id_map[agent_id]:
             for order_id in self.agent_id_map[agent_id]:
@@ -294,6 +302,7 @@ class FourHeap:
     def market_clear(
         self, current_time: int, trading_phase: str = "continuous"
     ) -> list[MatchedOrder]:
+        TickContext.require(TickPhase.EXECUTION, asset_id=self.market_id, tick=current_time)
         # AK TODO: rename to "match_orders"?
         if trading_phase == "continuous":
             # in this mode the orders arrive one by one and are cleared. So when handling this queue of matched orders
@@ -396,6 +405,7 @@ class FourHeap:
         raise ValueError(f"Invalid volume for bid: {volume}")
 
     def update_midprice(self, current_time: int, lookback=14) -> None:
+        TickContext.require(TickPhase.EXECUTION, asset_id=self.market_id, tick=current_time)
         best_ask = self.get_best_ask()
         best_bid = self.get_best_bid()
 
@@ -420,6 +430,7 @@ class FourHeap:
         return s
 
     def cancel_outdated_orders(self, current_time: int) -> None:
+        TickContext.require(TickPhase.PREPARATION, asset_id=self.market_id, tick=current_time)
         # removes orders which are not yet matched and their allowed time for matching has passed
         # TODO: check for performance as this might be heavy. Well, better than expected :D
         sell_to_remove = []

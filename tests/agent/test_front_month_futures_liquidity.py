@@ -8,12 +8,12 @@ import pytest
 
 from marketsim.agent.noise_agent import (
     _FUTURES_PARTICIPATION_FACTOR,
-    NoiseAgent,
     _futures_liquidity_tier,
 )
 from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY
 from marketsim.utils.distributed_ids import OwnedOrderIds
+from tests.standalone_actions import StandaloneActions
 
 
 def _future(asset_id, expiration):
@@ -94,7 +94,7 @@ def _act(agent, *, first_draw=0.0, taking_draw=0.0, quantity=1):
         patch("marketsim.agent.noise_agent.np.random.poisson", return_value=quantity) as draw,
         patch("marketsim.agent.noise_agent.np.random.normal", return_value=0),
     ):
-        NoiseAgent.take_action(agent, current_time=1)
+        StandaloneActions.noise_agent(agent, current_time=1)
     return draw
 
 

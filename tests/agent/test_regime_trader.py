@@ -4,6 +4,7 @@ import pytest
 
 from marketsim.agent.regime_trader import RegimeTraderAgent
 from marketsim.market.fourheap.constants import BUY, SELL
+from tests.standalone_actions import StandaloneActions
 
 
 def make_agent(**config):
@@ -23,7 +24,7 @@ def test_bull_crosses_ask():
     agent, market = make_agent(
         lam=1, bullish_probability=1, bearish_probability=0, regime_switch_probability=0
     )
-    agent.take_action(0)
+    StandaloneActions.run(agent, 0)
     order = market.add_orders.call_args.args[0][0]
     assert order.order_type == BUY
     assert float(order.price) >= 100.1
@@ -34,7 +35,7 @@ def test_bear_crosses_bid():
     agent, market = make_agent(
         lam=1, bullish_probability=0, bearish_probability=1, regime_switch_probability=0
     )
-    agent.take_action(0)
+    StandaloneActions.run(agent, 0)
     order = market.add_orders.call_args.args[0][0]
     assert order.order_type == SELL
     assert float(order.price) <= 99.9
@@ -42,14 +43,14 @@ def test_bear_crosses_bid():
 
 def test_neutral_submits_nothing():
     agent, market = make_agent(lam=1, bullish_probability=0, bearish_probability=0)
-    agent.take_action(0)
+    StandaloneActions.run(agent, 0)
     market.add_orders.assert_not_called()
 
 
 def test_missing_liquidity_submits_nothing():
     agent, market = make_agent(lam=1, bullish_probability=1, bearish_probability=0)
     market.order_book.get_best_ask.return_value = None
-    agent.take_action(0)
+    StandaloneActions.run(agent, 0)
     market.add_orders.assert_not_called()
 
 
@@ -64,8 +65,8 @@ def test_shared_sentiment_updates_once_per_tick():
         patch.object(agent1, "_draw_regime", return_value=BUY) as draw1,
         patch.object(agent2, "_draw_regime", return_value=SELL) as draw2,
     ):
-        agent1.take_action(0)
-        agent2.take_action(0)
+        StandaloneActions.run(agent1, 0)
+        StandaloneActions.run(agent2, 0)
     assert market.regime_sentiment["regime"] == BUY
     assert draw1.call_count == 2  # initial draw and forced switch
     draw2.assert_not_called()
@@ -96,6 +97,6 @@ def test_empty_order_book_does_not_create_orders(bullish, bearish, quote):
     else:
         market.order_book.get_best_bid.return_value = quote
 
-    agent.take_action(current_time=0)
+    StandaloneActions.run(agent, current_time=0)
 
     market.add_orders.assert_not_called()

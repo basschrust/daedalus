@@ -10,6 +10,7 @@ from marketsim.market.instruments.index import Index
 from marketsim.market.instruments.security import Security
 from marketsim.market.price import Price
 from marketsim.plot.candle import plot_candlestick_derivative
+from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
     from marketsim.database.connectors.duckdb_storage import Repository
@@ -61,16 +62,19 @@ class Future(Security):
         self.repository.save_future(self)
 
     def record_trade(self, matched_order: MatchedOrder) -> None:
+        """Standalone combined recording, retaining the existing futures API."""
+        if TickContext.current() is not None:
+            raise RuntimeError("Managed trades must use detached settlement batches")
+        self.record_market_execution(matched_order=matched_order)
+        self.agents[matched_order.order.agent_id].record_futures_trade(matched_order=matched_order)
+
+    def record_market_execution(self, matched_order: MatchedOrder) -> None:
+        TickContext.require(TickPhase.EXECUTION, asset_id=self.asset_id, tick=matched_order.time)
         self.logger.info(f"Recording trade on futures {matched_order}")
         self.last_traded_price = matched_order.price
         # Matching emits a fill for each counterparty; volume is one-sided.
         if matched_order.order.order_type == 1:
             self.record_volume_and_price(matched_order=matched_order)
-
-        agent_id = matched_order.order.agent_id
-        self.agents[agent_id].record_futures_trade(
-            matched_order=matched_order,
-        )
 
     def fill_theoretical_value(self, *, valuation_day: int | None = None):
         # Preserve the intraday mark of the underlying index when available.
@@ -99,33 +103,39 @@ class Future(Security):
             df=df_candlestick, output_file=candlestick_filename, title=self.name
         )
 
-    def sod(self):
-        if self.status == "active":
-            super().sod()
+    def sod(self) -> None:
+        super().sod()
+        self.prepare_session_reference_data()
 
-            if self.eod_status == "open":
-                theoretical_price = self.calculate_theoretical_value()
-                self.traded_prices = {
-                    0: {
-                        "open": Price(theoretical_price),
-                        "low": Price(theoretical_price),
-                        "high": Price(theoretical_price),
-                        "close": Price(theoretical_price),
-                        "theoretical": Price(theoretical_price),
-                        "volume": 0,
-                    }
+    def prepare_session_reference_data(self) -> None:
+        super().prepare_session_reference_data()
+        if self.status == "active" and self.eod_status == "open":
+            theoretical_price = self.calculate_theoretical_value()
+            self.traded_prices = {
+                0: {
+                    "open": Price(theoretical_price),
+                    "low": Price(theoretical_price),
+                    "high": Price(theoretical_price),
+                    "close": Price(theoretical_price),
+                    "theoretical": Price(theoretical_price),
+                    "volume": 0,
                 }
+            }
 
-                self.logger.info(f"Futures SoD completed for day: {self.current_day}")
+            self.logger.info(f"Futures SoD completed for day: {self.current_day}")
 
-    def eod(self):
+    def settle_session_contract(self) -> None:
+        super().settle_session_contract()
+        if self.eod_status == "closing":
+            self.exercise()
+
+    def persist_eod(self) -> None:
         if self.eod_status == "closed":
             return
-        elif self.eod_status == "open":
-            self.exercise()
-            super().eod()
+        if self.eod_status == "closing":
+            super().persist_eod()
 
-            # Security.eod advances current_day before this method returns.
+            # Base persistence advances current_day before this method returns.
             # Persist marks at the session just closed, not tomorrow's tenor.
             self.fill_theoretical_value(valuation_day=self.current_day - 1)
             self.traded_prices_df = (
@@ -169,6 +179,8 @@ class Future(Security):
                 self.cleanup()
 
             self.logger.info(f"Future {self} EoD completed for day: {self.current_day - 1}")
+        else:
+            raise RuntimeError(f"Cannot persist market in state {self.eod_status}")
 
     def exercise(self):
         self.logger.info(f"Checking Future Expiration: {self.name}")

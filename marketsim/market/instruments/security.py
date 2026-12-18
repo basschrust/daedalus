@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import math
 from abc import ABC
+from bisect import bisect_left
 from collections import defaultdict
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 from itertools import accumulate
@@ -14,6 +16,14 @@ import pandas as pd
 from marketsim.loggers.basic import setup_market_logger
 from marketsim.market.fourheap import FourHeap
 from marketsim.market.fourheap.event_queue import EventQueue
+from marketsim.market.fourheap.exchange_events import (
+    COMMAND_TYPES,
+    CancelAllOrders,
+    Command,
+    CommandResult,
+    OwnOrderObservation,
+    apply_command,
+)
 from marketsim.market.historical_volume import historical_volume
 from marketsim.market.price import Price
 from marketsim.plot.candle import plot_candlestick
@@ -23,13 +33,28 @@ from marketsim.plot.simple_plot import (
     plot_order_book,
     plot_volume_transfers,
 )
+from marketsim.settlement.execution import ExecutionLeg, SettlementBatch, SettlementTerms
 from marketsim.utils.id_generator import id_generator
+from marketsim.utils.session_phases import SessionContext, SessionPhase
+from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
     from marketsim.agent import Agent
     from marketsim.database.connectors.duckdb_storage import Repository
     from marketsim.market import Index
     from marketsim.market.fourheap import MatchedOrder, Order
+
+
+@dataclass(frozen=True, slots=True)
+class PublicOrderArrival:
+    """Detached initial price/size of an order that actually reached the LOB."""
+
+    order_id: int
+    agent_id: int
+    order_type: int
+    price: Price
+    quantity: int
+    time: int
 
 
 class Security(ABC):
@@ -78,13 +103,14 @@ class Security(ABC):
         # self.fundamental = fundamental
 
         self.order_book = self._create_order_book()
-        self.event_queue = EventQueue()
+        self.event_queue = EventQueue(asset_id=self.asset_id)
         # A market may receive orders before the first SoD (e.g. isolated
         # option market maker actions). SoD resets this daily ledger.
         self.submitted_orders = []
         self._submitted_order_records = {}
         self._executions = []
         self._order_arrivals = []
+        self._exchange_command_results: list[CommandResult] = []
         self._exchange_event_seq = 0
         self._arrival_seq = 0
         self._execution_seq = 0
@@ -196,10 +222,114 @@ class Security(ABC):
     def get_final_fundamental(self) -> float:
         return self.fundamental.get_final_fundamental()
 
-    def withdraw_all(self, agent_id: int) -> None:
-        self.order_book.withdraw_all(agent_id=agent_id)
+    def withdraw_all(self, agent_id: int, *, current_time: int | None = None) -> None:
+        """Request withdrawal of old quotes; never mutate the LOB in a decision.
+
+        The arrival-time cutoff identifies orders resting before this tick.
+        Split remainders retain the original arrival tick. New same-tick quotes
+        therefore survive even if their submission precedes this withdrawal.
+        The production dispatcher supplies the logical clock; standalone callers
+        can pass the tick explicitly. The scope is not a cancellation-first rule.
+        """
+        TickContext.require_owner(agent_id, tick=current_time)
+        if self.status != "active" or not self.is_tradable:
+            return
+        from marketsim.agent.helpers.rng import current_logical_time
+
+        address = current_logical_time()
+        if address is not None:
+            day, tick = address
+            if day != self.current_day or (current_time is not None and current_time != tick):
+                raise ValueError("Withdrawal does not match the current logical tick")
+            current_time = tick
+        if current_time is None:
+            raise RuntimeError("Withdrawal requires logical dispatch or explicit current_time")
+        self.submit_command(
+            CancelAllOrders(
+                agent_id=agent_id,
+                asset_id=self.asset_id,
+                day=self.current_day,
+                time=current_time,
+                request_id="withdraw-old-quotes",
+                resting_before_tick=current_time,
+            )
+        )
+
+    def own_open_orders(
+        self, *, agent_id: int, current_time: int
+    ) -> tuple[OwnOrderObservation, ...]:
+        """Owner-scoped snapshot of resting and not-yet-arrived orders.
+
+        This observation API never exposes queue or LOB objects. Managed
+        decisions are authenticated against the simulator's acting-agent scope.
+        """
+        TickContext.require_owner(agent_id, tick=current_time)
+        if self.status != "active" or not self.is_tradable:
+            return ()
+        pending = {
+            order.order_id: order
+            for order in self.event_queue.own_pending_orders(
+                agent_id=agent_id, current_time=current_time
+            )
+        }
+        if self.order_book is not None:
+            for queue in (self.order_book.buy_unmatched, self.order_book.sell_unmatched):
+                for order in queue.order_dict.values():
+                    if (
+                        order.agent_id == agent_id
+                        and order.quantity > 0
+                        and (order.valid_until is None or order.valid_until >= current_time)
+                    ):
+                        pending[order.order_id] = OwnOrderObservation.from_order(
+                            order, awaiting_arrival=False
+                        )
+        return tuple(pending[order_id] for order_id in sorted(pending))
+
+    @property
+    def submitted_orders(self) -> list[dict]:
+        """Private submission audit; not a public order-arrival history."""
+        if TickContext.current() is not None:
+            raise RuntimeError("Submission audit is private during a managed tick")
+        return self.__dict__["submitted_orders"]
+
+    @submitted_orders.setter
+    def submitted_orders(self, value: list[dict]) -> None:
+        if TickContext.current() is not None:
+            raise RuntimeError("Submission audit is private during a managed tick")
+        # Preserve the legacy checkpoint field name.
+        self.__dict__["submitted_orders"] = value
+
+    def public_order_arrivals(
+        self, *, start_tick: int, before_tick: int
+    ) -> tuple[PublicOrderArrival, ...]:
+        """Read only orders that arrived in completed ticks, never queued orders.
+
+        The arrival audit is ordered by (tick, exchange sequence). Reuse it and
+        immutable submission data rather than storing another daily order tape.
+        """
+        context = TickContext.require(TickPhase.DECISION)
+        if start_tick < 0 or before_tick < start_tick:
+            raise ValueError("Invalid public arrival range")
+        if context is not None and before_tick > context.tick:
+            raise RuntimeError("A decision cannot read the current or a future arrival batch")
+        arrivals = self._order_arrivals
+        start = bisect_left(arrivals, (start_tick,))
+        end = bisect_left(arrivals, (before_tick,))
+        records = self._submitted_order_records
+        return tuple(
+            PublicOrderArrival(
+                order_id=order_id,
+                agent_id=records[order_id]["agent_id"],
+                order_type=records[order_id]["order_type"],
+                price=records[order_id]["price"],
+                quantity=records[order_id]["quantity"],
+                time=tick,
+            )
+            for tick, _, order_id in arrivals[start:end]
+        )
 
     def clear_market(self, current_time: int) -> list[MatchedOrder]:
+        TickContext.require(TickPhase.EXECUTION, asset_id=self.asset_id, tick=current_time)
         newly_matched_orders = self.order_book.market_clear(
             current_time=current_time, trading_phase="continuous"
         )
@@ -396,31 +526,100 @@ class Security(ABC):
                 record["status"] = "UNMATCHED"
         return rows
 
+    def _register_order_submission(self, order: Order) -> None:
+        """Record an accepted submission, including a replacement at arrival."""
+        # Preserve the pre-match quantity, even when the exchange later splits
+        # the mutable order. A replacement has its own new root and snapshot.
+        record = self._order_record(order)
+        if TickContext.current() is None:
+            self.submitted_orders.append(record)
+        else:
+            self.__dict__["submitted_orders"].append(record)
+        if not hasattr(self, "_submitted_order_records"):
+            self._submitted_order_records = {}  # isolated legacy test fixtures
+        self._submitted_order_records[order.order_id] = record
+        if order.order_type == 1:
+            self.orders_by_agent_type[self.agents[order.agent_id].group]["count_buy"] += 1
+            self.orders_by_agent_type[self.agents[order.agent_id].group]["volume_buy"] += (
+                order.quantity
+            )
+        elif order.order_type == -1:
+            self.orders_by_agent_type[self.agents[order.agent_id].group]["count_sell"] += 1
+            self.orders_by_agent_type[self.agents[order.agent_id].group]["volume_sell"] += (
+                order.quantity
+            )
+
+    def _validate_managed_submission(self, event) -> None:
+        if TickContext.current() is None:
+            return
+        TickContext.require_submission(event, asset_id=self.asset_id)
+        if event.day != self.current_day:
+            raise ValueError("Submission belongs to another market session")
+        if self.status != "active" or not self.is_tradable:
+            raise ValueError("Cannot submit to a non-tradable market")
+        if event.agent_id not in self.agents:
+            raise ValueError("Submitting agent is not registered with this market")
+
     def add_orders(self, orders: list[Order]) -> None:
         for order in orders:
+            Security._validate_managed_submission(self, order)
+        for order in orders:
             # Validate/seal before recording: no phantom submissions on rejection.
-            self.event_queue.schedule_activity(order)
-            # The record is mutable only for the queue position assigned later;
-            # the submitted quantity remains the original pre-match value.
-            record = self._order_record(order)
-            self.submitted_orders.append(record)
-            if not hasattr(self, "_submitted_order_records"):
-                self._submitted_order_records = {}  # isolated legacy test fixtures
-            self._submitted_order_records[order.order_id] = record
-            if order.order_type == 1:
-                self.orders_by_agent_type[self.agents[order.agent_id].group]["count_buy"] += 1
-                self.orders_by_agent_type[self.agents[order.agent_id].group]["volume_buy"] += (
-                    order.quantity
-                )
-            elif order.order_type == -1:
-                self.orders_by_agent_type[self.agents[order.agent_id].group]["count_sell"] += 1
-                self.orders_by_agent_type[self.agents[order.agent_id].group]["volume_sell"] += (
-                    order.quantity
-                )
+            if TickContext.current() is None:
+                self.event_queue.schedule_activity(order)
+            else:
+                self.event_queue.schedule_activity(order, _from_market=True)
+            Security._register_order_submission(self, order)
+
+    def submit_command(self, command: Command) -> None:
+        """Enqueue a cancellation/modification without touching the live LOB.
+
+        time denotes the exchange arrival tick, within the current session.
+        """
+        if not isinstance(command, COMMAND_TYPES):
+            raise TypeError("Unsupported exchange command")
+        Security._validate_managed_submission(self, command)
+        if (command.asset_id, command.day) != (self.asset_id, self.current_day):
+            raise ValueError("Exchange command belongs to another market or day")
+        if self.status != "active" or not self.is_tradable:
+            raise ValueError("Cannot submit command to a non-tradable market")
+        if TickContext.current() is None:
+            self.event_queue.schedule_command(command)
+        else:
+            self.event_queue.schedule_command(command, _from_market=True)
+
+    def _execute_exchange_command(
+        self, command: Command, *, current_time: int, batch_seq: int
+    ) -> Order | None:
+        TickContext.require(TickPhase.EXECUTION, asset_id=self.asset_id, tick=current_time)
+        result, replacement = apply_command(self, command, tick=current_time)
+        self._exchange_event_seq += 1
+        result = replace(result, event_seq=self._exchange_event_seq)
+        if not hasattr(self, "_exchange_command_results"):
+            self._exchange_command_results = []
+        self._exchange_command_results.append(result)
+        if replacement is not None:
+            # The sealed inbox must not be re-opened. Register the new root and
+            # let the existing arrival/matching loop insert it immediately.
+            replacement.seq_num = batch_seq
+            self._register_order_submission(replacement)
+        return replacement
+
+    def prepare_tick(self, current_time: int) -> None:
+        """Complete venue-driven expiry before any agent can observe the book."""
+        context = TickContext.require(
+            TickPhase.PREPARATION, asset_id=self.asset_id, tick=current_time
+        )
+        if context is not None and context.day != self.current_day:
+            raise RuntimeError("Market session disagrees with the simulator day")
+        self._order_audit_tick = current_time
+        if self.status == "active" and self.order_book is not None:
+            self.cancel_outdated_orders(current_time=current_time)
 
     def cancel_outdated_orders(self, current_time: int | None = None):
         if current_time is None:
             current_time = self.current_time
+        TickContext.require(TickPhase.PREPARATION, asset_id=self.asset_id, tick=current_time)
         self.order_book.cancel_outdated_orders(current_time=current_time)
 
     # TODO: move to sod()
@@ -435,6 +634,9 @@ class Security(ABC):
         }
 
     def step(self, current_time: int) -> list[MatchedOrder]:
+        context = TickContext.require(
+            TickPhase.EXECUTION, asset_id=self.asset_id, tick=current_time
+        )
         # step is operations happening during single time_tick
         # TODO Need to figure out how to handle ties for price and time - AK: maybe fractal time?
         self._order_audit_tick = current_time
@@ -445,8 +647,10 @@ class Security(ABC):
             self.logger.info(f"Security {self.name} is inactive!")
             return []
 
-        # first:cancel orders that are no longer valid
-        self.cancel_outdated_orders(current_time=current_time)
+        # Managed expiry is already complete at the preparation barrier.
+        # Keep standalone market.step() compatible with the exchange tests.
+        if context is None:
+            self.cancel_outdated_orders(current_time=current_time)
 
         # second: rolling the traded_prices just for one tick... so not in sod()
         if current_time - 1 in self.traded_prices and current_time not in self.traded_prices:
@@ -471,6 +675,8 @@ class Security(ABC):
         records = getattr(self, "_submitted_order_records", None)
         if records is not None:
             for order in orders:
+                if isinstance(order, COMMAND_TYPES):
+                    continue
                 record = records.get(order.order_id)
                 if record is not None:
                     record["seq_num"] = order.seq_num
@@ -495,7 +701,13 @@ class Security(ABC):
         self.logger.info(f"The LOB buy orders: {self.order_book.buy_unmatched.heap}")
         self.logger.info(f"The LOB sell orders: {self.order_book.sell_unmatched.heap}")
 
-        for order in orders:
+        for batch_seq, order in enumerate(orders, start=1):
+            if isinstance(order, COMMAND_TYPES):
+                order = self._execute_exchange_command(
+                    order, current_time=current_time, batch_seq=batch_seq
+                )
+                if order is None:
+                    continue
             if order.quantity <= 0:
                 continue
             if order.executed_price is not None or order.matched_with is not None:
@@ -535,7 +747,7 @@ class Security(ABC):
     def reset(self) -> None:
         self.logger.info("Resetting market...")
         self.order_book = self._create_order_book()
-        self.event_queue = EventQueue()
+        self.event_queue = EventQueue(asset_id=self.asset_id)
         self.matched_orders = []
 
     def record_volume_and_price(self, matched_order: MatchedOrder) -> None:
@@ -563,7 +775,35 @@ class Security(ABC):
             }
         # TODO: update securities_indices which this security is a component of
 
+    def publish_execution_batch(
+        self, *, matched_orders: list[MatchedOrder], tick: int
+    ) -> SettlementBatch:
+        """Publish market-side effects and detach the fills for clearing.
+
+        Preserve the original market traversal and match-leg order. In the
+        managed path this runs before any participant accounting is invoked.
+        """
+        TickContext.require(TickPhase.EXECUTION, asset_id=self.asset_id, tick=tick)
+        batch = SettlementBatch(
+            day=self.current_day,
+            tick=tick,
+            terms=SettlementTerms.from_market(market=self),
+            legs=tuple(ExecutionLeg.from_match(matched_order=fill) for fill in matched_orders),
+        )
+        for matched_order in matched_orders:
+            self.logger.info(f"Matched order {str(matched_order)}")
+            self.record_market_execution(matched_order=matched_order)
+        return batch
+
     def record_trade(self, matched_order: MatchedOrder) -> None:
+        """Standalone combined trade recording; managed ticks use settlement batches."""
+        if TickContext.current() is not None:
+            raise RuntimeError("Managed trades must use detached settlement batches")
+        self.record_market_execution(matched_order=matched_order)
+        self.agents[matched_order.order.agent_id].record_trade(matched_order=matched_order)
+
+    def record_market_execution(self, matched_order: MatchedOrder) -> None:
+        TickContext.require(TickPhase.EXECUTION, asset_id=self.asset_id, tick=matched_order.time)
         self.last_traded_price = matched_order.price
 
         # record for plots and summary:
@@ -572,10 +812,7 @@ class Security(ABC):
             # to avoid double-counted volume
             self.record_volume_and_price(matched_order=matched_order)
 
-        # record for each agent:
-        agent_id = matched_order.order.agent_id
-        self.agents[agent_id].record_trade(matched_order=matched_order)
-        # record it by type:
+        # Market statistics retain group attribution, but do not mutate portfolios.
         cp_agent = self.matched_orders_hashed[matched_order.order.matched_with].order.agent_id
         cp_group = self.agents[cp_agent].group
         key = (current_time, self.agents[matched_order.order.agent_id].group, cp_group)
@@ -944,16 +1181,21 @@ class Security(ABC):
 
     ##################      SoD  and  EoD      ##########################################
 
-    def sod(self):
+    def sod(self) -> None:
+        """Standalone instrument opening; managed sessions use the phase hooks."""
+        SessionContext.require_unmanaged()
+        self.initialize_session()
 
+    def initialize_session(self) -> None:
         if self.status == "active":
+            SessionContext.require(SessionPhase.INSTRUMENT_INITIALIZATION, day=self.current_day)
             self.logger.info(
                 f"\n\n\nStarting Start-of-Day procedure for {self.name}, day: {self.current_day}"
             )
             self.eod_status = "open"
 
             self.order_book = self._create_order_book()
-            self.event_queue = EventQueue()
+            self.event_queue = EventQueue(asset_id=self.asset_id)
             self.matched_orders = []  # stores a list of all trades from the beginning of trading to the end of simulation
             self.matched_orders_hashed = {}  # {order_id: { "price": price, "quantity":quantity }}
 
@@ -963,6 +1205,7 @@ class Security(ABC):
             self._submitted_order_records = {}
             self._executions = []
             self._order_arrivals = []
+            self._exchange_command_results = []
             self._exchange_event_seq = 0
             self._arrival_seq = 0
             self._execution_seq = 0
@@ -1025,29 +1268,53 @@ class Security(ABC):
                         },
                     )
 
-    def eod(self):
-        # End of Day process for the Market - create EoD DataFrames
-        # omnipotent, so once called, makes summaries of his all structures
-        # and makes a mark that it has been done
+    def prepare_session_reference_data(self) -> None:
+        """Derived instruments may supply an opening model/mark in this phase."""
+        SessionContext.require(SessionPhase.REFERENCE_DATA)
+
+    def eod(self) -> None:
+        """Standalone closing follows the same hooks as a managed session."""
+        SessionContext.require_unmanaged()
         if self.eod_status == "closed":
             return
-        elif self.eod_status == "open":
-            self.logger.info(f"Starting EoD procedure of day: {self.current_day}")
+        self.close_session()
+        self.finalize_session_prices()
+        self.settle_session_contract()
+        self.persist_eod()
 
+    def close_session(self) -> None:
+        """Freeze completed trading history without generating new cancellations."""
+        if self.eod_status == "closed":
+            return
+        SessionContext.require(SessionPhase.MARKET_CLOSE, day=self.current_day)
+        if self.eod_status != "open":
+            raise RuntimeError(f"Cannot close market in state {self.eod_status}")
+        self.logger.info(f"Starting EoD procedure of day: {self.current_day}")
+        self.eod_status = "closing"
+        self.traded_prices_df = (
+            pd.DataFrame.from_dict(self.traded_prices, orient="index")
+            .rename_axis("time_tick")
+            .reset_index()[["time_tick", "open", "high", "low", "close", "volume"]]
+        )
+        self.traded_prices_df["asset_id"] = self.asset_id
+        self.traded_prices_df["day"] = self.current_day
+
+    def finalize_session_prices(self) -> None:
+        """Tradable instruments retain their last traded price."""
+        SessionContext.require(SessionPhase.PRICE_FINALIZATION)
+
+    def settle_session_contract(self) -> None:
+        """Cash instruments have no contract expiry operation."""
+        SessionContext.require(SessionPhase.CONTRACT_SETTLEMENT)
+
+    def persist_eod(self) -> None:
+        if self.eod_status == "closed":
+            return
+        SessionContext.require(SessionPhase.MARKET_PERSISTENCE, day=self.current_day)
+        if self.eod_status == "closing":
             self.eod_status = "closed"
             self.current_day += 1
-            self.current_time = 0  # TODO: do we ever need it?
-            # run the EoD procedure
-            # make traded_price a DF to enable quick filtering and joining with agents' positions
-
-            self.traded_prices_df = (
-                pd.DataFrame.from_dict(self.traded_prices, orient="index")
-                .rename_axis("time_tick")
-                .reset_index()[["time_tick", "open", "high", "low", "close", "volume"]]
-            )
-
-            self.traded_prices_df["asset_id"] = self.asset_id
-            self.traded_prices_df["day"] = self.current_day - 1  #
+            self.current_time = 0
 
             # Reading process configuration at every EoD is unnecessary.
             # The entry point resolves .env/CLI once, then freezes this value

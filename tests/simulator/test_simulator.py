@@ -4,6 +4,7 @@ from unittest.mock import Mock, call
 import pytest
 
 from marketsim.simulator.simulator import Simulator
+from marketsim.utils.tick_phases import TickContext, TickPhase
 
 
 @pytest.fixture
@@ -58,7 +59,8 @@ def test_sod_resets_time_and_initializes_markets_first(simulator):
     events = []
 
     market = Mock()
-    market.sod.side_effect = lambda: events.append("market_sod")
+    market.initialize_session.side_effect = lambda: events.append("market_sod")
+    market.prepare_session_reference_data.side_effect = lambda: events.append("reference")
 
     agent = Mock()
     agent.sod.side_effect = lambda: events.append("agent_sod")
@@ -70,58 +72,121 @@ def test_sod_resets_time_and_initializes_markets_first(simulator):
     simulator.sod(day=0)
 
     assert simulator.current_time == 0
-    assert events == ["market_sod", "agent_sod"]
+    assert events == ["market_sod", "reference", "agent_sod"]
 
 
 def test_eod_processes_markets_before_agents(simulator):
     events = []
 
     market = Mock()
-    market.eod.side_effect = lambda: events.append("market_eod")
+    market.close_session.side_effect = lambda: events.append("close")
+    market.finalize_session_prices.side_effect = lambda: events.append("prices")
+    market.settle_session_contract.side_effect = lambda: events.append("expiry")
+    market.persist_eod.side_effect = lambda: events.append("market_eod")
 
     agent = Mock()
-    agent.eod.side_effect = lambda: events.append("agent_eod")
+    agent.settle_eod.side_effect = lambda: events.append("margin")
+    agent.value_eod.side_effect = lambda: events.append("value")
+    agent.persist_eod.side_effect = lambda: events.append("agent_eod")
 
     simulator.markets = {1: market}
     simulator.agents = {2: agent}
 
+    simulator._session_state = "ready"
+    simulator.current_time = simulator.sim_time
     simulator.eod(day=0)
 
-    assert events == ["market_eod", "agent_eod"]
+    assert events == ["close", "prices", "expiry", "margin", "market_eod", "value", "agent_eod"]
 
 
 def test_step_executes_agents_before_markets_and_valuation(simulator):
     events = []
 
+    def observe(label, phase, *, agent_id=None, asset_id=None):
+        def callback(**kwargs):
+            assert kwargs == {"current_time": 0}
+            context = TickContext.current()
+            assert context is not None
+            assert (context.day, context.tick, context.phase) == (0, 0, phase)
+            assert context.agent_id == agent_id
+            assert context.asset_id == asset_id
+            events.append(label)
+
+        return callback
+
     agent = Mock()
-    agent.take_action.side_effect = lambda **kwargs: events.append("agent_action")
-    agent.record_valuation.side_effect = lambda **kwargs: events.append("valuation")
+    agent.agent_id = 1
+    agent.position = {}
+    agent.futures_position = {}
+    agent.futures_value = {}
+    agent.cash = {}
+    agent.base_currency = "PLN"
+    agent.information_requirements.return_value = ()
+
+    def decide(*, market_views, participant_view, gateway):
+        assert set(market_views) == {2}
+        assert participant_view.agent_id == gateway.agent_id == 1
+        observe("agent_action", TickPhase.DECISION, agent_id=1)(current_time=gateway.tick)
+
+    agent.take_action.side_effect = decide
+    agent.record_valuation.side_effect = observe("valuation", TickPhase.VALUATION)
 
     market = Mock()
+    market.asset_id = 2
     market.status = "active"
     market.instrument_class = "stock"
+    market.is_tradable = True
+    market.current_day = 0
+    market.name = "Test stock"
+    market.short_name = "TEST"
+    market.currency = "PLN"
+    market.last_traded_price = market.reference_price = Decimal("100")
+    market.underlying = None
+    market.traded_prices = {}
+    market._executions = []
+    market.own_open_orders.return_value = ()
+    market.event_queue.own_pending_commands.return_value = ()
+    market.agents = {1: agent}
+    market.prepare_tick.side_effect = observe("prepare", TickPhase.PREPARATION)
+    market.event_queue.seal_tick.side_effect = observe("seal", TickPhase.SEAL)
     market.order_book = Mock()
 
     market.order_book.buy_matched.heap = []
     market.order_book.sell_matched.heap = []
+    for queue in (market.order_book.buy_unmatched, market.order_book.sell_unmatched):
+        queue.order_dict = {}
+        queue.deleted_ids = set()
 
     market.order_book.buy_unmatched.peek.return_value = None
     market.order_book.sell_unmatched.peek.return_value = None
 
-    market.step.side_effect = lambda **kwargs: events.append("market_step") or []
+    def execute(**kwargs):
+        observe("market_step", TickPhase.EXECUTION, asset_id=2)(**kwargs)
+        return []
+
+    market.step.side_effect = execute
 
     simulator.agents = {1: agent}
     simulator.markets = {2: market}
 
+    simulator._session_state = "ready"
     simulator.step()
 
     assert events == [
+        "prepare",
         "agent_action",
+        "seal",
         "market_step",
         "valuation",
     ]
 
-    agent.take_action.assert_called_once_with(current_time=0)
+    view = simulator.market_views[2]
+    assert (view.day, view.tick, view.asset_id) == (0, 0, 2)
+    assert view.last_traded_price == Decimal("100")
+    market.prepare_tick.assert_called_once_with(current_time=0)
+    market.event_queue.seal_tick.assert_called_once_with(current_time=0)
+    assert TickContext.current() is None
+    agent.take_action.assert_called_once()
     market.step.assert_called_once_with(current_time=0)
     agent.record_valuation.assert_called_once_with(current_time=0)
     assert simulator.current_time == 1
@@ -130,12 +195,24 @@ def test_step_executes_agents_before_markets_and_valuation(simulator):
 def test_step_skips_inactive_markets(simulator):
     market = Mock()
     market.status = "expired"
+    market.asset_id = 1
+    market.instrument_class = "stock"
+    market.name = "Expired test stock"
+    market.short_name = "EXPIRED"
+    market.currency = "PLN"
+    market.is_tradable = True
+    market.underlying = None
+    market.last_traded_price = market.reference_price = Decimal("100")
 
     simulator.markets = {1: market}
 
+    simulator._session_state = "ready"
     simulator.step()
 
     market.step.assert_not_called()
+    assert simulator.market_views[1].status == "expired"
+    assert not simulator.market_views[1].is_tradable
+    assert not simulator.market_views[1].order_book.bids
     assert simulator.current_time == 1
 
 
