@@ -42,6 +42,7 @@ from marketsim.plot.group_flows import plot_group_flows
 from marketsim.risk.eod_greeks import write_eod_greeks
 from marketsim.settlement.engine import SettlementEngine
 from marketsim.settlement.execution import SettlementBatch
+from marketsim.settlement.reconciliation import AccountingReconciliation, AccountingReports
 from marketsim.utils.distributed_ids import (
     agent_group_keys,
     plan_from_scenario,
@@ -808,6 +809,7 @@ class Simulator:
             timings.begin_day(self.day)
         with timings.measure("tick.total"):
             tick = self.current_time
+            accounting = getattr(self, "_accounting_audit", None)
             controller = TickController(day=self.day, tick=tick)
             observations = ObservationService(day=self.day, tick=tick, timings=timings)
             active_markets = [
@@ -897,6 +899,13 @@ class Simulator:
             # Financial settlement starts only after every market has executed.
             # The engine receives detached values and registered recipients,
             # never mutable exchange orders or market objects.
+            if accounting is not None:
+                with timings.measure("accounting.exchange_reconciliation"):
+                    accounting.verify_exchange(
+                        tick=tick,
+                        batches=batches,
+                        executions={m.asset_id: m._executions for m in active_markets},
+                    )
             settlement = SettlementEngine(day=self.day, tick=tick)
             for market in active_markets:
                 with (
@@ -912,6 +921,9 @@ class Simulator:
                                 if agent_id in market.agents
                             }
                             settlement.settle_batch(batch=batch, portfolios=portfolios)
+                            if accounting is not None:
+                                with timings.measure("accounting.execution_replay"):
+                                    accounting.record_batch(batch=batch, portfolios=portfolios)
                             for leg in batch.legs:
                                 market.agents[leg.agent_id].on_execution(
                                     execution=leg, terms=batch.terms
@@ -921,7 +933,28 @@ class Simulator:
             with timings.measure("valuation"), controller.phase(TickPhase.VALUATION):
                 with timings.measure("valuation.portfolios"):
                     for agent in self.agents.values():
+                        marks = (
+                            agent._portfolio_marks(refresh_futures=True)
+                            if accounting is not None
+                            else None
+                        )
                         agent.record_valuation(current_time=tick)
+                        if accounting is not None:
+                            with timings.measure("accounting.valuation_replay"):
+                                accounting.record_valuation(
+                                    portfolio=agent.portfolio,
+                                    marks=marks,
+                                    fx_rate_provider=agent.fx_rate_provider,
+                                    tick=tick,
+                                )
+                if accounting is not None:
+                    with timings.measure("accounting.tick_fingerprint"):
+                        accounting.finish_tick(
+                            tick=tick,
+                            portfolios={
+                                identity: a.portfolio for identity, a in self.agents.items()
+                            },
+                        )
                 # Keep all participants' final-tick reports across SoD's ledger
                 # reset. Immutable records are checkpoint-safe; no live objects.
                 if self.agents and tick == self.sim_time - 1:
@@ -946,6 +979,19 @@ class Simulator:
             with timings.measure("finalization.fingerprints"):
                 for fingerprint in market_outcome_fingerprints(self.repository):
                     message = str(fingerprint)
+                    self.logger.info(message)
+                    terminal.write(f"\n{message}\n")
+                reports = getattr(self, "_accounting_reports", {})
+                if reports:
+                    AccountingReports.persist(reports=reports, output_dir=self.output_dir)
+                    digest = AccountingReports.run_fingerprint(reports=reports)
+                    expected_days = self.day + 1
+                    coverage = len(reports)
+                    label = "full" if set(reports) == set(range(expected_days)) else "partial"
+                    message = (
+                        f"Accounting replay SHA-256 (v1): {digest} | "
+                        f"audited_days={coverage}/{expected_days} ({label})"
+                    )
                     self.logger.info(message)
                     terminal.write(f"\n{message}\n")
                 terminal.flush()
@@ -1090,6 +1136,17 @@ class Simulator:
                     timings.measure("sod.session_ready"),
                     controller.phase(SessionPhase.SESSION_READY),
                 ):
+                    self._accounting_audit = None
+                    if AccountingReconciliation.enabled():
+                        with timings.measure("accounting.opening_snapshot"):
+                            reports = getattr(self, "_accounting_reports", {})
+                            self._accounting_audit = AccountingReconciliation(
+                                day=day,
+                                portfolios={
+                                    identity: a.portfolio for identity, a in self.agents.items()
+                                },
+                                previous=reports.get(day - 1),
+                            )
                     self.logger.info(f"\nStart-of-Day day: {day} procedure completed.")
         finally:
             self._session_state = "ready" if controller.completed else "failed"
@@ -1108,6 +1165,7 @@ class Simulator:
         if timings.day != day:
             timings.begin_day(day)
         controller = SessionController(day=day, opening=False)
+        accounting = getattr(self, "_accounting_audit", None)
         self._session_state = "closing"
         try:
             with timings.measure("end_of_day.total"):
@@ -1136,18 +1194,42 @@ class Simulator:
                     portfolios = {
                         agent_id: agent.portfolio for agent_id, agent in self.agents.items()
                     }
+                    if accounting is not None:
+                        with timings.measure("accounting.begin_eod"):
+                            accounting.begin_eod(
+                                ticks=self.current_time,
+                                expiries={
+                                    asset_id: tuple(market.agents)
+                                    for asset_id, market in self.markets.items()
+                                    if market.status == "active"
+                                    and market.instrument_class in ("future", "option")
+                                    and market.expiration == day
+                                },
+                                portfolios=portfolios,
+                                executions={
+                                    asset_id: market._executions
+                                    for asset_id, market in self.markets.items()
+                                    if market.status == "active"
+                                },
+                            )
                     with timings.measure("eod.contract_settlement.expiry"):
                         for asset_id in market_order:
                             market = self.markets[asset_id]
                             batch = market.prepare_expiry()
                             if batch is not None:
                                 settlement.settle_batch(batch=batch, portfolios=portfolios)
+                                if accounting is not None:
+                                    with timings.measure("accounting.expiry_replay"):
+                                        accounting.record_batch(batch=batch, portfolios=portfolios)
                                 market.complete_expiry(batch=batch)
                     with timings.measure("eod.contract_settlement.variation_margin"):
                         for agent in self.agents.values():
                             margin = agent.prepare_eod_settlement()
                             if margin is not None:
                                 settlement.settle_batch(batch=margin, portfolios=portfolios)
+                                if accounting is not None:
+                                    with timings.measure("accounting.margin_replay"):
+                                        accounting.record_batch(batch=margin, portfolios=portfolios)
 
                 # Derived index histories depend on persisted component prices.
                 with (
@@ -1170,7 +1252,15 @@ class Simulator:
                     controller.phase(SessionPhase.PORTFOLIO_VALUATION),
                 ):
                     for agent in self.agents.values():
+                        marks = agent._portfolio_marks() if accounting is not None else None
                         agent.value_eod()
+                        if accounting is not None:
+                            with timings.measure("accounting.eod_valuation_replay"):
+                                accounting.record_valuation(
+                                    portfolio=agent.portfolio,
+                                    marks=marks,
+                                    fx_rate_provider=agent.fx_rate_provider,
+                                )
 
                 with (
                     timings.measure("eod.participant_persistence"),
@@ -1189,6 +1279,30 @@ class Simulator:
                     timings.measure("eod.session_closed"),
                     controller.phase(SessionPhase.SESSION_CLOSED),
                 ):
+                    if accounting is not None:
+                        with timings.measure("accounting.eod_reconciliation"):
+                            report = accounting.finish(
+                                portfolios={
+                                    identity: a.portfolio for identity, a in self.agents.items()
+                                },
+                                connection=self.repository.connection,
+                            )
+                            reports = {
+                                key: value
+                                for key, value in getattr(self, "_accounting_reports", {}).items()
+                                if key < day
+                            }
+                            reports[day] = report
+                            AccountingReports.persist(reports=reports, output_dir=self.output_dir)
+                            self._accounting_reports = reports
+                            self._accounting_audit = None
+                            message = (
+                                f"Accounting reconciliation day={day}: PASS | "
+                                f"executions={report.executions} | "
+                                f"state_sha256={report.closing.state_sha256}"
+                            )
+                            self.logger.info(message)
+                            terminal.write(f"\n{message}\n")
                     self.logger.info(f"\nEnd-of-Day day: {day} procedure completed.")
         finally:
             self._session_state = "closed" if controller.completed else "failed"
