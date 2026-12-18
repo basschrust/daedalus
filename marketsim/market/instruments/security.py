@@ -33,6 +33,8 @@ from marketsim.plot.simple_plot import (
     plot_order_book,
     plot_volume_transfers,
 )
+from marketsim.settlement.daily import ExpiryBatch
+from marketsim.settlement.engine import SettlementEngine
 from marketsim.settlement.execution import ExecutionLeg, SettlementBatch, SettlementTerms
 from marketsim.utils.id_generator import id_generator
 from marketsim.utils.session_phases import SessionContext, SessionPhase
@@ -1303,9 +1305,45 @@ class Security(ABC):
         """Tradable instruments retain their last traded price."""
         SessionContext.require(SessionPhase.PRICE_FINALIZATION)
 
+    def prepare_expiry(self) -> ExpiryBatch | None:
+        """Publish contract obligations without changing participant accounts."""
+        # Expired venues retain the clock of their last trading session.
+        SessionContext.require(
+            SessionPhase.CONTRACT_SETTLEMENT,
+            day=self.current_day if self.status == "active" else None,
+        )
+        return None
+
+    def complete_expiry(self, *, batch: ExpiryBatch) -> None:
+        """Instrument lifecycle acknowledgement, after successful settlement."""
+        SessionContext.require(SessionPhase.CONTRACT_SETTLEMENT, day=self.current_day)
+        if (
+            batch.day != self.current_day
+            or batch.terms.asset_id != self.asset_id
+            or batch.terms.instrument_class != self.instrument_class
+            or batch.participant_ids != tuple(self.agents)
+            or self.status != "active"
+        ):
+            raise ValueError("Expiry acknowledgement does not match the live contract")
+
     def settle_session_contract(self) -> None:
-        """Cash instruments have no contract expiry operation."""
-        SessionContext.require(SessionPhase.CONTRACT_SETTLEMENT)
+        """Standalone lifecycle adapter; managed EoD uses the shared engine."""
+        SessionContext.require_unmanaged()
+        if self.eod_status == "closing":
+            self._settle_expiry_standalone()
+
+    def _settle_expiry_standalone(self) -> ExpiryBatch | None:
+        SessionContext.require_unmanaged()
+        batch = self.prepare_expiry()
+        if batch is not None:
+            SettlementEngine(day=self.current_day).settle_batch(
+                batch=batch,
+                portfolios={
+                    identity: self.agents[identity].portfolio for identity in batch.participant_ids
+                },
+            )
+            self.complete_expiry(batch=batch)
+        return batch
 
     def persist_eod(self) -> None:
         if self.eod_status == "closed":

@@ -25,6 +25,8 @@ from marketsim.plot.agent_portfolio_report import (
 )
 from marketsim.portfolio.account import Portfolio, PortfolioMark
 from marketsim.portfolio.persistence import PortfolioPersistence
+from marketsim.settlement.daily import ExpiryBatch, VariationMarginBatch
+from marketsim.settlement.engine import SettlementEngine
 from marketsim.settlement.execution import ExecutionLeg, SettlementTerms
 from marketsim.utils.id_generator import id_generator
 from marketsim.utils.session_phases import SessionContext, SessionPhase
@@ -432,16 +434,30 @@ class Agent(ABC):
             )
 
     def settle(self, contract: Future) -> None:
-        # final day settlement
-        self.portfolio.expire_future(asset_id=contract.asset_id, currency=contract.currency)
+        """Standalone final settlement of one participant's future."""
+        SessionContext.require_unmanaged()
+        batch = ExpiryBatch(
+            day=self.current_day,
+            terms=SettlementTerms.from_market(market=contract),
+            participant_ids=(self.agent_id,),
+        )
+        SettlementEngine(day=self.current_day).settle_batch(
+            batch=batch, portfolios={self.agent_id: self.portfolio}
+        )
+        self.retire_expired_future(contract=contract)
+
+    def retire_expired_future(self, *, contract: Future) -> None:
+        """Subscription bookkeeping only; settlement has already completed."""
+        SessionContext.require(SessionPhase.CONTRACT_SETTLEMENT, day=self.current_day)
         self.abandoned_markets[contract.asset_id] = contract
         self.markets.pop(contract.asset_id)
-        # TODO: porftolio value
 
-    def settle_futures_mtm(self) -> None:
-        self.portfolio.settle_futures_mtm(
-            marks={
-                asset_id: PortfolioMark(
+    def _variation_margin_batch(self) -> VariationMarginBatch:
+        return VariationMarginBatch(
+            day=self.current_day,
+            agent_id=self.agent_id,
+            marks=tuple(
+                PortfolioMark(
                     asset_id=asset_id,
                     instrument_class="future",
                     currency=contract.currency,
@@ -451,7 +467,15 @@ class Agent(ABC):
                 for asset_id, quantity in self.futures_position.items()
                 if quantity
                 for contract in (self.markets[asset_id],)
-            }
+            ),
+        )
+
+    def settle_futures_mtm(self) -> None:
+        """Standalone variation-margin adapter."""
+        SessionContext.require_unmanaged()
+        SettlementEngine(day=self.current_day).settle_batch(
+            batch=self._variation_margin_batch(),
+            portfolios={self.agent_id: self.portfolio},
         )
 
     def sod(self) -> None:
@@ -493,14 +517,25 @@ class Agent(ABC):
         self.value_eod()
         self.persist_eod()
 
-    def settle_eod(self) -> None:
+    def prepare_eod_settlement(self) -> VariationMarginBatch | None:
+        """Advance the lifecycle and publish closing marks, without accounting."""
         if self.eod_status == "closed":
-            return
+            return None
         SessionContext.require(SessionPhase.CONTRACT_SETTLEMENT, day=self.current_day)
         if self.eod_status != "open":
             raise RuntimeError(f"Cannot settle participant in state {self.eod_status}")
+        batch = self._variation_margin_batch()
         self.eod_status = "closing"
-        self.settle_futures_mtm()
+        return batch
+
+    def settle_eod(self) -> None:
+        """Standalone lifecycle adapter, using the same settlement engine."""
+        SessionContext.require_unmanaged()
+        batch = self.prepare_eod_settlement()
+        if batch is not None:
+            SettlementEngine(day=self.current_day).settle_batch(
+                batch=batch, portfolios={self.agent_id: self.portfolio}
+            )
 
     def capture_eod_history(self) -> None:
         """Optional strategy history hook, after market histories are finalized."""

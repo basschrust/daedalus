@@ -10,6 +10,8 @@ from marketsim.market.instruments.index import Index
 from marketsim.market.instruments.security import Security
 from marketsim.market.price import Price
 from marketsim.plot.candle import plot_candlestick_derivative
+from marketsim.settlement.daily import ExpiryBatch
+from marketsim.settlement.execution import SettlementTerms
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
@@ -124,10 +126,22 @@ class Future(Security):
 
             self.logger.info(f"Futures SoD completed for day: {self.current_day}")
 
-    def settle_session_contract(self) -> None:
-        super().settle_session_contract()
-        if self.eod_status == "closing":
-            self.exercise()
+    def prepare_expiry(self) -> ExpiryBatch | None:
+        super().prepare_expiry()
+        if self.status == "active" and self.expiration == self.current_day:
+            return ExpiryBatch(
+                day=self.current_day,
+                terms=SettlementTerms.from_market(market=self),
+                participant_ids=tuple(self.agents),
+            )
+        return None
+
+    def complete_expiry(self, *, batch: ExpiryBatch) -> None:
+        super().complete_expiry(batch=batch)
+        self.logger.info("Final settlement day!")
+        self.status = "expired"
+        for agent_id in batch.participant_ids:
+            self.agents[agent_id].retire_expired_future(contract=self)
 
     def persist_eod(self) -> None:
         if self.eod_status == "closed":
@@ -182,16 +196,10 @@ class Future(Security):
         else:
             raise RuntimeError(f"Cannot persist market in state {self.eod_status}")
 
-    def exercise(self):
+    def exercise(self) -> int | None:
+        """Standalone expiry adapter, retaining the existing return convention."""
         self.logger.info(f"Checking Future Expiration: {self.name}")
-        if self.expiration == self.current_day:
-            self.logger.info("Final settlement day!")
-            # TODO: calculate final settlement
-            self.status = "expired"
-            for agent_id, agent in self.agents.items():
-                agent.settle(self)
-        else:
-            return 0
+        return 0 if self._settle_expiry_standalone() is None else None
 
     def get_theoretical_history(self) -> pd.Series:
         parts = []

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+from decimal import Decimal
 from pathlib import Path
 
 import pandas as pd
@@ -13,6 +14,8 @@ from marketsim.market.price import Price
 from marketsim.market.valuation_libs.BlackScholes import BSCall, BSPut
 from marketsim.market.valuation_libs.historical_volatility import annualized_historical_volatility
 from marketsim.plot.candle import plot_candlestick_derivative
+from marketsim.settlement.daily import ExpiryBatch
+from marketsim.settlement.execution import SettlementTerms
 
 if TYPE_CHECKING:
     from marketsim.database.connectors.duckdb_storage import Repository
@@ -462,10 +465,51 @@ class Option(Security):
 
             self.logger.info(f"Option SoD completed for day: {self.current_day}")
 
-    def settle_session_contract(self) -> None:
-        super().settle_session_contract()
-        if self.eod_status == "closing":
-            self.exercise()
+    def prepare_expiry(self) -> ExpiryBatch | None:
+        super().prepare_expiry()
+        if self.status != "active":
+            return None
+        if self.option_type != "European":
+            raise NotImplementedError(f"{self.option_type} not implemented")
+        if self.expiration != self.current_day:
+            return None
+        self.logger.info(f"Day of European option expiry {self.name}")
+        spot = self.underlying.last_traded_price
+        premium = 0
+        if self.option_side == "CALL" and spot > self.strike:
+            premium = spot - self.strike
+        elif self.option_side == "PUT" and spot < self.strike:
+            premium = self.strike - spot
+        return ExpiryBatch(
+            day=self.current_day,
+            terms=SettlementTerms(
+                asset_id=self.asset_id,
+                instrument_class="option",
+                # Preserve the historical option-exercise PLN convention.
+                currency="PLN",
+                multiplier=Decimal(str(self.multiplier)),
+                margin_rate=Decimal(0),
+            ),
+            participant_ids=tuple(self.agents),
+            premium=Decimal(Price(premium)),
+            exercise_price=Decimal(str(spot)),
+        )
+
+    def complete_expiry(self, *, batch: ExpiryBatch) -> None:
+        super().complete_expiry(batch=batch)
+        assert batch.premium is not None and batch.exercise_price is not None
+        option_expiration_df = pd.DataFrame.from_dict(
+            {
+                "day": [batch.day],
+                "asset_id": [self.asset_id],
+                "exercise_price": [batch.exercise_price],
+                "premium": [Price(batch.premium)],
+            },
+            orient="columns",
+        )
+        self.repository.save_option_expiration(option_expiration_df=option_expiration_df)
+        self.logger.info(f"Setting option {self.asset_id} as expired.")
+        self.status = "expired"
 
     def persist_eod(self) -> None:
         if self.eod_status == "closed":
@@ -517,54 +561,10 @@ class Option(Security):
         else:
             raise RuntimeError(f"Cannot persist market in state {self.eod_status}")
 
-    def exercise(self) -> Price:
-        # exercise the option (first check if it's the expiry day)
-        # return the premium
-        premium = 0
-        # check if this option should be exercised and if so, then
-        # exercise the option - yet only European are served (as for American
-        if self.option_type == "European":
-            if self.expiration == self.current_day:
-                self.logger.info(f"Day of European option expiry {self.name}")
-                # ITM or OTM?
-                premium = 0
-                if self.option_side == "CALL":
-                    if self.underlying.last_traded_price > self.strike:
-                        premium = self.underlying.last_traded_price - self.strike
-                    else:
-                        premium = 0
-                elif self.option_side == "PUT":
-                    if self.underlying.last_traded_price < self.strike:
-                        premium = self.strike - self.underlying.last_traded_price
-                    else:
-                        premium = 0
-                premium = Price(premium)
-                # for all holders transfer the cash and null out the positions
-                for agent_id, agent in self.agents.items():
-                    final_position = agent.position[self.asset_id]
-                    if final_position != 0:
-                        agent.update_position(
-                            quantity=-final_position,
-                            cash=premium * final_position * self.multiplier,
-                            asset_id=self.asset_id,
-                        )
-                        agent.portfolio_value += premium * final_position * self.multiplier
-                        # TODO: this should be done by an agent method, but yet record_valuation
-                        # TODO: is working only for intraday trades
-
-                option_expiration = {
-                    "day": [self.current_day],
-                    "asset_id": [self.asset_id],
-                    "exercise_price": [self.underlying.last_traded_price],
-                    "premium": [premium],
-                }
-                option_expiration_df = pd.DataFrame.from_dict(option_expiration, orient="columns")
-                self.repository.save_option_expiration(option_expiration_df=option_expiration_df)
-                # move the security to non-tradable as expired
-                # TODO: self.status = ""
-                self.logger.info(f"Setting option {self.asset_id} as expired.")
-                self.status = "expired"
-        else:
-            raise NotImplementedError(f"{self.option_type} not implemented")
-
-        return premium
+    def exercise(self) -> Price | int:
+        """Standalone exercise; return the intrinsic premium, not a trade."""
+        batch = self._settle_expiry_standalone()
+        if batch is None:
+            return 0
+        assert batch.premium is not None
+        return Price(batch.premium)

@@ -1132,12 +1132,22 @@ class Simulator:
                     timings.measure("eod.contract_settlement"),
                     controller.phase(SessionPhase.CONTRACT_SETTLEMENT),
                 ):
+                    settlement = SettlementEngine(day=day)
+                    portfolios = {
+                        agent_id: agent.portfolio for agent_id, agent in self.agents.items()
+                    }
                     with timings.measure("eod.contract_settlement.expiry"):
                         for asset_id in market_order:
-                            self.markets[asset_id].settle_session_contract()
+                            market = self.markets[asset_id]
+                            batch = market.prepare_expiry()
+                            if batch is not None:
+                                settlement.settle_batch(batch=batch, portfolios=portfolios)
+                                market.complete_expiry(batch=batch)
                     with timings.measure("eod.contract_settlement.variation_margin"):
                         for agent in self.agents.values():
-                            agent.settle_eod()
+                            margin = agent.prepare_eod_settlement()
+                            if margin is not None:
+                                settlement.settle_batch(batch=margin, portfolios=portfolios)
 
                 # Derived index histories depend on persisted component prices.
                 with (

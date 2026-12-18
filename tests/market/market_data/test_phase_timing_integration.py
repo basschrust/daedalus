@@ -28,7 +28,7 @@ class Participant:
         self.record_valuation = Mock()
         self.portfolio = Mock(agent_id=agent_id)
         self.on_execution = Mock()
-        self.settle_eod = Mock()
+        self.prepare_eod_settlement = Mock(return_value=None)
         self.value_eod = Mock()
         self.persist_eod = Mock()
 
@@ -96,7 +96,7 @@ def scenario(tmp_path, *, enabled):
     market.record_market_execution = Mock()
     market.close_session = Mock()
     market.finalize_session_prices = Mock()
-    market.settle_session_contract = Mock()
+    market.prepare_expiry = Mock(return_value=None)
     market.persist_eod = Mock()
     sim.markets = {7: market}
     sim.agents = market.agents.copy()

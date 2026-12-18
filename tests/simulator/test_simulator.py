@@ -81,11 +81,11 @@ def test_eod_processes_markets_before_agents(simulator):
     market = Mock()
     market.close_session.side_effect = lambda: events.append("close")
     market.finalize_session_prices.side_effect = lambda: events.append("prices")
-    market.settle_session_contract.side_effect = lambda: events.append("expiry")
+    market.prepare_expiry.side_effect = lambda: events.append("expiry")
     market.persist_eod.side_effect = lambda: events.append("market_eod")
 
     agent = Mock()
-    agent.settle_eod.side_effect = lambda: events.append("margin")
+    agent.prepare_eod_settlement.side_effect = lambda: events.append("margin")
     agent.value_eod.side_effect = lambda: events.append("value")
     agent.persist_eod.side_effect = lambda: events.append("agent_eod")
 
