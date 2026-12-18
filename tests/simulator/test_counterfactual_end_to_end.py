@@ -65,7 +65,8 @@ def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
         "agents": {"noise": noise},
     }
 
-    def run(name, *, added=None, pause=False, perturbation=0):
+    def run(name, *, added=None, pause=False, perturbation=0, workers=1):
+        monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", str(workers))
         directory = tmp_path / name
         directory.mkdir()
         settings = deepcopy(config)
@@ -106,6 +107,8 @@ def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
             assert not run_days(simulator=sim, stop_after_day=1)
             random.seed(999)
             np.random.seed(888)
+            assert sim._agent_decision_executor is None
+            monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "2")
             assert resume_run(run_dir=directory)
         else:
             assert run_days(simulator=sim)
@@ -119,8 +122,9 @@ def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
             "passive",
             added={"agent_class": "PassiveAgent", "number": 1, "markets": "ALL"},
             perturbation=21,
+            workers=4,
         )
-        replay, inputs_replay = run("replay", pause=True, perturbation=37)
+        replay, inputs_replay = run("replay", pause=True, perturbation=37, workers=3)
         # Positive control: an ordinary active agent is enough to demonstrate
         # that the validation workflow is sensitive to real order flow.
         # Coverage is enforced per group; one additional agent cannot satisfy

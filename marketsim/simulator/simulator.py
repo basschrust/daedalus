@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from contextvars import Context, copy_context
 from datetime import date
+from decimal import getcontext
 from pathlib import Path
 from types import MappingProxyType
 
@@ -31,7 +33,7 @@ from marketsim.database.market_fingerprint import market_outcome_fingerprints
 from marketsim.database.repositories.factory import create_repository
 from marketsim.loggers.basic import terminal
 from marketsim.market import Future, FXRateProvider, Index, Option, Price, Security, Stock
-from marketsim.market.gateway.router import MarketMessageRouter
+from marketsim.market.gateway.router import MarketMessageRouter, PreparedDecision
 from marketsim.market.knowledge import HistoricalMarketData, MarketKnowledge
 from marketsim.market.market_data import MarketView, ParticipantReports
 from marketsim.market.market_data.lifecycle_view import (
@@ -47,6 +49,7 @@ from marketsim.risk.eod_greeks import write_eod_greeks
 from marketsim.settlement.engine import SettlementEngine
 from marketsim.settlement.execution import SettlementBatch
 from marketsim.settlement.reconciliation import AccountingReconciliation, AccountingReports
+from marketsim.simulator.decision_executor import AgentDecisionExecutor
 from marketsim.utils.distributed_ids import (
     agent_group_keys,
     plan_from_scenario,
@@ -856,6 +859,67 @@ class Simulator:
         """
         return MappingProxyType(getattr(self, "_market_views", {}))
 
+    def _close_agent_decisions(self) -> None:
+        executor = getattr(self, "_agent_decision_executor", None)
+        if executor is not None:
+            executor.close()
+            self._agent_decision_executor = None
+
+    def _dispatch_decisions(
+        self,
+        *,
+        controller: TickController,
+        observations: ObservationService,
+        tick: int,
+        public_views: Mapping[int, MarketView],
+    ) -> None:
+        # Coordinator alone captures all observations and owns the venue registry.
+        executor = getattr(self, "_agent_decision_executor", None)
+        if executor is None:
+            workers = AgentDecisionExecutor.configured_workers()
+            executor = AgentDecisionExecutor(workers=min(workers, max(1, len(self.agents))))
+            self._agent_decision_executor = executor
+        jobs: list[tuple[Context, PreparedDecision]] = []
+        getcontext()  # Initialize the caller's Decimal context before copying it.
+        timings = observations.timings
+        try:
+            for agent_id, agent in self.agents.items():
+                with controller.actor(agent_id), logical_tick(day=self.day, tick=tick):
+                    decision = MarketMessageRouter.prepare_decision(
+                        agent=agent,
+                        markets=self.markets,
+                        market_views=public_views,
+                        agent_id=agent_id,
+                        day=self.day,
+                        tick=tick,
+                        session_ticks=self.sim_time,
+                        observations=observations,
+                        previous_session_reports=(
+                            getattr(self, "_gateway_final_reports", {}).get(agent_id)
+                            if tick == 0
+                            else None
+                        ),
+                    )
+                    jobs.append((copy_context(), decision))
+            outboxes = executor.decide(jobs=jobs, timings=timings)
+        except BaseException:
+            for _, decision in jobs:
+                decision.gateway._close()
+            raise
+        # Entire decision batch succeeded. Commit in original registration order.
+        for (_, decision), messages in zip(jobs, outboxes, strict=True):
+            agent_id = decision.gateway.agent_id
+            with controller.actor(agent_id), logical_tick(day=self.day, tick=tick):
+                with timings.measure("decision.routing"):
+                    MarketMessageRouter.route(
+                        self.markets,
+                        messages,
+                        agent_id=agent_id,
+                        day=self.day,
+                        tick=tick,
+                        session_ticks=self.sim_time,
+                    )
+
     @simulation_ids
     def step(self) -> None:
         SessionContext.require_unmanaged()
@@ -864,6 +928,17 @@ class Simulator:
             raise RuntimeError("Trading requires a ready session")
         if state == "ready" and self.current_time >= self.sim_time:
             raise RuntimeError("All trading ticks in this session are complete")
+        try:
+            self._step()
+        except BaseException:
+            self._close_agent_decisions()
+            if state is not None:
+                self._session_state = "failed"
+            raise
+        if self.current_time == self.sim_time:
+            self._close_agent_decisions()
+
+    def _step(self) -> None:
         timings = PhaseTimings.for_simulator(self)
         if timings.day != self.day:
             timings.begin_day(self.day)
@@ -908,24 +983,12 @@ class Simulator:
             # enqueue their own commands, but cannot execute or read peer inboxes.
             public_views = self.market_views
             with timings.measure("decision"), controller.phase(TickPhase.DECISION):
-                for agent_id, agent in self.agents.items():
-                    with controller.actor(agent_id):
-                        with logical_tick(day=self.day, tick=tick):
-                            MarketMessageRouter.dispatch(
-                                agent,
-                                self.markets,
-                                public_views,
-                                agent_id=agent_id,
-                                day=self.day,
-                                tick=tick,
-                                session_ticks=self.sim_time,
-                                observations=observations,
-                                previous_session_reports=(
-                                    getattr(self, "_gateway_final_reports", {}).get(agent_id)
-                                    if tick == 0
-                                    else None
-                                ),
-                            )
+                self._dispatch_decisions(
+                    controller=controller,
+                    observations=observations,
+                    tick=tick,
+                    public_views=public_views,
+                )
             if tick == 0:
                 self._gateway_final_reports = {}
 

@@ -2,15 +2,54 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from contextlib import nullcontext
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
 from marketsim.market.fourheap.exchange_events import ModifyOrder
 from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.market_gateway import MarketGateway
 from marketsim.market.gateway.messages import Instruction, OrderInstruction
+from marketsim.market.market_data.market_view import MarketView
 from marketsim.market.market_data.observation_service import ObservationService
-from marketsim.market.market_data.participant_view import ParticipantReports
+from marketsim.market.market_data.participant_view import ParticipantReports, ParticipantView
 from marketsim.market.price import Price
 from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.tick_phases import TickContext
+
+if TYPE_CHECKING:
+    from marketsim.agent.agent import Agent
+    from marketsim.market.instruments.security import Security
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedDecision:
+    """One actor and its detached inputs; no exchange or observation service."""
+
+    agent: Agent
+    market_views: Mapping[int, MarketView]
+    participant: ParticipantView
+    gateway: MarketGateway
+
+    def run_strategy(self, *, timings: PhaseTimings | None = None) -> tuple[Instruction, ...]:
+        """Run exactly one strategy and close its outbox, even on failure."""
+        try:
+            with timings.measure("decision.strategy") if timings else nullcontext():
+                with (
+                    timings.measure(f"decision.strategy.{type(self.agent).__name__}")
+                    if timings
+                    else nullcontext()
+                ):
+                    self.agent.take_action(
+                        market_views=self.market_views,
+                        participant_view=self.participant,
+                        gateway=self.gateway,
+                    )
+        finally:
+            with timings.measure("decision.outbox_close") if timings else nullcontext():
+                messages = self.gateway._close()
+        return messages
 
 
 class MarketMessageRouter:
@@ -111,12 +150,12 @@ class MarketMessageRouter:
                 market.submit_command(message)
 
     @classmethod
-    def dispatch(
+    def prepare_decision(
         cls,
-        agent,
-        markets,
-        market_views,
         *,
+        agent: Agent,
+        markets: Mapping[int, Security],
+        market_views: Mapping[int, MarketView],
         agent_id: int,
         day: int,
         tick: int,
@@ -124,8 +163,8 @@ class MarketMessageRouter:
         previous_session_reports: ParticipantReports | None = None,
         timings: PhaseTimings | None = None,
         observations: ObservationService | None = None,
-    ) -> None:
-        """Dispatch the participant through the single strategy interface."""
+    ) -> PreparedDecision:
+        """Capture trusted observations on the coordinator before workers start."""
         context = TickContext.require_owner(agent_id, tick=tick)
         if context is None or context.day != day or agent.agent_id != agent_id:
             raise RuntimeError("Gateway dispatch requires the authenticated participant")
@@ -135,7 +174,6 @@ class MarketMessageRouter:
             raise ValueError("Router and observation service must share one timing accumulator")
         observations.require_tick(day=day, tick=tick)
         timings = observations.timings
-        # All public views are visible; trading authorization is a separate concern.
         with timings.measure("decision.gateway_setup"):
             gateway = MarketGateway(
                 agent_id=agent_id,
@@ -153,15 +191,43 @@ class MarketMessageRouter:
                 asset_ids=gateway.asset_ids,
                 previous_session_reports=previous_session_reports,
             )
-            with timings.measure("decision.strategy"):
-                with timings.measure(f"decision.strategy.{type(agent).__name__}"):
-                    agent.take_action(
-                        market_views=market_views, participant_view=participant, gateway=gateway
-                    )
-        finally:
-            with timings.measure("decision.outbox_close"):
-                messages = gateway._close()
-        # A failed decision propagates and never forwards its partially built outbox.
+        except BaseException:
+            gateway._close()
+            raise
+        return PreparedDecision(agent, market_views, participant, gateway)
+
+    @classmethod
+    def dispatch(
+        cls,
+        agent,
+        markets,
+        market_views,
+        *,
+        agent_id: int,
+        day: int,
+        tick: int,
+        session_ticks: int,
+        previous_session_reports: ParticipantReports | None = None,
+        timings: PhaseTimings | None = None,
+        observations: ObservationService | None = None,
+    ) -> None:
+        """Standalone single-participant dispatch using the same decision boundary."""
+        if observations is None:
+            observations = ObservationService(day=day, tick=tick, timings=timings)
+        decision = cls.prepare_decision(
+            agent=agent,
+            markets=markets,
+            market_views=market_views,
+            agent_id=agent_id,
+            day=day,
+            tick=tick,
+            session_ticks=session_ticks,
+            previous_session_reports=previous_session_reports,
+            timings=timings,
+            observations=observations,
+        )
+        timings = observations.timings
+        messages = decision.run_strategy(timings=timings)
         with timings.measure("decision.routing"):
             cls.route(
                 markets,

@@ -2,16 +2,27 @@
 
 import pickle
 from collections import defaultdict
-from decimal import Decimal
+from collections.abc import Mapping
+from decimal import Decimal, getcontext
+from pathlib import Path
+from threading import Barrier, Event, get_ident
 from unittest.mock import Mock
 
+import pytest
+
+from marketsim.agent.helpers.rng import current_logical_time, random_value
 from marketsim.market.fourheap.event_queue import EventQueue
+from marketsim.market.gateway.market_gateway import MarketGateway
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.market_view import MarketView
+from marketsim.market.market_data.participant_view import ParticipantView
 from marketsim.market.price import Price
+from marketsim.simulator.decision_executor import AgentDecisionExecutor
 from marketsim.simulator.simulator import Simulator
-from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds
+from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds, order_owner
 from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.seed import LogicalTimeStreams
+from marketsim.utils.tick_phases import TickContext, TickPhase
 
 
 class Participant:
@@ -36,8 +47,6 @@ class Participant:
         return ()
 
     def take_action(self, *, market_views, participant_view, gateway):
-        from marketsim.agent.helpers.rng import random_value
-
         quantity = 1 + int(10 * random_value(self, purpose="quantity", asset_id=7))
         gateway.submit_order(
             asset_id=7,
@@ -48,7 +57,7 @@ class Participant:
         )
 
 
-def scenario(tmp_path, *, enabled):
+def build_scenario(tmp_path: Path, *, enabled: bool) -> Simulator:
     sim = object.__new__(Simulator)
     sim.day = 0
     sim.current_time = 0
@@ -100,8 +109,15 @@ def scenario(tmp_path, *, enabled):
     market.persist_eod = Mock()
     sim.markets = {7: market}
     sim.agents = market.agents.copy()
+    return sim
+
+
+def scenario(tmp_path: Path, *, enabled: bool) -> tuple:
+    sim = build_scenario(tmp_path, enabled=enabled)
+    market = sim.markets[7]
     sim.step()
     sim.step()
+    assert sim._agent_decision_executor is None
     result = (
         market._submitted_order_records.copy(),
         market._executions.copy(),
@@ -113,7 +129,10 @@ def scenario(tmp_path, *, enabled):
     return result, sim._phase_timings
 
 
-def test_phase_profiling_preserves_real_matching_and_records_phase_totals(tmp_path):
+def test_phase_profiling_preserves_real_matching_and_records_phase_totals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "1")
     unprofiled, disabled = scenario(tmp_path / "off", enabled=False)
     profiled, enabled = scenario(tmp_path / "on", enabled=True)
     assert unprofiled == profiled
@@ -134,3 +153,107 @@ def test_phase_profiling_preserves_real_matching_and_records_phase_totals(tmp_pa
     assert rows["eod.contract_settlement.variation_margin"]["calls"] == 1
     assert rows["eod.portfolio_valuation"]["calls"] == 1
     assert "cpu_inclusive_seconds" in rows["decision"]
+
+
+@pytest.mark.parametrize("workers", [2, 4])
+def test_parallel_decisions_preserve_real_matching_and_timings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: int
+) -> None:
+    monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "1")
+    baseline, _ = scenario(tmp_path / "serial", enabled=True)
+    monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", str(workers))
+    result, timings = scenario(tmp_path / "parallel", enabled=True)
+    assert baseline == result
+    rows = {row["stage"]: row for row in timings.rows()}
+    assert rows["decision.parallel_workers"]["calls"] == 2
+    assert rows["decision.routing"]["calls"] == 4
+
+
+def test_workers_overlap_and_commit_in_registration_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "2")
+    sim = build_scenario(tmp_path, enabled=False)
+    market = sim.markets[7]
+    barrier = Barrier(2, timeout=5)
+    second_finished = Event()
+    coordinator = get_ident()
+    seen: dict[int, int] = {}
+    original_precision = getcontext().prec
+
+    def decide(
+        actor: Participant,
+        *,
+        market_views: Mapping[int, MarketView],
+        participant_view: ParticipantView,
+        gateway: MarketGateway,
+    ) -> None:
+        context = TickContext.current()
+        assert context is not None
+        assert context.phase is TickPhase.DECISION
+        assert context.agent_id == actor.agent_id
+        assert current_logical_time() == (0, 0)
+        assert not market._submitted_order_records  # all routing is still pending
+        seen[actor.agent_id] = get_ident()
+        assert getcontext().prec == original_precision
+        barrier.wait()
+        if actor.agent_id == 1:
+            getcontext().prec = original_precision + 3
+            assert second_finished.wait(timeout=5)
+        else:
+            assert getcontext().prec == original_precision
+        Participant.take_action(
+            actor, market_views=market_views, participant_view=participant_view, gateway=gateway
+        )
+        if actor.agent_id == 2:
+            second_finished.set()
+
+    for actor in sim.agents.values():
+        actor.take_action = lambda *, market_views, participant_view, gateway, actor=actor: decide(
+            actor, market_views=market_views, participant_view=participant_view, gateway=gateway
+        )
+    sim.step()
+    assert len(set(seen.values())) == 2
+    assert coordinator not in seen.values()
+    assert getcontext().prec == original_precision
+    assert tuple(map(order_owner, market._submitted_order_records)) == tuple(sim.agents)
+    sim._close_agent_decisions()
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_failed_strategy_never_routes_any_outbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: int
+) -> None:
+    monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", str(workers))
+    sim = build_scenario(tmp_path, enabled=False)
+    sim._session_state = "ready"
+    market = sim.markets[7]
+    actor = sim.agents[2]
+    original = actor.take_action
+
+    def fails(
+        *,
+        market_views: Mapping[int, MarketView],
+        participant_view: ParticipantView,
+        gateway: MarketGateway,
+    ) -> None:
+        original(market_views=market_views, participant_view=participant_view, gateway=gateway)
+        raise ValueError("strategy failure")
+
+    actor.take_action = fails
+    with pytest.raises(ValueError, match="strategy failure"):
+        sim.step()
+    assert not market._submitted_order_records
+    assert not market._executions
+    assert sim.current_time == 0
+    assert sim._agent_decision_executor is None
+    assert sim._session_state == "failed"
+    with pytest.raises(RuntimeError, match="ready session"):
+        sim.step()
+
+
+@pytest.mark.parametrize("value", ["", "0", "-1", "2.5", "invalid"])
+def test_invalid_worker_count_rejected(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv(AgentDecisionExecutor.ENV_VAR, value)
+    with pytest.raises(ValueError, match="positive integer"):
+        AgentDecisionExecutor.configured_workers()

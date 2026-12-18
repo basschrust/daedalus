@@ -245,6 +245,26 @@ Each invocation creates a distinct directory such as `reports/rebuild_0001/`, `r
 
 **Limitations:** Extensions require a checkpoint created by this version at the **final EOD** of a local DuckDB simulation. Older completed runs with only an intermediate checkpoint cannot safely be extended. The same Python version, dependency versions, and Daedalus source fingerprint are required. Dates follow the original trading calendar; existing derivative contracts are preserved, but additional listings are not created automatically. For instruments denominated in a foreign currency, corresponding FX rates must also cover the added sessions. Extension stages store independent DuckDB copies, so plan for extra disk space.
 
+## Concurrent agent decisions (within a simulation)
+
+The default remains sequential. To enable the decision worker pool on Windows:
+
+```powershell
+$env:DAEDALUS_AGENT_WORKERS = "4"
+python -m run.simulation_main --dataset wig20
+```
+
+Or set `DAEDALUS_AGENT_WORKERS=4` in the local `.env`. Set it back to `1`
+for sequential decisions. Observations, order routing, matching and accounting
+remain coordinator-owned; every decision completes before routing begins.
+The existing ensemble `--workers` option continues to control independent
+simulation processes, not the in-simulation decision pool.
+
+This implementation uses threads. On standard Python 3.12 the GIL limits
+CPU-bound Python strategy execution, so it is not a guaranteed multicore
+speedup. Profile before enabling it in production. See
+[the decision concurrency design](docs/parallel_agent_decisions.md).
+
 ## Parallel ensembles (independent processes)
 
 ### Recovering an interrupted ensemble
