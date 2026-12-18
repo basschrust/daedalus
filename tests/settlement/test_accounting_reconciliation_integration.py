@@ -26,6 +26,14 @@ def run_simulation(*, tmp_path, monkeypatch, enabled: bool, derivatives: bool = 
         "marketsim.market.instruments.security.setup_market_logger", lambda **kw: Mock()
     )
     monkeypatch.setattr("marketsim.database.risk.performance_store.record_performance", Mock())
+    # EodStore uses SQLite to test portfolio readback, not the production
+    # DuckDB/Snowflake pricing-volatility reporting backend. Patch the writer
+    # where Option uses it; keep the actual opening-mark calculation intact.
+    volatility_writer = Mock()
+    monkeypatch.setattr(
+        "marketsim.market.instruments.option.record_option_pricing_volatility",
+        volatility_writer,
+    )
     store = EodStore()
     repository = store.repository
     ids = IdGenerator()
@@ -184,6 +192,15 @@ def run_simulation(*, tmp_path, monkeypatch, enabled: bool, derivatives: bool = 
     else:
         assert not reports
         assert not (tmp_path / AccountingReports.FILENAME).exists()
+    if derivatives:
+        volatility_writer.assert_called_once()
+        recorded = volatility_writer.call_args.kwargs
+        assert recorded["day"] == 0
+        assert recorded["asset_id"] == option.asset_id
+        assert recorded["source"] == recorded["status"] == "fixed"
+        assert recorded["annual_sigma"] == option.volatility
+    else:
+        volatility_writer.assert_not_called()
     store.connection.close()
     return outcomes, reports
 
