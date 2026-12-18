@@ -3,7 +3,6 @@
 # generic simulation parameters
 num_assets: 2 # used, but has to be also specified for each agent
 sim_time: 100
-lam: 0.8
 market_type: continuous
 
 markets:

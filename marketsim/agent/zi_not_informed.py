@@ -79,13 +79,6 @@ class ZIAgentNotInformed(Agent):
     def get_id(self) -> int:
         return self.agent_id
 
-    def estimate_fundamental(self, current_time: int) -> Price:
-        estimate = self.market.last_traded_price
-        print(
-            f"ZINI - It is time {current_time} with final I observed last traded price {estimate}, so my estimate is {estimate}"
-        )
-        return estimate
-
     def take_action(
         self,
         *,
@@ -121,9 +114,6 @@ class ZIAgentNotInformed(Agent):
                 )
                 # quantity = 3 if side == BUY else 5 # just for tests - use prime numbers to check splittings properly
 
-                # if estimate is None:
-                #     estimate = Price(self.estimate_fundamental(current_time=current_time))
-                # print(f"The estimate: {estimate}")
                 # print(f"Private values: {self.pv.values}")
                 estimate = market.last_traded_price
                 spread = Decimal(self.shade[1] - self.shade[0])

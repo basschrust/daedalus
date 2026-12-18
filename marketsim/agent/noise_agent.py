@@ -177,9 +177,6 @@ class NoiseAgent(Agent):
     def get_id(self) -> int:
         return self.agent_id
 
-    def estimate_fundamental(self, current_time: int) -> Price:
-        raise  # should not be used for noise agent
-
     def take_action(
         self,
         *,

@@ -78,10 +78,6 @@ class Simulator:
         sim_time: int,
         seed: int = 67,
         days: int = 1,
-        lam: float = 0.1,
-        mean: float = 100.0,
-        r: float = 0.6,
-        shock_var=10,
         markets: dict = {},
         lob_plot_interval: int = 10,
         agents: dict | None = None,
@@ -121,10 +117,6 @@ class Simulator:
         self.rng_numpy_version = np.__version__
         self.sim_time = sim_time  # steps per day
         self.days = days
-        self.lam = lam  # lambda (activity factor)
-        self.mean = mean
-        self.r = r
-        self.shock_var = shock_var  # change probability of fundamental (market consensus) value
         self.plot_group_flows_enabled = plot_group_flows_enabled
         self.risk_greeks = risk_greeks or {}
 

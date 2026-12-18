@@ -105,9 +105,6 @@ class Security(ABC):
 
         self.agent_groups = set()
 
-        # TODO: check if this fundamental (externally provided value) is needed here
-        # self.fundamental = fundamental
-
         self.order_book = self._create_order_book()
         self.event_queue = EventQueue(asset_id=self.asset_id)
         # A market may receive orders before the first SoD (e.g. isolated
@@ -256,12 +253,6 @@ class Security(ABC):
 
     def add_to_index(self, index: Index):
         self.indices_member[index.index_id] = Index
-
-    def get_fundamental_value(self, current_time: int) -> float:
-        return self.fundamental.get_value_at(current_time)
-
-    def get_final_fundamental(self) -> float:
-        return self.fundamental.get_final_fundamental()
 
     def withdraw_all(self, agent_id: int, *, current_time: int | None = None) -> None:
         """Request withdrawal of old quotes; never mutate the LOB in a decision.
