@@ -33,6 +33,14 @@ if TYPE_CHECKING:
 
 
 class ZIAgentNotInformed(Agent):
+    decision_configuration_fields = Agent.decision_configuration_fields + (
+        "eta",
+        "lam",
+        "mean_volume",
+        "shade",
+    )
+    decision_state_fields = Agent.decision_state_fields + ("pv",)
+
     def information_requirements(self) -> tuple[ObservationRequest, ...]:
         return (ObservationRequest(ObservationChannel.SCENARIO_SIGNALS),)
 

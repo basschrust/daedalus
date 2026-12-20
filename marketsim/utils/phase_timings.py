@@ -110,6 +110,22 @@ class PhaseTimings:
                 child_cpu_ns=child_cpu,
             )
 
+    def merge_worker(self, *, worker: PhaseTimings) -> None:
+        """Aggregate worker timings without adding overlapping time to the parent phase."""
+        if not self.enabled or not worker.enabled:
+            return
+        if self.day != worker.day or worker._children:
+            raise ValueError("Worker timings must belong to the current completed tick")
+        for stage, source in worker._stats.items():
+            target = self._stats.setdefault(stage, _TimingStats())
+            target.calls += source.calls
+            target.elapsed_ns += source.elapsed_ns
+            target.exclusive_ns += source.exclusive_ns
+            target.max_ns = max(target.max_ns, source.max_ns)
+            target.cpu_ns += source.cpu_ns
+            target.cpu_exclusive_ns += source.cpu_exclusive_ns
+            target.cpu_max_ns = max(target.cpu_max_ns, source.cpu_max_ns)
+
     def rows(self) -> list[dict]:
         return [
             {

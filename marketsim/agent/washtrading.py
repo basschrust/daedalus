@@ -31,6 +31,18 @@ if TYPE_CHECKING:
 
 
 class WashTradingAgent(Agent):
+    decision_configuration_fields = Agent.decision_configuration_fields + (
+        "lam",
+        "manipulation_period_end",
+        "manipulation_period_start",
+        "manipulation_side",
+        "manipulation_type",
+        "mean_volume",
+        "q_max",
+        "spread",
+    )
+    decision_state_fields = Agent.decision_state_fields + ("price_to_reach", "quantity")
+
     requires_pool_positions = True
 
     def information_requirements(self) -> tuple[ObservationRequest, ...]:

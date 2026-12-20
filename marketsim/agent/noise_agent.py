@@ -102,6 +102,23 @@ class NoiseAgent(Agent):
     Noise agent - aware only of last traded price and his own position (but this also only roughly)
     """
 
+    decision_configuration_fields = Agent.decision_configuration_fields + (
+        "q_max",
+        "lam",
+        "mean_volume",
+        "mean_spread",
+        "withdraw_old",
+        "validity_period",
+        "future_explicit_limits",
+        "future_historical_volume",
+        "option_historical_volume",
+    )
+    decision_state_fields = Agent.decision_state_fields + (
+        "private_values",
+        "future_daily_volume",
+        "option_daily_orders",
+    )
+
     def information_requirements(self) -> tuple[ObservationRequest, ...]:
         return (ObservationRequest(ObservationChannel.TRADING_CALIBRATION),)
 

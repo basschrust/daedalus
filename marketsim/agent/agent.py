@@ -47,6 +47,12 @@ if TYPE_CHECKING:
 class Agent(ABC):
     # An agent is an investor operating on single market (investing in single security against their cash)
 
+    # Explicit process-decision projection: no repositories, instrument
+    # subscriptions, portfolio histories or shared calibration objects.
+    decision_configuration_fields = ("configuration", "group", "sim_time")
+    decision_state_fields = ("order_ids", "rng", "rng_streams")
+    decision_feedback_fields: tuple[str, ...] = ()
+
     def __init__(
         self,
         *,

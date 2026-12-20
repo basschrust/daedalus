@@ -1,19 +1,142 @@
-"""Session-local execution of detached agent decisions.
-
-Workers never receive a Simulator, market registry, observation service or
-timing accumulator. Routing remains a separate coordinator barrier.
-"""
+"""Persistent session-local subprocess shards for detached agent decisions."""
 
 from __future__ import annotations
 
 import os
-from concurrent.futures import Future, ThreadPoolExecutor
+import pickle
+import traceback
 from contextvars import Context
-from decimal import localcontext
+from dataclasses import dataclass, replace
+from decimal import Context as DecimalContext, getcontext, localcontext
+from multiprocessing import get_context
+from multiprocessing.connection import Connection, wait
+from multiprocessing.process import BaseProcess
+from types import MappingProxyType
+from typing import Any
 
+import cloudpickle
+
+from marketsim.market.gateway.market_gateway import MarketGateway
 from marketsim.market.gateway.messages import Instruction
 from marketsim.market.gateway.router import PreparedDecision
+from marketsim.market.market_data.market_view import MarketView
+from marketsim.market.market_data.participant_view import ParticipantView
+from marketsim.simulator.decision_replica import DecisionReplica
+from marketsim.utils.logical_time import logical_tick
 from marketsim.utils.phase_timings import PhaseTimings
+from marketsim.utils.tick_phases import TickContext
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionTask:
+    participant: ParticipantView
+    gateway: MarketGateway
+    feedback: dict[str, Any]
+    current_time: int
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionRequest:
+    day: int
+    tick: int
+    public: dict[int, MarketView]
+    tasks: tuple[DecisionTask, ...]
+    decimal: DecimalContext
+    profile: bool
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionResult:
+    agent_id: int
+    messages: tuple[Instruction, ...]
+    state: tuple[bytes, ...]
+    logs: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionResponse:
+    day: int
+    tick: int
+    results: tuple[DecisionResult, ...]
+    timings: PhaseTimings
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerFailure:
+    exception: bytes
+    traceback: str
+
+
+class DecisionWorker:
+    """One spawned process with exclusive session-local replicas for its shard."""
+
+    @staticmethod
+    def serve(*, connection: Connection, initialization: bytes) -> None:
+        try:
+            specs: tuple[DecisionReplica, ...] = cloudpickle.loads(initialization)
+            actors = {spec.identity.agent_id: spec.build() for spec in specs}
+            fields = {spec.identity.agent_id: spec.state_fields for spec in specs}
+            previous = {
+                identity: DecisionReplica.state_groups(actor=actor, fields=fields[identity])
+                for identity, actor in actors.items()
+            }
+            while True:
+                try:
+                    request: DecisionRequest | None = connection.recv()
+                except EOFError:
+                    return
+                if request is None:
+                    return
+                if tuple(task.gateway.agent_id for task in request.tasks) != tuple(actors):
+                    raise ValueError("Decision shard membership changed within a session")
+                views = MappingProxyType(request.public)
+                timings = PhaseTimings(enabled=request.profile)
+                timings.begin_day(request.day)
+                results = []
+                for task in request.tasks:
+                    identity = task.gateway.agent_id
+                    actor = actors[identity]
+                    vars(actor).update(task.feedback)
+                    actor.portfolio = replace(actor.portfolio, current_time=task.current_time)
+                    if (task.gateway.day, task.gateway.tick) != (request.day, request.tick):
+                        raise ValueError("Worker task disagrees with request clock")
+                    with (
+                        TickContext.worker_decision(
+                            day=request.day, tick=request.tick, agent_id=identity
+                        ),
+                        logical_tick(day=request.day, tick=request.tick),
+                        localcontext(request.decimal),
+                    ):
+                        messages = PreparedDecision(
+                            actor, views, task.participant, task.gateway
+                        ).run_strategy(timings=timings)
+                    state = DecisionReplica.state_groups(actor=actor, fields=fields[identity])
+                    if not set(previous[identity]).issubset(state):
+                        raise RuntimeError("Strategy deleted declared worker state")
+                    delta = tuple(
+                        value
+                        for name, value in state.items()
+                        if value != previous[identity].get(name)
+                    )
+                    previous[identity] = state
+                    results.append(
+                        DecisionResult(identity, messages, delta, tuple(actor.logger.entries))
+                    )
+                    actor.logger.entries.clear()
+                connection.send(
+                    DecisionResponse(request.day, request.tick, tuple(results), timings)
+                )
+        except BaseException as exc:
+            try:
+                payload = cloudpickle.dumps(exc)
+            except Exception:
+                payload = pickle.dumps(RuntimeError(f"{type(exc).__name__}: {exc}"))
+            try:
+                connection.send(WorkerFailure(payload, traceback.format_exc()))
+            except (BrokenPipeError, OSError):
+                pass
+        finally:
+            connection.close()
 
 
 class AgentDecisionExecutor:
@@ -23,11 +146,12 @@ class AgentDecisionExecutor:
         if type(workers) is not int or workers < 1:
             raise ValueError(f"{self.ENV_VAR} must be a positive integer")
         self.workers = workers
-        self._pool = (
-            ThreadPoolExecutor(max_workers=workers, thread_name_prefix="daedalus-agent")
-            if workers > 1
-            else None
-        )
+        # Always exercise Windows-compatible spawn, even on Linux.
+        self._context = get_context("spawn")
+        self._processes: list[BaseProcess] = []
+        self._connections: list[Connection] = []
+        self._shards: tuple[tuple[int, ...], ...] = ()
+        self._closed = False
 
     @staticmethod
     def configured_workers() -> int:
@@ -43,10 +167,40 @@ class AgentDecisionExecutor:
     def _execute(
         *, decision: PreparedDecision, timings: PhaseTimings | None = None
     ) -> tuple[Instruction, ...]:
-        # Context.copy() shares referenced objects; isolate Decimal's mutable
-        # precision/traps/flags rather than sharing its context across workers.
         with localcontext():
             return decision.run_strategy(timings=timings)
+
+    @property
+    def worker_pids(self) -> tuple[int, ...]:
+        return tuple(process.pid for process in self._processes if process.pid is not None)
+
+    def _start(self, *, decisions: list[PreparedDecision]) -> None:
+        # Fixed round-robin shards, independent of RNG and completion order.
+        count = min(self.workers, len(decisions))
+        groups = [decisions[index::count] for index in range(count)]
+        self._shards = tuple(
+            tuple(decision.gateway.agent_id for decision in group) for group in groups
+        )
+        for group in groups:
+            initialization = cloudpickle.dumps(
+                tuple(DecisionReplica.capture(actor=decision.agent) for decision in group)
+            )
+            parent, child = self._context.Pipe()
+            process = self._context.Process(
+                target=DecisionWorker.serve,
+                kwargs={"connection": child, "initialization": initialization},
+                name=f"daedalus-agent-{len(self._processes)}",
+                daemon=True,
+            )
+            try:
+                process.start()
+            except BaseException:
+                parent.close()
+                raise
+            finally:
+                child.close()
+            self._processes.append(process)
+            self._connections.append(parent)
 
     def decide(
         self,
@@ -54,27 +208,111 @@ class AgentDecisionExecutor:
         jobs: list[tuple[Context, PreparedDecision]],
         timings: PhaseTimings,
     ) -> list[tuple[Instruction, ...]]:
-        if self._pool is None:
+        if self._closed:
+            raise RuntimeError("Decision executor is closed")
+        if self.workers == 1 or len(jobs) <= 1:
             return [
                 context.run(self._execute, decision=decision, timings=timings)
                 for context, decision in jobs
             ]
-
-        futures: list[Future[tuple[Instruction, ...]]] = []
+        decisions = [decision for _, decision in jobs]
+        by_id = {decision.gateway.agent_id: decision for decision in decisions}
+        day, tick = decisions[0].gateway.day, decisions[0].gateway.tick
         with timings.measure("decision.parallel_workers"):
             try:
-                for context, decision in jobs:
-                    futures.append(self._pool.submit(context.run, self._execute, decision=decision))
-                # Completion order must never determine exchange arrival order.
-                return [future.result() for future in futures]
+                if not self._processes:
+                    with timings.measure("decision.worker_startup"):
+                        self._start(decisions=decisions)
+                if set(by_id) != {identity for group in self._shards for identity in group}:
+                    raise ValueError("Decision membership changed within a session")
+                public = dict(decisions[0].market_views)
+                with timings.measure("decision.worker_send"):
+                    for connection, shard in zip(self._connections, self._shards, strict=True):
+                        tasks = tuple(
+                            DecisionTask(
+                                by_id[identity].participant,
+                                by_id[identity].gateway,
+                                DecisionReplica.capture_feedback(actor=by_id[identity].agent),
+                                getattr(by_id[identity].agent, "current_time", 0),
+                            )
+                            for identity in shard
+                        )
+                        connection.send(
+                            DecisionRequest(
+                                day, tick, public, tasks, getcontext().copy(), timings.enabled
+                            )
+                        )
+                responses = {}
+                pending = dict(zip(self._connections, self._shards, strict=True))
+                with timings.measure("decision.worker_receive"):
+                    while pending:
+                        for connection in wait(list(pending)):
+                            shard = pending.pop(connection)
+                            try:
+                                response = connection.recv()
+                            except (EOFError, OSError) as exc:
+                                raise RuntimeError(
+                                    f"Decision worker exited for shard {shard}"
+                                ) from exc
+                            if isinstance(response, WorkerFailure):
+                                error = cloudpickle.loads(response.exception)
+                                error.add_note(response.traceback)
+                                raise error
+                            if (
+                                type(response) is not DecisionResponse
+                                or (response.day, response.tick) != (day, tick)
+                                or tuple(r.agent_id for r in response.results) != shard
+                            ):
+                                raise ValueError("Invalid decision response identity or clock")
+                            responses[shard] = response
+                # Validate all state before applying ANY worker result. Then
+                # synchronize in original registration order, not response order.
+                with timings.measure("decision.worker_state"):
+                    results = {
+                        result.agent_id: result
+                        for shard in self._shards
+                        for result in responses[shard].results
+                    }
+                    states = {
+                        identity: DecisionReplica.validate_state(
+                            actor=by_id[identity].agent, payload=result.state
+                        )
+                        for identity, result in results.items()
+                        if result.state
+                    }
+                    for identity, decision in by_id.items():
+                        if identity in states:
+                            DecisionReplica.apply_state(
+                                actor=decision.agent, state=states[identity]
+                            )
+                        for level, message in results[identity].logs:
+                            getattr(decision.agent.logger, level)(message)
+                        decision.gateway._close()
+                    for shard in self._shards:
+                        timings.merge_worker(worker=responses[shard].timings)
+                return [results[identity].messages for identity in by_id]
             except BaseException:
-                for future in futures:
-                    future.cancel()
-                # No actor may still be mutating its state after a failed tick.
-                self.close()
+                self.close(abort=True)
                 raise
 
-    def close(self) -> None:
-        if self._pool is not None:
-            self._pool.shutdown(wait=True, cancel_futures=True)
-            self._pool = None
+    def close(self, *, abort: bool = False) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for connection, process in zip(self._connections, self._processes, strict=True):
+            if not abort and process.is_alive():
+                try:
+                    connection.send(None)
+                except (BrokenPipeError, OSError):
+                    pass
+            connection.close()
+        for process in self._processes:
+            if abort and process.is_alive():
+                process.terminate()
+            process.join(timeout=5)
+            if process.is_alive():
+                process.kill()
+                process.join()
+            process.close()
+        self._connections.clear()
+        self._processes.clear()

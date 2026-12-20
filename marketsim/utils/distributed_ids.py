@@ -346,6 +346,18 @@ class OwnedOrderIds:
                 "children": dict(self._children),
             }
 
+    def advance_to(self, *, snapshot: dict) -> None:
+        """Publish a worker's root counter into the existing authoritative owner."""
+        restored = self.restore(snapshot)
+        with self._lock:
+            if (
+                restored.owner_id != self.owner_id
+                or restored._next_root < self._next_root
+                or restored._children != self._children
+            ):
+                raise ValueError("Invalid worker root-order counter")
+            self._next_root = restored._next_root
+
     @classmethod
     def restore(cls, saved: dict) -> OwnedOrderIds:
         owner = saved["owner_id"]

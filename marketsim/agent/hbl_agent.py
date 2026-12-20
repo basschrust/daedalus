@@ -35,6 +35,18 @@ if TYPE_CHECKING:
 class HBLAgent(Agent):
     """Historical belief learner driven by completed anonymous order flow."""
 
+    decision_configuration_fields = Agent.decision_configuration_fields + (
+        "L",
+        "buy_half_shade",
+        "buy_upper_mid_shade",
+        "grace_period",
+        "q_max",
+        "sell_half_shade",
+        "sell_upper_mid_shade",
+        "shade",
+    )
+    decision_state_fields = Agent.decision_state_fields + ("pv",)
+
     def information_requirements(self) -> tuple[ObservationRequest, ...]:
         return (ObservationRequest(ObservationChannel.ORDER_FLOW, lookback=self.L),)
 

@@ -36,6 +36,14 @@ class MomentumAgent(Agent):
     # Momentum Agent trades using moving average to catch the market trend
     ###
 
+    decision_configuration_fields = Agent.decision_configuration_fields + (
+        "period",
+        "daily_lookback",
+        "lam",
+        "q_max",
+        "threshold",
+    )
+
     def information_requirements(self) -> tuple[ObservationRequest, ...]:
         return (ObservationRequest(ObservationChannel.MOMENTUM_HISTORY),)
 

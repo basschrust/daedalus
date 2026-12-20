@@ -37,6 +37,13 @@ if TYPE_CHECKING:
 
 
 class RelativeMomentumAgent(Agent):
+    decision_configuration_fields = Agent.decision_configuration_fields + (
+        "rebalance_offset",
+        "rebalance_sessions",
+        "settings",
+    )
+    decision_state_fields = Agent.decision_state_fields + ("_last_rebalance_day",)
+
     def information_requirements(self) -> tuple[ObservationRequest, ...]:
         return (ObservationRequest(ObservationChannel.DAILY_HISTORY),)
 

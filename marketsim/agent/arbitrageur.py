@@ -37,6 +37,24 @@ class IndexFuturesArbitrageAgent(Agent):
     otherwise caused thousands of one-sided submissions on day zero.
     """
 
+    decision_configuration_fields = Agent.decision_configuration_fields + (
+        "entry_threshold",
+        "exit_threshold",
+        "future_max_daily_contracts",
+        "max_order_quantity",
+        "max_position",
+        "min_time_between_orders",
+        "order_quantity",
+        "transaction_cost",
+        "validity_period",
+        "volume_aggression",
+    )
+    decision_state_fields = Agent.decision_state_fields + (
+        "_submission_day",
+        "future_daily_submitted",
+        "last_order_time",
+    )
+
     def information_requirements(self) -> tuple[ObservationRequest, ...]:
         return (ObservationRequest(ObservationChannel.FUTURES_REPLICATION),)
 

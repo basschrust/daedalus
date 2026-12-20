@@ -27,6 +27,12 @@ if TYPE_CHECKING:
 
 
 class SpoofingAgent(Agent):
+    decision_configuration_fields = Agent.decision_configuration_fields + (
+        "order_size",
+        "spoofing_size",
+        "spoofing_times",
+    )
+
     def information_requirements(self) -> tuple[ObservationRequest, ...]:
         return (ObservationRequest(ObservationChannel.SCENARIO_SIGNALS),)
 

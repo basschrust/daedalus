@@ -1,4 +1,4 @@
-"""Logical tick barriers for the single-process simulator.
+"""Logical tick barriers for the coordinator and detached decision workers.
 
 The context is task-local and contains only logical coordinates and identity.
 It is not a queue, RNG, distributed barrier, or security sandbox. Unmanaged
@@ -7,6 +7,7 @@ calls remain supported for standalone exchange and strategy tests.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -38,6 +39,18 @@ class TickContext:
     @classmethod
     def current(cls) -> TickContext | None:
         return cls._current.get()
+
+    @classmethod
+    @contextmanager
+    def worker_decision(cls, *, day: int, tick: int, agent_id: int) -> Iterator[None]:
+        """Reconstruct only the authenticated decision coordinates in a subprocess."""
+        if cls.current() is not None:
+            raise RuntimeError("Cannot nest a worker decision context")
+        token = cls._current.set(cls(day, tick, TickPhase.DECISION, agent_id=agent_id))
+        try:
+            yield
+        finally:
+            cls._current.reset(token)
 
     @classmethod
     def require(
