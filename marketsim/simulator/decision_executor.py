@@ -19,8 +19,8 @@ import cloudpickle
 from marketsim.market.gateway.market_gateway import MarketGateway
 from marketsim.market.gateway.messages import Instruction
 from marketsim.market.gateway.router import PreparedDecision
-from marketsim.market.market_data.market_view import MarketView
 from marketsim.market.market_data.participant_view import ParticipantView
+from marketsim.simulator.decision_public_transport import PublicObservationTransport
 from marketsim.simulator.decision_replica import DecisionReplica
 from marketsim.utils.logical_time import logical_tick
 from marketsim.utils.phase_timings import PhaseTimings
@@ -39,7 +39,7 @@ class DecisionTask:
 class DecisionRequest:
     day: int
     tick: int
-    public: dict[int, MarketView]
+    public: bytes
     tasks: tuple[DecisionTask, ...]
     decimal: DecimalContext
     profile: bool
@@ -80,18 +80,24 @@ class DecisionWorker:
                 identity: DecisionReplica.state_groups(actor=actor, fields=fields[identity])
                 for identity, actor in actors.items()
             }
+            public_transport = PublicObservationTransport()
             while True:
                 try:
-                    request: DecisionRequest | None = connection.recv()
+                    request: DecisionRequest | None = pickle.loads(connection.recv_bytes())
                 except EOFError:
                     return
                 if request is None:
                     return
                 if tuple(task.gateway.agent_id for task in request.tasks) != tuple(actors):
                     raise ValueError("Decision shard membership changed within a session")
-                views = MappingProxyType(request.public)
                 timings = PhaseTimings(enabled=request.profile)
                 timings.begin_day(request.day)
+                with timings.measure("decision.worker_decode_public"):
+                    views = MappingProxyType(
+                        public_transport.decode(
+                            payload=request.public, day=request.day, tick=request.tick
+                        )
+                    )
                 results = []
                 for task in request.tasks:
                     identity = task.gateway.agent_id
@@ -152,6 +158,7 @@ class AgentDecisionExecutor:
         self._connections: list[Connection] = []
         self._shards: tuple[tuple[int, ...], ...] = ()
         self._closed = False
+        self._public_transport = PublicObservationTransport()
 
     @staticmethod
     def configured_workers() -> int:
@@ -225,8 +232,11 @@ class AgentDecisionExecutor:
                         self._start(decisions=decisions)
                 if set(by_id) != {identity for group in self._shards for identity in group}:
                     raise ValueError("Decision membership changed within a session")
-                public = dict(decisions[0].market_views)
                 with timings.measure("decision.worker_send"):
+                    with timings.measure("decision.worker_send.public_encode"):
+                        public = self._public_transport.encode(
+                            public=dict(decisions[0].market_views), day=day, tick=tick
+                        )
                     for connection, shard in zip(self._connections, self._shards, strict=True):
                         tasks = tuple(
                             DecisionTask(
@@ -237,11 +247,15 @@ class AgentDecisionExecutor:
                             )
                             for identity in shard
                         )
-                        connection.send(
-                            DecisionRequest(
-                                day, tick, public, tasks, getcontext().copy(), timings.enabled
+                        with timings.measure("decision.worker_send.request_encode"):
+                            payload = pickle.dumps(
+                                DecisionRequest(
+                                    day, tick, public, tasks, getcontext().copy(), timings.enabled
+                                ),
+                                protocol=5,
                             )
-                        )
+                        with timings.measure("decision.worker_send.transport"):
+                            connection.send_bytes(payload)
                 responses = {}
                 pending = dict(zip(self._connections, self._shards, strict=True))
                 with timings.measure("decision.worker_receive"):
