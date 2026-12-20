@@ -19,7 +19,10 @@ import cloudpickle
 from marketsim.market.gateway.market_gateway import MarketGateway
 from marketsim.market.gateway.messages import Instruction
 from marketsim.market.gateway.router import PreparedDecision
-from marketsim.market.market_data.participant_view import ParticipantView
+from marketsim.simulator.decision_private_transport import (
+    ParticipantFrame,
+    PrivateObservationTransport,
+)
 from marketsim.simulator.decision_public_transport import PublicObservationTransport
 from marketsim.simulator.decision_replica import DecisionReplica
 from marketsim.utils.logical_time import logical_tick
@@ -29,7 +32,7 @@ from marketsim.utils.tick_phases import TickContext
 
 @dataclass(frozen=True, slots=True)
 class DecisionTask:
-    participant: ParticipantView
+    participant: ParticipantFrame
     gateway: MarketGateway
     feedback: dict[str, Any]
     current_time: int
@@ -81,6 +84,9 @@ class DecisionWorker:
                 for identity, actor in actors.items()
             }
             public_transport = PublicObservationTransport()
+            private_transports = {
+                identity: PrivateObservationTransport(agent_id=identity) for identity in actors
+            }
             while True:
                 try:
                     request: DecisionRequest | None = pickle.loads(connection.recv_bytes())
@@ -106,6 +112,10 @@ class DecisionWorker:
                     actor.portfolio = replace(actor.portfolio, current_time=task.current_time)
                     if (task.gateway.day, task.gateway.tick) != (request.day, request.tick):
                         raise ValueError("Worker task disagrees with request clock")
+                    with timings.measure("decision.worker_decode_private"):
+                        participant = private_transports[identity].decode(
+                            frame=task.participant, day=request.day, tick=request.tick
+                        )
                     with (
                         TickContext.worker_decision(
                             day=request.day, tick=request.tick, agent_id=identity
@@ -114,7 +124,7 @@ class DecisionWorker:
                         localcontext(request.decimal),
                     ):
                         messages = PreparedDecision(
-                            actor, views, task.participant, task.gateway
+                            actor, views, participant, task.gateway
                         ).run_strategy(timings=timings)
                     state = DecisionReplica.state_groups(actor=actor, fields=fields[identity])
                     if not set(previous[identity]).issubset(state):
@@ -159,6 +169,7 @@ class AgentDecisionExecutor:
         self._shards: tuple[tuple[int, ...], ...] = ()
         self._closed = False
         self._public_transport = PublicObservationTransport()
+        self._private_transports: dict[int, PrivateObservationTransport] = {}
 
     @staticmethod
     def configured_workers() -> int:
@@ -188,6 +199,11 @@ class AgentDecisionExecutor:
         self._shards = tuple(
             tuple(decision.gateway.agent_id for decision in group) for group in groups
         )
+        self._private_transports = {
+            identity: PrivateObservationTransport(agent_id=identity)
+            for shard in self._shards
+            for identity in shard
+        }
         for group in groups:
             initialization = cloudpickle.dumps(
                 tuple(DecisionReplica.capture(actor=decision.agent) for decision in group)
@@ -238,15 +254,18 @@ class AgentDecisionExecutor:
                             public=dict(decisions[0].market_views), day=day, tick=tick
                         )
                     for connection, shard in zip(self._connections, self._shards, strict=True):
-                        tasks = tuple(
-                            DecisionTask(
-                                by_id[identity].participant,
-                                by_id[identity].gateway,
-                                DecisionReplica.capture_feedback(actor=by_id[identity].agent),
-                                getattr(by_id[identity].agent, "current_time", 0),
+                        with timings.measure("decision.worker_send.private_delta"):
+                            tasks = tuple(
+                                DecisionTask(
+                                    self._private_transports[identity].encode(
+                                        view=by_id[identity].participant, day=day, tick=tick
+                                    ),
+                                    by_id[identity].gateway,
+                                    DecisionReplica.capture_feedback(actor=by_id[identity].agent),
+                                    getattr(by_id[identity].agent, "current_time", 0),
+                                )
+                                for identity in shard
                             )
-                            for identity in shard
-                        )
                         with timings.measure("decision.worker_send.request_encode"):
                             payload = pickle.dumps(
                                 DecisionRequest(
@@ -330,3 +349,4 @@ class AgentDecisionExecutor:
             process.close()
         self._connections.clear()
         self._processes.clear()
+        self._private_transports.clear()
