@@ -282,9 +282,11 @@ class Security(ABC):
         This observation API never exposes queue or LOB objects. Managed
         decisions are authenticated against the simulator's acting-agent scope.
         """
-        TickContext.require_owner(agent_id, tick=current_time)
+        context = TickContext.require_owner(agent_id, tick=current_time)
         if self.status != "active" or not self.is_tradable:
             return ()
+        # Pending instructions may change during standalone decision dispatch;
+        # always read the current authenticated owner's inbox.
         pending = {
             order.order_id: order
             for order in self.event_queue.own_pending_orders(
@@ -292,16 +294,27 @@ class Security(ABC):
             )
         }
         if self.order_book is not None:
-            for queue in (self.order_book.buy_unmatched, self.order_book.sell_unmatched):
-                for order in queue.order_dict.values():
-                    if (
-                        order.agent_id == agent_id
-                        and order.quantity > 0
-                        and (order.valid_until is None or order.valid_until >= current_time)
-                    ):
-                        pending[order.order_id] = OwnOrderObservation.from_order(
-                            order, awaiting_arrival=False
-                        )
+            # The managed preparation/decision barrier freezes the resting
+            # book. Partition it once per tick, never return peer observations.
+            cache = getattr(self, "_resting_observation_cache", None)
+            clock = (context.day, current_time) if context is not None else None
+            if context is not None and cache is not None and cache[0] == clock:
+                resting = cache[1]
+            else:
+                resting: dict[int, dict[int, OwnOrderObservation]] = defaultdict(dict)
+                for queue in (self.order_book.buy_unmatched, self.order_book.sell_unmatched):
+                    for order in queue.order_dict.values():
+                        if (
+                            (context is not None or order.agent_id == agent_id)
+                            and order.quantity > 0
+                            and (order.valid_until is None or order.valid_until >= current_time)
+                        ):
+                            resting[order.agent_id][order.order_id] = (
+                                OwnOrderObservation.from_order(order, awaiting_arrival=False)
+                            )
+                if context is not None:
+                    self._resting_observation_cache = (clock, resting)
+            pending.update(resting.get(agent_id, {}))
         return tuple(pending[order_id] for order_id in sorted(pending))
 
     @property
@@ -625,6 +638,7 @@ class Security(ABC):
         if context is not None and context.day != self.current_day:
             raise RuntimeError("Market session disagrees with the simulator day")
         self._order_audit_tick = current_time
+        self._resting_observation_cache = None
         if self.status == "active" and self.order_book is not None:
             self.cancel_outdated_orders(current_time=current_time)
 
@@ -1217,6 +1231,9 @@ class Security(ABC):
             self._execution_seq = 0
             self._order_remainders = {}
             self._order_cancellations = {}
+            self._completed_order_flow_index = None
+            self._resting_observation_cache = None
+            self._public_order_flow_cache = (None, None, {})
             self._order_audit_tick = 0
             self.orders_by_agent_type = {}
             self.trades_by_agent_type = {}
@@ -1287,6 +1304,9 @@ class Security(ABC):
             raise RuntimeError(f"Cannot close market in state {self.eod_status}")
         self.logger.info(f"Starting EoD procedure of day: {self.current_day}")
         self.eod_status = "closing"
+        self._completed_order_flow_index = None
+        self._resting_observation_cache = None
+        self._public_order_flow_cache = (None, None, {})
         self.traded_prices_df = (
             pd.DataFrame.from_dict(self.traded_prices, orient="index")
             .rename_axis("time_tick")

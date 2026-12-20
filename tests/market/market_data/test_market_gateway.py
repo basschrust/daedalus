@@ -16,7 +16,10 @@ from marketsim.market.gateway import MarketGateway, OrderInstruction
 from marketsim.market.gateway.router import MarketMessageRouter
 from marketsim.market.instruments.security import Security
 from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
-from marketsim.market.market_data.participant_publisher import ParticipantViewPublisher
+from marketsim.market.market_data.participant_publisher import (
+    CompletedReportCache,
+    ParticipantViewPublisher,
+)
 from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.price import Price
 from marketsim.settlement.engine import SettlementEngine
@@ -648,3 +651,63 @@ def test_multiple_markets_route_to_their_own_queues_and_enforce_registration():
     assert first.order_book.buy_unmatched.peek_order().order_id == roots[0]
     assert second.order_book.buy_unmatched.peek_order().order_id == roots[1]
     assert forbidden.order_book.buy_unmatched.peek_order() is None
+
+
+def test_completed_report_cache_and_resting_index_preserve_owner_scope(monkeypatch) -> None:
+    market, actors = market_fixture()
+    markets = {7: market}
+    controller, _ = prepare(markets, 0)
+    with controller.phase(TickPhase.DECISION):
+        for identity, side, quantity in ((1, 1, 10), (2, -1, 4)):
+            with controller.actor(identity):
+                g = gateway(identity)
+                g.submit_order(
+                    asset_id=7,
+                    order_id=actors[identity].order_ids.next_root(),
+                    order_type=side,
+                    quantity=quantity,
+                    price=Decimal(100),
+                )
+                MarketMessageRouter.route(
+                    markets, g._close(), agent_id=identity, day=0, tick=0, session_ticks=5
+                )
+    execute(controller, markets, actors)
+    controller, _ = prepare(markets, 1)
+    cache = CompletedReportCache()
+    with controller.phase(TickPhase.DECISION):
+        direct = {}
+        for identity in actors:
+            with controller.actor(identity):
+                direct[identity] = ParticipantViewPublisher.capture(
+                    actors[identity], markets, agent_id=identity, day=0, tick=1
+                )
+        build = Mock(wraps=ParticipantViewPublisher._market_reports)
+        monkeypatch.setattr(ParticipantViewPublisher, "_market_reports", build)
+        resting_cache = market._resting_observation_cache
+        for identity in actors:
+            with controller.actor(identity):
+                cached = ParticipantViewPublisher.capture(
+                    actors[identity], markets, agent_id=identity, day=0, tick=1, report_cache=cache
+                )
+                assert repr(cached) == repr(direct[identity])
+                assert market._resting_observation_cache is resting_cache
+                with pytest.raises(RuntimeError):
+                    cache.for_market(market=market, day=0, tick=0, agent_id=3 - identity)
+        build.assert_called_once()
+        with controller.actor(1):
+            # Resting cache cannot hide a new, owner-specific pending instruction.
+            g = gateway(1, tick=1)
+            g.submit_order(
+                asset_id=7,
+                order_id=actors[1].order_ids.next_root(),
+                order_type=1,
+                quantity=2,
+                price=Decimal(98),
+                arrival_tick=2,
+            )
+            MarketMessageRouter.route(
+                markets, g._close(), agent_id=1, day=0, tick=1, session_ticks=5
+            )
+            assert len(market.own_open_orders(agent_id=1, current_time=1)) == 2
+        with controller.actor(2):
+            assert market.own_open_orders(agent_id=2, current_time=1) == ()

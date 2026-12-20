@@ -204,3 +204,23 @@ def test_large_rolling_order_flow_keeps_delta_small() -> None:
     payload = dumps(frame, protocol=5)
     assert len(payload) < len(dumps(second, protocol=5)) / 5
     assert decoder.decode(frame=loads(payload), day=0, tick=1) == second
+
+
+def test_dense_flow_fast_path_matches_generic_delta_including_exact_prices() -> None:
+    old = tuple(order(sequence=i) for i in range(10, 30))
+    changed = replace(old[7], price=Decimal("10.0"))
+    for new in (
+        old[5:7] + (changed,) + old[8:] + (order(sequence=30),),
+        (old[4], old[2], old[4]),  # Duplicate/reordered custom window.
+        old[3:9],  # Removed rows at both ends.
+        (order(sequence=9),) + old,  # Earlier window start.
+        tuple(order(sequence=i) for i in range(40, 50)),
+    ):
+        changed_flag, delta = PrivateObservationTransport._order_flow_delta(old=old, new=new)
+        actual = (
+            PrivateObservationTransport._apply_sequence(old=old, delta=delta)
+            if isinstance(delta, SequenceDelta)
+            else delta
+        )
+        assert changed_flag
+        assert repr(actual) == repr(new)

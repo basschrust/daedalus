@@ -20,7 +20,10 @@ from marketsim.market.market_data.observation_requirements import (
 )
 from marketsim.market.market_data.option_maker_publisher import OptionMakerInputsPublisher
 from marketsim.market.market_data.order_flow_publisher import OrderFlowPublisher
-from marketsim.market.market_data.participant_publisher import ParticipantViewPublisher
+from marketsim.market.market_data.participant_publisher import (
+    CompletedReportCache,
+    ParticipantViewPublisher,
+)
 from marketsim.market.market_data.participant_view import ParticipantReports, ParticipantView
 from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.market_data.shared_observations import SharedObservations
@@ -62,6 +65,7 @@ class ObservationService:
         self.timings = timings if timings is not None else PhaseTimings()
         self._pool_positions = pool_positions or {}
         self._shared = SharedObservations(day=day, tick=tick)
+        self._completed_reports = CompletedReportCache()
         self._providers: dict[ObservationChannel, ObservationProvider] = {}
         view_fields = {field.name for field in fields(ParticipantView)}
         registered = self.default_providers() if providers is None else providers
@@ -156,6 +160,7 @@ class ObservationService:
                     day=self.day,
                     tick=self.tick,
                     previous_session_reports=previous_session_reports,
+                    report_cache=self._completed_reports,
                 )
             updates = {}
             for request in self.requests_for(agent):
@@ -185,5 +190,9 @@ class ObservationService:
 
     def completed_reports(self, markets, *, agent_id: int) -> ParticipantReports:
         return ParticipantViewPublisher.completed_reports(
-            markets, agent_id=agent_id, day=self.day, tick=self.tick
+            markets,
+            agent_id=agent_id,
+            day=self.day,
+            tick=self.tick,
+            cache=self._completed_reports,
         )

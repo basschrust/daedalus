@@ -8,7 +8,7 @@ from operator import attrgetter
 from struct import pack
 from typing import Any
 
-from marketsim.market.market_data.order_flow_view import OrderFlowView
+from marketsim.market.market_data.order_flow_view import OrderFlowOrder, OrderFlowView
 from marketsim.market.market_data.participant_view import (
     ArbitrageInputsView,
     MarketMakerInputsView,
@@ -126,7 +126,9 @@ class PrivateObservationTransport:
             before, after = getattr(old, name), getattr(new, name)
             if before is after:
                 continue
-            if name in keys and isinstance(before, tuple) and isinstance(after, tuple):
+            if type(new) is OrderFlowView and name == "orders":
+                changed, value = cls._order_flow_delta(old=before, new=after)
+            elif name in keys and isinstance(before, tuple) and isinstance(after, tuple):
                 changed, value = cls._sequence_delta(old=before, new=after, key=keys[name])
             elif type(before) is type(after) and type(after) in cls._CONTAINERS:
                 value = cls._record_delta(old=before, new=after)
@@ -136,6 +138,59 @@ class PrivateObservationTransport:
             if changed:
                 changes.append((name, value))
         return RecordDelta(changes=tuple(changes))
+
+    @classmethod
+    def _order_flow_delta(
+        cls, *, old: tuple[OrderFlowOrder, ...], new: tuple[OrderFlowOrder, ...]
+    ) -> tuple[bool, tuple | SequenceDelta]:
+        # A published order-flow window is a contiguous range of anonymous
+        # arrival ordinals. Align its overlap arithmetically, rather than
+        # constructing two key tables and hashing each historical record.
+        if not old or not new:
+            return bool(old or new), new
+        old_start, new_start = old[0].sequence, new[0].sequence
+        if not (
+            all(order.sequence == old_start + i for i, order in enumerate(old))
+            and all(order.sequence == new_start + i for i, order in enumerate(new))
+        ):
+            # Standalone/custom DTOs may have gaps, duplicates or reordering.
+            return cls._sequence_delta(
+                old=old, new=new, key=cls._KEYED_FIELDS[OrderFlowView]["orders"]
+            )
+        first = max(old_start, new_start)
+        last = min(old_start + len(old), new_start + len(new))
+        if last <= first:
+            return True, new
+        old_i, new_i = first - old_start, first - new_start
+        count = last - first
+        parts: list[RetainedRecords | tuple] = []
+        pending = list(new[:new_i])
+        run_start, run_count = old_i, 0
+        for offset in range(count):
+            index = old_i + offset
+            before, after = old[index], new[new_i + offset]
+            if before is after or cls._exact_equal(before, after):
+                if pending:
+                    parts.append(tuple(pending))
+                    pending.clear()
+                if not run_count:
+                    run_start = index
+                run_count += 1
+            else:
+                if run_count:
+                    parts.append(RetainedRecords(start=run_start, count=run_count))
+                    run_count = 0
+                pending.append(after)
+        if run_count:
+            parts.append(RetainedRecords(start=run_start, count=run_count))
+        pending.extend(new[new_i + count :])
+        if pending:
+            parts.append(tuple(pending))
+        if parts == [RetainedRecords(start=0, count=len(old))]:
+            return False, new
+        if not any(isinstance(part, RetainedRecords) for part in parts):
+            return True, new
+        return True, SequenceDelta(parts=tuple(parts))
 
     @classmethod
     def _sequence_delta(

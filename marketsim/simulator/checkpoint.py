@@ -190,6 +190,9 @@ def _serialize_state(simulator: DailyCalibratedSimulator, next_day: int) -> byte
             detach(market, "output_dir", ".")
             detach(market, "order_book")
             detach(market, "event_queue")
+            detach(market, "_completed_order_flow_index")
+            detach(market, "_resting_observation_cache")
+            detach(market, "_public_order_flow_cache", (None, None, {}))
         detach(simulator, "output_dir", ".")
         try:
             return cloudpickle.dumps(
