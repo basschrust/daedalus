@@ -260,9 +260,10 @@ remain coordinator-owned; every decision completes before routing begins.
 The existing ensemble `--workers` option continues to control independent
 simulation processes, not the in-simulation decision pool.
 
-This implementation uses threads. On standard Python 3.12 the GIL limits
-CPU-bound Python strategy execution, so it is not a guaranteed multicore
-speedup. Profile before enabling it in production. See
+With more than one agent worker, CPU-bound decisions use independent spawned
+processes that remain alive across trading sessions. Each session refreshes
+detached strategy replicas and observation caches from authoritative state.
+Profile before enabling multiple workers in production. See
 [the decision concurrency design](docs/parallel_agent_decisions.md).
 
 ## Parallel ensembles (independent processes)

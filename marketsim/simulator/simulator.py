@@ -927,7 +927,9 @@ class Simulator:
             if state is not None:
                 self._session_state = "failed"
             raise
-        if self.current_time == self.sim_time:
+        if self.current_time == self.sim_time and self.day + 1 >= getattr(
+            self, "days", self.day + 1
+        ):
             self._close_agent_decisions()
 
     def _step(self) -> None:
@@ -1096,6 +1098,7 @@ class Simulator:
     @simulation_ids
     def end_sim(self) -> None:
         """End the simulation and print summary"""
+        self._close_agent_decisions()
         timings = PhaseTimings.for_simulator(self, refresh=True)
         timings.begin_day(-1)
         with timings.measure("finalization.base"):
@@ -1277,6 +1280,8 @@ class Simulator:
                     self.logger.info(f"\nStart-of-Day day: {day} procedure completed.")
         finally:
             self._session_state = "ready" if controller.completed else "failed"
+            if not controller.completed:
+                self._close_agent_decisions()
 
     @simulation_ids
     def eod(self, day: int) -> None:
@@ -1445,7 +1450,13 @@ class Simulator:
                     self.logger.info(f"\nEnd-of-Day day: {day} procedure completed.")
         finally:
             self._session_state = "closed" if controller.completed else "failed"
-        timings.persist(self)
+            if not controller.completed:
+                self._close_agent_decisions()
+        try:
+            timings.persist(self)
+        except BaseException:
+            self._close_agent_decisions()
+            raise
 
     def calculate_eod_risk(self, *, day: int) -> None:
         """Risk uses completed, persisted portfolio and market state."""
@@ -1466,18 +1477,22 @@ class Simulator:
             terminal.write(f"Historical cut-off date: {cutoff_date:%Y-%m-%d}\n")
             terminal.write(f"Simulation start date: {simulation_start:%Y-%m-%d}\n")
 
-        for day in range(self.days):
-            terminal.write(f"\nRunning day {str(day + 1)} out of {self.days}\n")
-            self.sod(day=day)  # start of day
+        try:
+            for day in range(self.days):
+                terminal.write(f"\nRunning day {str(day + 1)} out of {self.days}\n")
+                self.sod(day=day)  # start of day
 
-            for step in range(self.sim_time):
-                self.logger.info(f"Simulation step start: {step}.", end="")
-                self.step()
-                self.show_progress_bar(step)
+                for step in range(self.sim_time):
+                    self.logger.info(f"Simulation step start: {step}.", end="")
+                    self.step()
+                    self.show_progress_bar(step)
 
-            self.eod(day=day)
-            if self.market_realism_report is not None:
-                self.market_realism_report.collect_day(self, day)
+                self.eod(day=day)
+                if self.market_realism_report is not None:
+                    self.market_realism_report.collect_day(self, day)
+
+        finally:
+            self._close_agent_decisions()
 
         terminal.write("\nSimulation complete.")
         terminal.write("\nPreparing summary...\n")

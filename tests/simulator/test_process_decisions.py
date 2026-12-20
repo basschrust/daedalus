@@ -4,10 +4,12 @@ from collections import Counter
 from datetime import date
 from pathlib import Path
 
+import cloudpickle
 import pandas as pd
 import pytest
 
 from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
+from marketsim.simulator.checkpoint import _serialize_state
 from marketsim.simulator.decision_replica import DecisionReplica
 from marketsim.simulator.simulator import Simulator
 
@@ -201,6 +203,7 @@ def mixed_simulator(*, output_dir: Path) -> Simulator:
 
 def experiment(*, root: Path, workers: int, monkeypatch: pytest.MonkeyPatch) -> tuple:
     monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", str(workers))
+    monkeypatch.setenv("DAEDALUS_PROFILE_PHASES", "true")
     sim = mixed_simulator(output_dir=root)
     try:
         # Worker construction excludes all coordinator-owned resources.
@@ -211,14 +214,42 @@ def experiment(*, root: Path, workers: int, monkeypatch: pytest.MonkeyPatch) -> 
             )
         for market in sim.markets.values():
             assert all(type(member) is RegisteredParticipant for member in market.agents.values())
+        pids = ()
+        executor = None
         for day in range(2):
             sim.sod(day=day)
-            for _ in range(10):
+            for tick in range(10):
                 sim.step()
+                if workers > 1 and tick == 0:
+                    current = sim._agent_decision_executor
+                    if day == 0:
+                        executor = current
+                        pids = current.worker_pids
+                        assert len(pids) == workers
+                    else:
+                        assert current is executor
+                        assert current.worker_pids == pids
                 for identity, agent in sim.agents.items():
                     assert agent.order_ids is sim.id_generator.root_ids_for(identity)
             sim.eod(day=day)
-            assert sim._agent_decision_executor is None
+            if day == 0 and workers > 1:
+                assert sim._agent_decision_executor is executor
+                assert executor.worker_pids == pids
+                # A real idle executor contains live processes and pipes.
+                # A periodic checkpoint must exclude it without stopping it.
+                state = cloudpickle.loads(_serialize_state(sim, next_day=1))
+                assert state["simulator"]._agent_decision_executor is None
+                assert sim._agent_decision_executor is executor
+                assert executor.worker_pids == pids
+            if day == 1:
+                assert sim._agent_decision_executor is None
+                if workers > 1:
+                    assert executor.worker_pids == ()
+            if workers > 1:
+                rows = {row["stage"]: row for row in sim._phase_timings.rows()}
+                assert ("decision.worker_startup" in rows) == (day == 0)
+                assert rows["decision.session_refresh"]["calls"] == 1
+                assert rows["decision.worker_session_refresh"]["calls"] == workers
         connection = sim.repository.connection
         tables = tuple(row[0] for row in connection.execute("show tables").fetchall())
         data = {
@@ -248,3 +279,61 @@ def test_spawn_all_builtin_strategies_match_sequential(
     sequential = experiment(root=tmp_path / "serial", workers=1, monkeypatch=monkeypatch)
     parallel = experiment(root=tmp_path / "spawn", workers=4, monkeypatch=monkeypatch)
     assert parallel == sequential
+
+
+def test_failed_sod_closes_idle_workers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "2")
+    sim = mixed_simulator(output_dir=tmp_path)
+    try:
+        sim.sod(day=0)
+        for _ in range(sim.sim_time):
+            sim.step()
+        sim.eod(day=0)
+        executor = sim._agent_decision_executor
+        assert len(executor.worker_pids) == 2
+
+        def fail() -> None:
+            raise RuntimeError("SoD failed")
+
+        monkeypatch.setattr(next(iter(sim.agents.values())), "sod", fail)
+        with pytest.raises(RuntimeError, match="SoD failed"):
+            sim.sod(day=1)
+        assert sim._session_state == "failed"
+        assert sim._agent_decision_executor is None
+        assert executor.worker_pids == ()
+    finally:
+        sim._close_agent_decisions()
+        sim.repository.connection.close()
+
+
+def test_worker_exit_between_sessions_aborts_next_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "2")
+    sim = mixed_simulator(output_dir=tmp_path)
+    try:
+        sim.sod(day=0)
+        for _ in range(sim.sim_time):
+            sim.step()
+        sim.eod(day=0)
+        executor = sim._agent_decision_executor
+        process = executor._processes[0]
+        process.terminate()
+        process.join(timeout=5)
+        assert not process.is_alive()
+
+        sim.sod(day=1)
+        with pytest.raises(RuntimeError, match="Decision worker exited"):
+            sim.step()
+        assert sim.current_time == 0
+        assert sim._session_state == "failed"
+        assert sim._agent_decision_executor is None
+        assert executor.worker_pids == ()
+        assert all(
+            not market._submitted_order_records
+            for market in sim.markets.values()
+            if market.status == "active"
+        )
+    finally:
+        sim._close_agent_decisions()
+        sim.repository.connection.close()

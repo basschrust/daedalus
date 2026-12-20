@@ -133,6 +133,9 @@ class FakeSimulator:
         for agent in self.agents.values():
             agent.eod()
 
+    def _close_agent_decisions(self) -> None:
+        pass
+
     def end_sim(self) -> None:
         self.finished = True
         for agent in self.agents.values():

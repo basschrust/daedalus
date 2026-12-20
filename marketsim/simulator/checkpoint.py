@@ -172,6 +172,9 @@ def _serialize_state(simulator: DailyCalibratedSimulator, next_day: int) -> byte
 
     rng = _save_random_state(simulator)
     try:
+        # Idle workers are runtime-only; restore the live executor after
+        # serializing so periodic checkpoints need not restart the pool.
+        detach(simulator, "_agent_decision_executor")
         detach(simulator, "repository")
         detach(simulator, "logger")
         calibration = getattr(simulator, "daily_risk_calibration", None)
@@ -512,61 +515,66 @@ def run_days(
         raise ValueError("DAEDALUS_CHECKPOINT_EVERY must be an integer") from exc
     if interval < 0:
         raise ValueError("DAEDALUS_CHECKPOINT_EVERY cannot be negative")
-    terminal.write("\nStarting or resuming simulation...\n")
-    for day in range(start_day, simulator.days):
-        day_started = time.perf_counter()
-        terminal.write(f"\nRunning day {day + 1} out of {simulator.days}\n")
-        simulator.sod(day=day)
-        for step in range(simulator.sim_time):
-            simulator.logger.info("Simulation step start: {}.", step)
-            simulator.step()
-            simulator.show_progress_bar(step)
-        simulator.eod(day=day)
-        if simulator.market_realism_report is not None:
-            simulator.market_realism_report.collect_day(simulator, day)
-        trading_seconds = time.perf_counter() - day_started
-        is_last = day + 1 == simulator.days
-        needs_checkpoint = not is_last and (
-            stop_after_day == day + 1 or (interval and (day + 1) % interval == 0)
-        )
-        checkpoint_seconds = None
-        checkpoint_bytes = None
-        if needs_checkpoint:
-            cp_started = time.perf_counter()
-            checkpoint = save_checkpoint(simulator=simulator, next_day=day + 1)
-            if stop_after_day != day + 1:
-                _reopen_periodic_repository(simulator)
-            checkpoint_seconds = time.perf_counter() - cp_started
-            checkpoint_bytes = sum(p.stat().st_size for p in checkpoint.rglob("*") if p.is_file())
-            _trim_periodic_checkpoints(Path(simulator.output_dir))
-        if not is_last:
-            _record_ensemble_timing(
-                simulator,
-                day=day + 1,
-                trading_seconds=trading_seconds,
-                checkpoint_seconds=checkpoint_seconds,
-                checkpoint_bytes=checkpoint_bytes,
+    try:
+        terminal.write("\nStarting or resuming simulation...\n")
+        for day in range(start_day, simulator.days):
+            day_started = time.perf_counter()
+            terminal.write(f"\nRunning day {day + 1} out of {simulator.days}\n")
+            simulator.sod(day=day)
+            for step in range(simulator.sim_time):
+                simulator.logger.info("Simulation step start: {}.", step)
+                simulator.step()
+                simulator.show_progress_bar(step)
+            simulator.eod(day=day)
+            if simulator.market_realism_report is not None:
+                simulator.market_realism_report.collect_day(simulator, day)
+            trading_seconds = time.perf_counter() - day_started
+            is_last = day + 1 == simulator.days
+            needs_checkpoint = not is_last and (
+                stop_after_day == day + 1 or (interval and (day + 1) % interval == 0)
             )
-        else:
-            final_trading_seconds = trading_seconds
-        if stop_after_day == day + 1 and not is_last:
-            return False
+            checkpoint_seconds = None
+            checkpoint_bytes = None
+            if needs_checkpoint:
+                cp_started = time.perf_counter()
+                checkpoint = save_checkpoint(simulator=simulator, next_day=day + 1)
+                if stop_after_day != day + 1:
+                    _reopen_periodic_repository(simulator)
+                checkpoint_seconds = time.perf_counter() - cp_started
+                checkpoint_bytes = sum(
+                    p.stat().st_size for p in checkpoint.rglob("*") if p.is_file()
+                )
+                _trim_periodic_checkpoints(Path(simulator.output_dir))
+            if not is_last:
+                _record_ensemble_timing(
+                    simulator,
+                    day=day + 1,
+                    trading_seconds=trading_seconds,
+                    checkpoint_seconds=checkpoint_seconds,
+                    checkpoint_bytes=checkpoint_bytes,
+                )
+            else:
+                final_trading_seconds = trading_seconds
+            if stop_after_day == day + 1 and not is_last:
+                return False
 
-    run_dir = Path(simulator.output_dir).resolve()
-    cp_started = time.perf_counter()
-    checkpoint = save_checkpoint(simulator=simulator, next_day=simulator.days)
-    _record_ensemble_timing(
-        simulator,
-        day=simulator.days,
-        trading_seconds=final_trading_seconds,
-        checkpoint_seconds=time.perf_counter() - cp_started,
-        checkpoint_bytes=sum(p.stat().st_size for p in checkpoint.rglob("*") if p.is_file()),
-    )
-    _trim_periodic_checkpoints(run_dir)
-    terminal.write("\nSimulation complete. Preparing summary from final checkpoint...\n")
-    _finish_checkpointed_run(run_dir=run_dir)
-    terminal.write("\nSummary complete.\n")
-    return True
+        run_dir = Path(simulator.output_dir).resolve()
+        cp_started = time.perf_counter()
+        checkpoint = save_checkpoint(simulator=simulator, next_day=simulator.days)
+        _record_ensemble_timing(
+            simulator,
+            day=simulator.days,
+            trading_seconds=final_trading_seconds,
+            checkpoint_seconds=time.perf_counter() - cp_started,
+            checkpoint_bytes=sum(p.stat().st_size for p in checkpoint.rglob("*") if p.is_file()),
+        )
+        _trim_periodic_checkpoints(run_dir)
+        terminal.write("\nSimulation complete. Preparing summary from final checkpoint...\n")
+        _finish_checkpointed_run(run_dir=run_dir)
+        terminal.write("\nSummary complete.\n")
+        return True
+    finally:
+        simulator._close_agent_decisions()
 
 
 def resume_run(

@@ -1,4 +1,4 @@
-"""Persistent session-local subprocess shards for detached agent decisions."""
+"""Run-local subprocess shards with session-local decision replicas."""
 
 from __future__ import annotations
 
@@ -46,6 +46,7 @@ class DecisionRequest:
     tasks: tuple[DecisionTask, ...]
     decimal: DecimalContext
     profile: bool
+    initialization: bytes | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,19 +75,10 @@ class DecisionWorker:
     """One spawned process with exclusive session-local replicas for its shard."""
 
     @staticmethod
-    def serve(*, connection: Connection, initialization: bytes) -> None:
+    def serve(*, connection: Connection) -> None:
         try:
-            specs: tuple[DecisionReplica, ...] = cloudpickle.loads(initialization)
-            actors = {spec.identity.agent_id: spec.build() for spec in specs}
-            fields = {spec.identity.agent_id: spec.state_fields for spec in specs}
-            previous = {
-                identity: DecisionReplica.state_groups(actor=actor, fields=fields[identity])
-                for identity, actor in actors.items()
-            }
-            public_transport = PublicObservationTransport()
-            private_transports = {
-                identity: PrivateObservationTransport(agent_id=identity) for identity in actors
-            }
+            session_day: int | None = None
+            membership: tuple[int, ...] = ()
             while True:
                 try:
                     request: DecisionRequest | None = pickle.loads(connection.recv_bytes())
@@ -94,10 +86,49 @@ class DecisionWorker:
                     return
                 if request is None:
                     return
-                if tuple(task.gateway.agent_id for task in request.tasks) != tuple(actors):
-                    raise ValueError("Decision shard membership changed within a session")
                 timings = PhaseTimings(enabled=request.profile)
                 timings.begin_day(request.day)
+                task_ids = tuple(task.gateway.agent_id for task in request.tasks)
+                if session_day != request.day:
+                    if request.initialization is None or (
+                        session_day is not None
+                        and (request.day <= session_day or request.tick != 0)
+                    ):
+                        raise ValueError("Invalid decision session transition")
+                    with timings.measure("decision.worker_session_refresh"):
+                        specs: tuple[DecisionReplica, ...] = cloudpickle.loads(
+                            request.initialization
+                        )
+                        identities = tuple(spec.identity.agent_id for spec in specs)
+                        if (
+                            identities != task_ids
+                            or len(set(identities)) != len(identities)
+                            or (session_day is not None and identities != membership)
+                        ):
+                            raise ValueError("Invalid decision session membership")
+                        # Capture after coordinator SoD/preparation, exactly as with
+                        # session-local spawning. Never carry stale strategy state
+                        # or observation references across an EoD boundary.
+                        actors = {spec.identity.agent_id: spec.build() for spec in specs}
+                        fields = {spec.identity.agent_id: spec.state_fields for spec in specs}
+                        previous = {
+                            identity: DecisionReplica.state_groups(
+                                actor=actor, fields=fields[identity]
+                            )
+                            for identity, actor in actors.items()
+                        }
+                        public_transport = PublicObservationTransport()
+                        private_transports = {
+                            identity: PrivateObservationTransport(agent_id=identity)
+                            for identity in actors
+                        }
+                        membership = identities
+                        session_day = request.day
+                        del specs
+                elif request.initialization is not None or task_ids != membership:
+                    raise ValueError(
+                        "Decision shard membership or initialization changed within a session"
+                    )
                 with timings.measure("decision.worker_decode_public"):
                     views = MappingProxyType(
                         public_transport.decode(
@@ -168,6 +199,7 @@ class AgentDecisionExecutor:
         self._connections: list[Connection] = []
         self._shards: tuple[tuple[int, ...], ...] = ()
         self._closed = False
+        self._session_day: int | None = None
         self._public_transport = PublicObservationTransport()
         self._private_transports: dict[int, PrivateObservationTransport] = {}
 
@@ -199,19 +231,11 @@ class AgentDecisionExecutor:
         self._shards = tuple(
             tuple(decision.gateway.agent_id for decision in group) for group in groups
         )
-        self._private_transports = {
-            identity: PrivateObservationTransport(agent_id=identity)
-            for shard in self._shards
-            for identity in shard
-        }
-        for group in groups:
-            initialization = cloudpickle.dumps(
-                tuple(DecisionReplica.capture(actor=decision.agent) for decision in group)
-            )
+        for _ in groups:
             parent, child = self._context.Pipe()
             process = self._context.Process(
                 target=DecisionWorker.serve,
-                kwargs={"connection": child, "initialization": initialization},
+                kwargs={"connection": child},
                 name=f"daedalus-agent-{len(self._processes)}",
                 daemon=True,
             )
@@ -233,6 +257,9 @@ class AgentDecisionExecutor:
     ) -> list[tuple[Instruction, ...]]:
         if self._closed:
             raise RuntimeError("Decision executor is closed")
+        if self._processes and len(jobs) <= 1:
+            self.close(abort=True)
+            raise ValueError("Decision membership changed within a run")
         if self.workers == 1 or len(jobs) <= 1:
             return [
                 context.run(self._execute, decision=decision, timings=timings)
@@ -246,8 +273,33 @@ class AgentDecisionExecutor:
                 if not self._processes:
                     with timings.measure("decision.worker_startup"):
                         self._start(decisions=decisions)
-                if set(by_id) != {identity for group in self._shards for identity in group}:
-                    raise ValueError("Decision membership changed within a session")
+                if len(by_id) != len(decisions) or set(by_id) != {
+                    identity for group in self._shards for identity in group
+                }:
+                    raise ValueError("Decision membership changed within a run")
+                refresh = self._session_day != day
+                if refresh:
+                    if self._session_day is not None and (day <= self._session_day or tick != 0):
+                        raise ValueError("Invalid decision session transition")
+                    with timings.measure("decision.session_refresh"):
+                        initializations = {
+                            shard: cloudpickle.dumps(
+                                tuple(
+                                    DecisionReplica.capture(actor=by_id[identity].agent)
+                                    for identity in shard
+                                ),
+                                protocol=5,
+                            )
+                            for shard in self._shards
+                        }
+                        self._public_transport = PublicObservationTransport()
+                        self._private_transports = {
+                            identity: PrivateObservationTransport(agent_id=identity)
+                            for identity in by_id
+                        }
+                    self._session_day = day
+                else:
+                    initializations = {}
                 with timings.measure("decision.worker_send"):
                     with timings.measure("decision.worker_send.public_encode"):
                         public = self._public_transport.encode(
@@ -269,12 +321,23 @@ class AgentDecisionExecutor:
                         with timings.measure("decision.worker_send.request_encode"):
                             payload = pickle.dumps(
                                 DecisionRequest(
-                                    day, tick, public, tasks, getcontext().copy(), timings.enabled
+                                    day,
+                                    tick,
+                                    public,
+                                    tasks,
+                                    getcontext().copy(),
+                                    timings.enabled,
+                                    initialization=initializations.get(shard),
                                 ),
                                 protocol=5,
                             )
                         with timings.measure("decision.worker_send.transport"):
-                            connection.send_bytes(payload)
+                            try:
+                                connection.send_bytes(payload)
+                            except (BrokenPipeError, OSError) as exc:
+                                raise RuntimeError(
+                                    f"Decision worker exited for shard {shard}"
+                                ) from exc
                 responses = {}
                 pending = dict(zip(self._connections, self._shards, strict=True))
                 with timings.measure("decision.worker_receive"):
@@ -350,3 +413,4 @@ class AgentDecisionExecutor:
         self._connections.clear()
         self._processes.clear()
         self._private_transports.clear()
+        self._public_transport = PublicObservationTransport()

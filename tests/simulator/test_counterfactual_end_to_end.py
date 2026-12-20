@@ -65,6 +65,8 @@ def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
         "agents": {"noise": noise},
     }
 
+    monkeypatch.setenv("DAEDALUS_CHECKPOINT_EVERY", "1")
+
     def run(name, *, added=None, pause=False, perturbation=0, workers=1):
         monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", str(workers))
         directory = tmp_path / name
