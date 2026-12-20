@@ -22,6 +22,7 @@ from marketsim.portfolio.fingerprint import PortfolioFingerprint
 from marketsim.settlement.reconciliation import AccountingReports
 from marketsim.simulator.simulator import Simulator
 from marketsim.utils.id_generator import IdGenerator, use_id_generator
+from tests.market_test_session import MarketTestSession
 from tests.settlement.test_accounting_reconciliation import EodStore
 
 
@@ -111,11 +112,7 @@ def run_simulation(
     for agent in agents:
         agent.credit_cash(amount=Decimal(100000))
     for venue in tradable:
-        if isolated:
-            for agent in agents:
-                venue.register_participant(agent_id=agent.agent_id, group=agent.group)
-        else:
-            venue.add_agents(agents)
+        MarketTestSession.register(market=venue, agents=agents)
     sim = object.__new__(Simulator)
     sim.id_generator = ids
     sim.day = sim.current_time = 0

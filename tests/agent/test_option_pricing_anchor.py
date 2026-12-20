@@ -9,6 +9,7 @@ from marketsim.market.fourheap.exchange_events import CancelAllOrders
 from marketsim.market.fourheap.order import Order
 from marketsim.market.instruments.option import Option
 from marketsim.market.instruments.security import Security
+from tests.market_test_session import MarketTestSession
 from tests.standalone_actions import StandaloneActions
 
 
@@ -80,7 +81,7 @@ def test_zero_history_option_mm_submits_real_orders(option, repository, monkeypa
             "option_untraded_daily_volume_limit": 60,
         },
     )
-    option.add_agents([maker])
+    MarketTestSession.register(market=option, agents=[maker])
     option.sod()
     monkeypatch.setattr(maker, "calculate_greeks", lambda: None)
     monkeypatch.setattr(maker, "hedge", lambda *, current_time: None)

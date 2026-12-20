@@ -14,6 +14,7 @@ from marketsim.market.fourheap.event_queue import EventQueue
 from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.router import MarketMessageRouter
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
 from marketsim.market.market_data.participant_publisher import ParticipantViewPublisher
 from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.market_data.trading_parameters_publisher import TradingParametersPublisher
@@ -106,7 +107,7 @@ def noise(markets, *, monkeypatch, **config):
     actor.rng_streams = LogicalTimeStreams(12345)
     actor.private_values = PrivateValues(q_max=actor.q_max, val_var=1, stream_seed=654)
     for venue in markets.values():
-        venue.agents[17] = actor
+        venue.agents[17] = RegisteredParticipant(agent_id=actor.agent_id, group=actor.group)
     return actor
 
 
@@ -141,7 +142,8 @@ def dispatch(actor, markets, controller, views):
         )
 
 
-def execute(markets, controller):
+def execute(markets, controller, actor):
+    actors = {actor.agent_id: actor}
     with controller.phase(TickPhase.SEAL):
         for venue in markets.values():
             venue.event_queue.seal_tick(controller.tick)
@@ -159,10 +161,10 @@ def execute(markets, controller):
             if asset_id in batches:
                 batch = batches[asset_id]
                 settlement.settle_batch(
-                    batch=batch, portfolios={i: a.portfolio for i, a in venue.agents.items()}
+                    batch=batch, portfolios={i: a.portfolio for i, a in actors.items()}
                 )
                 for leg in batch.legs:
-                    venue.agents[leg.agent_id].on_execution(execution=leg, terms=batch.terms)
+                    actors[leg.agent_id].on_execution(execution=leg, terms=batch.terms)
     with controller.phase(TickPhase.VALUATION):
         pass
 
@@ -308,7 +310,7 @@ def test_withdrawal_is_a_message_and_does_not_cancel_new_same_tick_quote(monkeyp
     dispatch(actor, markets, controller, views)
     assert old_root in venue.order_book.buy_unmatched.order_dict
     assert len(venue._exchange_command_results) == 0
-    execute(markets, controller)
+    execute(markets, controller, actor)
     assert old_root not in venue.order_book.buy_unmatched.order_dict
     assert len(venue.order_book.buy_unmatched.order_dict) == 1
     assert venue._exchange_command_results[0].status == "APPLIED"

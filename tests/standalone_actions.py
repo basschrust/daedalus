@@ -6,6 +6,7 @@ and causality tests must use Agent.take_action through the real gateway.
 """
 
 import math
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from marketsim.agent import hbl_agent
@@ -41,9 +42,15 @@ class StandaloneActions:
         """
         result = dict(actors)
         for market in markets.values():
-            for identity, peer in market.agents.items():
+            for identity, member in market.agents.items():
                 if identity in result:
                     continue
+                peer = SimpleNamespace(
+                    agent_id=identity,
+                    group=member.group,
+                    portfolio=Mock(agent_id=identity),
+                    on_execution=Mock(),
+                )
                 peer.position = {}
                 peer.futures_position = {}
                 peer.futures_value = {}

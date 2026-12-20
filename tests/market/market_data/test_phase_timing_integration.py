@@ -14,6 +14,7 @@ from marketsim.agent.helpers.rng import current_logical_time, random_value
 from marketsim.market.fourheap.event_queue import EventQueue
 from marketsim.market.gateway.market_gateway import MarketGateway
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
 from marketsim.market.market_data.market_view import MarketView
 from marketsim.market.market_data.participant_view import ParticipantView
 from marketsim.market.price import Price
@@ -80,7 +81,8 @@ def build_scenario(tmp_path: Path, *, enabled: bool) -> Simulator:
     market.reference_price = market.last_traded_price = Price(100)
     market.market_type = "continuous"
     market.logger = Mock()
-    market.agents = {i: Participant(i) for i in (1, 2)}
+    actors = {i: Participant(i) for i in (1, 2)}
+    market.agents = {i: RegisteredParticipant(agent_id=i, group="test") for i in actors}
     market.agent_groups = {"test"}
     market.orders_by_agent_type = {"test": defaultdict(int)}
     market.trade_stats = {}
@@ -103,12 +105,17 @@ def build_scenario(tmp_path: Path, *, enabled: bool) -> Simulator:
     market.event_queue = EventQueue(rand_seed=123, asset_id=7)
     # The real matching engine/audits run, but unrelated DB/accounting is mocked.
     market.record_market_execution = Mock()
-    market.close_session = Mock()
+    market.eod_status = "open"
+
+    def close_session():
+        market.eod_status = "closing"
+
+    market.close_session = Mock(side_effect=close_session)
     market.finalize_session_prices = Mock()
     market.prepare_expiry = Mock(return_value=None)
     market.persist_eod = Mock()
     sim.markets = {7: market}
-    sim.agents = market.agents.copy()
+    sim.agents = actors
     return sim
 
 

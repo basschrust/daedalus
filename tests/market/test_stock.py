@@ -149,17 +149,15 @@ def test_stock_plotting_inputs_do_not_change_reference_price(stock_factory, hist
 
 def test_stock_inherits_security_operations(stock_factory):
     stock = stock_factory()
-    for method in ("sod", "eod", "step", "add_orders", "show_summary"):
+    for method in ("sod", "close_session", "persist_eod", "step", "add_orders", "show_summary"):
         assert callable(getattr(stock, method))
 
 
 def test_stock_registers_agents(stock_factory):
     stock = stock_factory()
-    agent = MagicMock()
-    agent.get_id.return_value = 42
-    agent.group = "noise"
-    stock.add_agents([agent])
-    assert stock.agents[42] is agent
+    stock.register_participant(agent_id=42, group="noise")
+    assert stock.agents[42].agent_id == 42
+    assert stock.agents[42].group == "noise"
     assert "noise" in stock.agent_groups
 
 

@@ -9,32 +9,14 @@ same-purpose draw. The scope contains no RNG, draw counter, or actor state.
 from __future__ import annotations
 
 import random
-from contextlib import contextmanager
-from contextvars import ContextVar
 
 import numpy as np
 
-from marketsim.utils.seed import LogicalTimeStreams, PurposeStreams, logical_event_index
-
-_logical_time: ContextVar[tuple[int, int] | None] = ContextVar(
-    "daedalus_logical_time", default=None
+from marketsim.utils.logical_time import (
+    current_logical_time as current_logical_time,
+    logical_tick as logical_tick,
 )
-
-
-def current_logical_time() -> tuple[int, int] | None:
-    """Return the immutable dispatch coordinates, or None outside a tick."""
-    return _logical_time.get()
-
-
-@contextmanager
-def logical_tick(*, day: int, tick: int):
-    """Bind a logical event clock for one execution scope (also in workers)."""
-    logical_event_index(day, tick)  # validate before changing context
-    token = _logical_time.set((day, tick))
-    try:
-        yield
-    finally:
-        _logical_time.reset(token)
+from marketsim.utils.seed import LogicalTimeStreams, PurposeStreams
 
 
 def _rng_for(agent, purpose: str | None, asset_id: int | None, slot: str):

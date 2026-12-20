@@ -32,7 +32,6 @@ from marketsim.settlement.engine import SettlementEngine
 from marketsim.settlement.execution import ExecutionLeg, SettlementTerms
 from marketsim.utils.id_generator import id_generator
 from marketsim.utils.session_phases import SessionContext, SessionPhase
-from marketsim.utils.tick_phases import TickContext
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -40,7 +39,6 @@ if TYPE_CHECKING:
     from database.connectors.duckdb_storage import Repository
 
     from marketsim.market import Future, Security
-    from marketsim.market.fourheap import MatchedOrder
     from marketsim.market.gateway.market_gateway import MarketGateway
     from marketsim.market.market_data.market_view import MarketView
     from marketsim.market.market_data.participant_view import ParticipantView
@@ -363,47 +361,6 @@ class Agent(ABC):
             fx_rate_provider=self.fx_rate_provider,
         )
         self._warn_negative_equity(self.portfolio_value, day=self.current_day)
-
-    def record_trade(self, matched_order: MatchedOrder) -> None:
-        """Standalone cash-instrument fill, using the existing market registry."""
-        if TickContext.current() is not None:
-            raise RuntimeError("Managed trades must settle through the portfolio")
-        market = self.markets[matched_order.order.asset_id]
-        self.portfolio.record_cash_fill(
-            asset_id=matched_order.order.asset_id,
-            tick=matched_order.time,
-            quantity=matched_order.order.order_type * matched_order.order.quantity,
-            price=Decimal(matched_order.price),
-            multiplier=(
-                Decimal(str(market.multiplier))
-                if market.instrument_class == "option"
-                else Decimal(1)
-            ),
-            currency=market.currency,
-        )
-
-    def record_futures_trade(self, matched_order: MatchedOrder) -> None:
-        """Standalone futures fill; preserve the direct accounting fixture API."""
-        if TickContext.current() is not None:
-            raise RuntimeError("Managed trades must settle through the portfolio")
-        contract = self.markets[matched_order.order.asset_id]
-        self.logger.info(f"Recording futures trade on futures {matched_order}")
-        self.portfolio.record_futures_fill(
-            asset_id=contract.asset_id,
-            tick=matched_order.time,
-            quantity=matched_order.order.order_type * matched_order.order.quantity,
-            execution_price=Decimal(str(contract.last_traded_price)),
-            multiplier=Decimal(str(contract.multiplier)),
-            rate=Decimal(str(contract.margin_rate)),
-            currency=contract.currency,
-        )
-
-    def apply_execution(self, *, execution: ExecutionLeg, terms: SettlementTerms) -> None:
-        """Standalone adapter. Managed settlement operates on portfolios directly."""
-        if TickContext.current() is not None:
-            raise RuntimeError("Managed settlement must target the portfolio directly")
-        self.portfolio.apply_execution(execution=execution, terms=terms)
-        self.on_execution(execution=execution, terms=terms)
 
     def on_execution(self, *, execution: ExecutionLeg, terms: SettlementTerms) -> None:
         """Strategy feedback after financial settlement; no accounting responsibility."""

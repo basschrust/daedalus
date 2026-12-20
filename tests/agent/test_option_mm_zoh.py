@@ -1,6 +1,7 @@
 from unittest.mock import patch
 
 from marketsim.agent.option_market_maker_zoh import OptionMMZOHAgent
+from tests.market_test_session import MarketTestSession
 from tests.standalone_actions import StandaloneActions
 
 
@@ -11,7 +12,7 @@ def test_option_mm_handles_empty_order_book(
 
     # Register the agent, as Simulator.add_agents() does.
     if agent_option_mm.agent_id not in option_market.agents:
-        option_market.add_agents([agent_option_mm])
+        MarketTestSession.register(market=option_market, agents=[agent_option_mm])
 
     with (
         patch.object(

@@ -1,9 +1,10 @@
 """Lifecycle publications are detached from both venue and participant objects."""
 
 import pickle
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -70,8 +71,9 @@ def test_registration_and_closing_metrics_keep_only_detached_values() -> None:
         1: RegisteredParticipant(agent_id=1, group="maker"),
         2: RegisteredParticipant(agent_id=2, group="noise"),
     }
-    with pytest.raises(RuntimeError, match="cannot retain"):
-        market.add_agents([Mock()])
+    assert not hasattr(market, "add_agents")
+    with pytest.raises(RuntimeError, match="must be published"):
+        market.derivative_open_interest_row(day=0)
     with pytest.raises(ValueError, match="already registered"):
         market.register_participant(agent_id=1, group="maker")
     agents = {
@@ -100,3 +102,35 @@ def test_registration_and_closing_metrics_keep_only_detached_values() -> None:
     assert metrics.blocked_quote_calls == 1
     assert metrics.maker_groups == frozenset({"maker"})
     assert not hasattr(metrics, "participants")
+
+
+def test_closing_requires_current_metrics_before_any_persistence(tmp_path: Path) -> None:
+    repository = Mock()
+    market = Security(repository=repository, output_dir=tmp_path)
+    market.sod()
+    market.close_session()
+    repository.reset_mock()
+
+    # Even a venue without participants requires an explicit empty aggregate.
+    with pytest.raises(RuntimeError, match="must be published"):
+        market.persist_eod()
+    assert market.current_day == 0
+    assert market.eod_status == "closing"
+    assert repository.mock_calls == []
+
+    metrics = MarketClosingMetrics.capture(
+        asset_id=market.asset_id, day=0, instrument_class="stock", participants={}
+    )
+    with pytest.raises(ValueError, match="venue/session/membership"):
+        market.publish_participant_metrics(metrics=replace(metrics, day=1))
+    with pytest.raises(ValueError, match="venue/session/membership"):
+        market.publish_participant_metrics(metrics=replace(metrics, participant_ids=(99,)))
+    market.publish_participant_metrics(metrics=metrics)
+
+    # A change in registry after publication cannot reuse a stale aggregate.
+    market.register_participant(agent_id=1, group="test")
+    with pytest.raises(ValueError, match="venue/session/membership"):
+        market.persist_eod()
+    assert market.current_day == 0
+    assert market.eod_status == "closing"
+    assert repository.mock_calls == []

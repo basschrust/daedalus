@@ -12,8 +12,10 @@ from marketsim.agent.regime_trader import RegimeTraderAgent
 from marketsim.market.fourheap.event_queue import EventQueue
 from marketsim.market.fourheap.order import Order
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
 from marketsim.market.market_data.order_flow_publisher import OrderFlowPublisher
 from marketsim.market.market_data.publisher import MarketViewPublisher
+from marketsim.market.market_data.strategy_inputs_publisher import StrategyInputsPublisher
 from marketsim.market.price import Price
 from marketsim.portfolio.account import Portfolio
 from marketsim.utils.distributed_ids import MarketChildIds
@@ -171,6 +173,7 @@ def test_seal_barrier_covers_all_venues_and_execution_is_market_scoped():
 def test_shared_sentiment_is_prepared_and_not_changed_by_agent_order():
     market = market_fixture()
     market.rng_streams = LogicalTimeStreams(123)
+    agents = {}
     for i in (1, 2):
         agent = object.__new__(RegimeTraderAgent)
         agent.portfolio = Portfolio(agent_id=i, instrument_classes={})
@@ -182,15 +185,19 @@ def test_shared_sentiment_is_prepared_and_not_changed_by_agent_order():
             "bullish_probability": 0.4,
             "bearish_probability": 0.4,
         }
-        market.agents[i] = agent
+        agent.markets = {market.asset_id: market}
+        agents[i] = agent
+        market.agents[i] = RegisteredParticipant(agent_id=i, group="test")
     controller = TickController(day=0, tick=0)
     with controller.phase(TickPhase.PREPARATION), logical_tick(day=0, tick=0):
-        RegimeTraderAgent.prepare_market_sentiment(market, current_time=0)
+        StrategyInputsPublisher.prepare_market_sentiment(
+            market=market, participants=tuple(agents.values()), day=0, tick=0
+        )
     expected = dict(market.regime_sentiment)
     with controller.phase(TickPhase.DECISION):
         for i in (2, 1):
             with controller.actor(i):
-                assert market.agents[i]._market_regime(market, 0) == expected["regime"]
+                assert agents[i]._market_regime(market, 0) == expected["regime"]
     assert market.regime_sentiment == expected
 
 
@@ -305,6 +312,8 @@ def test_simulator_step_orchestrates_all_markets_and_agents(monkeypatch):
     previous_views = sim.market_views
     events.clear()
     sim.agents = {}
+    for market in markets.values():
+        market.agents.clear()
     sim.step()
     assert sim.current_time == 2
     assert all(v.tick == 0 and v.best_bid is None for v in previous_views.values())

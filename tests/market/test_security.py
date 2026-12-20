@@ -1,4 +1,5 @@
 from marketsim.market import Security
+from tests.market_test_session import MarketTestSession
 
 ############  test functions  ##################
 
@@ -50,7 +51,7 @@ def test_sod_on_abandoned_security(security_abandoned: Security):
 def test_eod_no_sod(security: Security):
     security.current_time = 3
     security.current_day = 5
-    security.eod()
+    MarketTestSession.close(market=security)
 
     assert security.current_time == 3, "Security during  should have the current time unchanged a"
     assert security.current_day == 5, "Security not started day doesn't roll date"
@@ -62,7 +63,7 @@ def test_eod_after_sod(security: Security):
     security.current_day = 3
     security.sod()
     # yet fails as no trades and not filled
-    security.eod()
+    MarketTestSession.close(market=security)
 
     assert security.current_day == 4, "Security should have the date rolled"
     assert security.current_time == 0, "EoD resets the current time"

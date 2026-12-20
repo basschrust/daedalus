@@ -4,7 +4,7 @@ import pickle
 from collections import defaultdict
 from dataclasses import FrozenInstanceError, replace
 from decimal import Decimal
-from types import MappingProxyType, SimpleNamespace
+from types import MappingProxyType
 from unittest.mock import Mock
 
 import pytest
@@ -19,6 +19,7 @@ from marketsim.market.gateway.router import MarketMessageRouter
 from marketsim.market.instruments.future import Future
 from marketsim.market.instruments.security import Security
 from marketsim.market.market_data.arbitrage_publisher import ArbitrageInputsPublisher
+from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
 from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.price import Price
 from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds
@@ -57,11 +58,7 @@ def venue(
     market.reference_price = market.last_traded_price = Price(price)
     market.market_type = "continuous"
     market.logger = Mock()
-    market.agents = {
-        3: SimpleNamespace(
-            agent_id=3, group="peer", portfolio=Mock(agent_id=3), on_execution=Mock()
-        )
-    }
+    market.agents = {3: RegisteredParticipant(agent_id=3, group="peer")}
     market.agent_groups = {"peer", "arbitrage"}
     market.orders_by_agent_type = {group: defaultdict(int) for group in market.agent_groups}
     market.trade_stats = {}
@@ -120,7 +117,7 @@ def scenario(monkeypatch, *, fair=3000, two_futures=False, two_stocks=False, **c
     agent.sim_time = 40
     agent.record_valuation = Mock()
     for market in agent.markets.values():
-        market.agents[17] = agent
+        market.agents[17] = RegisteredParticipant(agent_id=agent.agent_id, group=agent.group)
     return agent, markets, future, stock
 
 

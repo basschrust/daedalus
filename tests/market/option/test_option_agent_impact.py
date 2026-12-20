@@ -2,6 +2,7 @@ from decimal import Decimal
 
 from marketsim.agent import Agent
 from marketsim.market import Option, Price
+from tests.market_test_session import MarketTestSession
 
 ######## test functions  ######
 
@@ -9,7 +10,9 @@ from marketsim.market import Option, Price
 def test_cf_after_expiry_call(
     agent_long_call_option_expiration_day: Agent, option_call_at_expiration_itm: Option
 ):
-    option_call_at_expiration_itm.eod()
+    MarketTestSession.close(
+        market=option_call_at_expiration_itm, agents=(agent_long_call_option_expiration_day,)
+    )
     agent_long_call_option_expiration_day.eod()
     # premium: 167 - 90 = 77, position 10
 
@@ -31,7 +34,9 @@ def test_cf_after_expiry_call(
 def test_cf_after_expiry_put(
     agent_long_put_option_expiration_day: Agent, option_put_at_expiration_itm: Option
 ):
-    option_put_at_expiration_itm.eod()
+    MarketTestSession.close(
+        market=option_put_at_expiration_itm, agents=(agent_long_put_option_expiration_day,)
+    )
     agent_long_put_option_expiration_day.eod()
     # premium: 170-167 = 3, position 10
 
@@ -53,7 +58,9 @@ def test_cf_after_expiry_put(
 def test_cf_after_expiry_call_otm(
     agent_long_call_option_expiration_day_otm: Agent, option_call_at_expiration_otm: Option
 ):
-    option_call_at_expiration_otm.eod()
+    MarketTestSession.close(
+        market=option_call_at_expiration_otm, agents=(agent_long_call_option_expiration_day_otm,)
+    )
     agent_long_call_option_expiration_day_otm.eod()
     # Premium: 0, position 10
 
@@ -76,7 +83,9 @@ def test_cf_after_expiry_call_otm(
 def test_cf_after_expiry_put_otm(
     agent_long_put_option_expiration_day_otm: Agent, option_put_at_expiration_otm: Option
 ):
-    option_put_at_expiration_otm.eod()
+    MarketTestSession.close(
+        market=option_put_at_expiration_otm, agents=(agent_long_put_option_expiration_day_otm,)
+    )
     agent_long_put_option_expiration_day_otm.eod()
     # strike 165,  spot 167
     # Premium: 0

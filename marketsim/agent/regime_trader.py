@@ -126,36 +126,6 @@ class RegimeTraderAgent(Agent):
             slot=slot,
         )
 
-    @classmethod
-    def prepare_market_sentiment(
-        cls,
-        market: Security,
-        *,
-        current_time: int,
-        participants: tuple[Agent, ...] | None = None,
-    ) -> None:
-        """Resolve one market-level sentiment process before strategy dispatch."""
-        TickContext.require(TickPhase.PREPARATION, asset_id=market.asset_id, tick=current_time)
-        if market.status != "active" or not market.is_tradable:
-            return
-        users = [
-            agent
-            for agent in (market.agents.values() if participants is None else participants)
-            if isinstance(agent, cls) and agent._fundamental_signal(market) is None
-        ]
-        if not users:
-            return
-        # All consumers of one market process must agree on its parameters.
-        # Never let the first dispatched agent silently choose them.
-        keys = ("regime_switch_probability", "bullish_probability", "bearish_probability")
-        owner = min(users, key=lambda agent: agent.agent_id)
-        expected = tuple(owner.configuration[key] for key in keys)
-        if any(tuple(agent.configuration[key] for key in keys) != expected for agent in users):
-            raise ValueError(
-                f"Conflicting shared sentiment parameters for market {market.asset_id}"
-            )
-        owner._advance_market_regime(market, current_time)
-
     def _market_regime(self, market, current_time: int) -> int:
         context = TickContext.current()
         if context is not None:

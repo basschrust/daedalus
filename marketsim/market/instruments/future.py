@@ -12,7 +12,6 @@ from marketsim.market.price import Price
 from marketsim.plot.candle import plot_candlestick_derivative
 from marketsim.settlement.daily import ExpiryBatch
 from marketsim.settlement.execution import SettlementTerms
-from marketsim.utils.session_phases import SessionContext
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
@@ -63,13 +62,6 @@ class Future(Security):
 
     def save(self):
         self.repository.save_future(self)
-
-    def record_trade(self, matched_order: MatchedOrder) -> None:
-        """Standalone combined recording, retaining the existing futures API."""
-        if TickContext.current() is not None or self.has_managed_participants:
-            raise RuntimeError("Managed trades must use detached settlement batches")
-        self.record_market_execution(matched_order=matched_order)
-        self.agents[matched_order.order.agent_id].record_futures_trade(matched_order=matched_order)
 
     def record_market_execution(self, matched_order: MatchedOrder) -> None:
         TickContext.require(TickPhase.EXECUTION, asset_id=self.asset_id, tick=matched_order.time)
@@ -141,10 +133,6 @@ class Future(Security):
         super().complete_expiry(batch=batch)
         self.logger.info("Final settlement day!")
         self.status = "expired"
-        if SessionContext.current() is None:
-            # Only the standalone adapter has participant objects.
-            for agent_id in batch.participant_ids:
-                self.agents[agent_id].retire_expired_future(contract=self)
 
     def persist_eod(self) -> None:
         if self.eod_status == "closed":
@@ -198,11 +186,6 @@ class Future(Security):
             self.logger.info(f"Future {self} EoD completed for day: {self.current_day - 1}")
         else:
             raise RuntimeError(f"Cannot persist market in state {self.eod_status}")
-
-    def exercise(self) -> int | None:
-        """Standalone expiry adapter, retaining the existing return convention."""
-        self.logger.info(f"Checking Future Expiration: {self.name}")
-        return 0 if self._settle_expiry_standalone() is None else None
 
     def get_theoretical_history(self) -> pd.Series:
         parts = []

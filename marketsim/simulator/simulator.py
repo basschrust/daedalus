@@ -954,17 +954,12 @@ class Simulator:
                     with timings.measure("preparation.venue_state"):
                         for market in active_markets:
                             market.prepare_tick(current_time=tick)
-                            if getattr(self, "_lifecycle_views", None):
-                                StrategyInputsPublisher.prepare_market_sentiment(
-                                    market=market,
-                                    participants=tuple(self.agents[i] for i in market.agents),
-                                    day=self.day,
-                                    tick=tick,
-                                )
-                            else:
-                                RegimeTraderAgent.prepare_market_sentiment(
-                                    market, current_time=tick
-                                )
+                            StrategyInputsPublisher.prepare_market_sentiment(
+                                market=market,
+                                participants=tuple(self.agents[i] for i in market.agents),
+                                day=self.day,
+                                tick=tick,
+                            )
 
                     # All venues must finish preparation before any view is captured.
                     # Build a fresh batch and publish it atomically, once per tick.
@@ -1377,10 +1372,7 @@ class Simulator:
                 ):
                     for asset_id in market_order:
                         market = self.markets[asset_id]
-                        if (
-                            getattr(self, "_lifecycle_views", None)
-                            and market.eod_status == "closing"
-                        ):
+                        if market.eod_status == "closing":
                             market.publish_participant_metrics(
                                 metrics=self._closing_market_metrics(market=market)
                             )

@@ -3,6 +3,7 @@ from decimal import Decimal
 from marketsim.agent import Agent, MMZOHAgent, NoiseAgent
 from marketsim.market import Price, Security
 from marketsim.market.fourheap import Order
+from tests.market_test_session import MarketTestSession
 
 # from tests.conftest import stock_tnt
 
@@ -19,8 +20,8 @@ def test_valuation_after_two_trades(
     buy_order_101_mit: Order,
 ):
 
-    stock_tnt.add_agents([agent_mm, agent_noise])
-    stock_mit.add_agents([agent_mm, agent_noise])
+    MarketTestSession.register(market=stock_tnt, agents=[agent_mm, agent_noise])
+    MarketTestSession.register(market=stock_mit, agents=[agent_mm, agent_noise])
     stock_mit.sod()
     stock_tnt.sod()
 
@@ -35,12 +36,14 @@ def test_valuation_after_two_trades(
     stock_mit.add_orders([sell_order_101_mit, buy_order_101_mit])
 
     new_orders_matched = stock_tnt.step(2)
-    for matched_order in new_orders_matched:
-        stock_tnt.record_trade(matched_order=matched_order)
+    MarketTestSession.settle_matches(
+        market=stock_tnt, matched_orders=new_orders_matched, agents=(agent_mm, agent_noise), tick=2
+    )
 
     new_orders_matched = stock_mit.step(2)
-    for matched_order in new_orders_matched:
-        stock_mit.record_trade(matched_order=matched_order)
+    MarketTestSession.settle_matches(
+        market=stock_mit, matched_orders=new_orders_matched, agents=(agent_mm, agent_noise), tick=2
+    )
 
     for agent in [agent_mm, agent_noise]:
         agent.record_valuation(current_time=2)

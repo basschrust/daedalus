@@ -19,6 +19,7 @@ from marketsim.settlement.execution import ExecutionLeg, SettlementBatch, Settle
 from marketsim.simulator.simulator import Simulator
 from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.tick_phases import TickContext, TickController, TickPhase
+from tests.market_test_session import MarketTestSession
 
 
 @pytest.fixture
@@ -195,7 +196,7 @@ def test_real_simulator_does_not_mutate_portfolios_during_execution(monkeypatch,
     for actor in actors:
         actor.cash = {"PLN": Decimal(100000)}
     for market in markets:
-        market.add_agents(actors)
+        MarketTestSession.register(market=market, agents=actors)
         market.sod()
         for actor, side in zip(actors, (1, -1)):
             market.add_orders(

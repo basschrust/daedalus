@@ -16,6 +16,7 @@ from marketsim.settlement.execution import SettlementTerms
 from marketsim.simulator.simulator import Simulator
 from marketsim.utils.session_phases import SessionContext, SessionController, SessionPhase
 from marketsim.utils.tick_phases import TickController, TickPhase
+from tests.market_test_session import MarketTestSession
 
 
 def account(identity: int) -> Portfolio:
@@ -211,7 +212,7 @@ def test_managed_expiry_and_later_sessions(tmp_path, monkeypatch):
         for _ in range(2)
     ]
     for market in (stock, option, expired, survivor):
-        market.add_agents(actors)
+        MarketTestSession.register(market=market, agents=actors)
     sim = object.__new__(Simulator)
     sim.seed = 67
     sim.day = sim.current_time = 0
@@ -323,9 +324,9 @@ def test_standalone_option_exercise_retains_payoff_and_audit(
         group="passive",
         output_dir=tmp_path,
     )
-    option.add_agents([holder])
+    MarketTestSession.register(market=option, agents=[holder])
     holder.position[option.asset_id] = 2
-    assert option.exercise() == 0
+    assert option.prepare_expiry() is None
     assert holder.position[option.asset_id] == 2
     assert repo.save_option_expiration.call_count == 0
     option.current_day = holder.current_day = 1
@@ -347,5 +348,5 @@ def test_standalone_option_exercise_retains_payoff_and_audit(
     audit = repo.save_option_expiration.call_args.kwargs["option_expiration_df"]
     assert audit.iloc[0]["exercise_price"] == spot
     assert audit.iloc[0]["premium"] == expected
-    assert option.exercise() == 0
+    assert option.prepare_expiry() is None
     assert repo.save_option_expiration.call_count == 1

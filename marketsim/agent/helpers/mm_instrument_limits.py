@@ -146,18 +146,6 @@ class InstrumentLimitMixin:
         if execution.asset_id in self.daily_executed_volume_by_asset:
             self.daily_executed_volume_by_asset[execution.asset_id] += execution.quantity
 
-    def record_trade(self, matched_order):
-        super().record_trade(matched_order)
-        asset_id = matched_order.order.asset_id
-        if asset_id in self.daily_executed_volume_by_asset:
-            self.daily_executed_volume_by_asset[asset_id] += int(matched_order.order.quantity)
-
-    def record_futures_trade(self, matched_order):
-        super().record_futures_trade(matched_order)
-        asset_id = matched_order.order.asset_id
-        if asset_id in self.daily_executed_volume_by_asset:
-            self.daily_executed_volume_by_asset[asset_id] += int(matched_order.order.quantity)
-
     def sod(self):
         super().sod()
         for asset_id in self.daily_executed_volume_by_asset:

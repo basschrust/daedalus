@@ -15,6 +15,7 @@ from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway import MarketGateway, OrderInstruction
 from marketsim.market.gateway.router import MarketMessageRouter
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
 from marketsim.market.market_data.participant_publisher import ParticipantViewPublisher
 from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.price import Price
@@ -58,7 +59,8 @@ def market_fixture(asset_id=7):
     market.reference_price = Price(100)
     market.market_type = "continuous"
     market.logger = Mock()
-    market.agents = {i: Participant(i) for i in (1, 2)}
+    actors = {i: Participant(i) for i in (1, 2)}
+    market.agents = {i: RegisteredParticipant(agent_id=i, group="test") for i in actors}
     market.agent_groups = {"test"}
     market.orders_by_agent_type = {"test": defaultdict(int)}
     market.trade_stats = {}
@@ -81,7 +83,7 @@ def market_fixture(asset_id=7):
     market.order_book = market._create_order_book()
     market.event_queue = EventQueue(rand_seed=123, asset_id=asset_id)
     market.record_market_execution = Mock()
-    return market
+    return market, actors
 
 
 def gateway(agent_id=1, tick=0):
@@ -99,7 +101,7 @@ def prepare(markets, tick):
     return controller, views
 
 
-def execute(controller, markets):
+def execute(controller, markets, actors):
     with controller.phase(TickPhase.SEAL):
         for market in markets.values():
             market.event_queue.seal_tick(controller.tick)
@@ -117,18 +119,18 @@ def execute(controller, markets):
             if asset_id in batches:
                 batch = batches[asset_id]
                 settlement.settle_batch(
-                    batch=batch, portfolios={i: a.portfolio for i, a in market.agents.items()}
+                    batch=batch, portfolios={i: a.portfolio for i, a in actors.items()}
                 )
                 for leg in batch.legs:
-                    market.agents[leg.agent_id].on_execution(execution=leg, terms=batch.terms)
+                    actors[leg.agent_id].on_execution(execution=leg, terms=batch.terms)
     with controller.phase(TickPhase.VALUATION):
         pass
 
 
 def test_gateway_buffers_detached_message_and_rejects_reuse():
-    market = market_fixture()
+    market, actors = market_fixture()
     markets = {7: market}
-    agent = market.agents[1]
+    agent = actors[1]
     controller, views = prepare(markets, 0)
     retained = []
     order_id = agent.order_ids.next_root()
@@ -162,7 +164,7 @@ def test_gateway_buffers_detached_message_and_rejects_reuse():
             pending = market.event_queue.own_pending_orders(agent_id=1, current_time=0)
             assert len(pending) == 1 and pending[0].order_id == order_id
             assert views[7].best_bid is None
-    execute(controller, markets)
+    execute(controller, markets, actors)
     assert market.order_book.buy_unmatched.peek_order().order_id == order_id
 
 
@@ -210,8 +212,8 @@ def test_message_and_private_snapshot_are_serializable_immutable_values():
     assert pickle.loads(pickle.dumps(message)) == message
     with pytest.raises(FrozenInstanceError):
         message.quantity = 3
-    market = market_fixture()
-    agent = market.agents[1]
+    market, actors = market_fixture()
+    agent = actors[1]
     markets = {7: market}
     controller, _ = prepare(markets, 0)
     with controller.phase(TickPhase.DECISION), controller.actor(1):
@@ -285,9 +287,9 @@ def test_owner_asset_day_tick_and_duplicate_checks():
 
 
 def test_partial_fill_then_cancel_replace_private_reports():
-    market = market_fixture()
+    market, actors = market_fixture()
     markets = {7: market}
-    buyer, seller = market.agents.values()
+    buyer, seller = actors.values()
     buy_root = buyer.order_ids.next_root()
     sell_root = seller.order_ids.next_root()
     replacement = buyer.order_ids.next_root()
@@ -306,7 +308,7 @@ def test_partial_fill_then_cancel_replace_private_reports():
                 MarketMessageRouter.route(
                     markets, g._close(), agent_id=agent.agent_id, day=0, tick=0, session_ticks=5
                 )
-    execute(controller, markets)
+    execute(controller, markets, actors)
     controller, _ = prepare(markets, 1)
     with controller.phase(TickPhase.DECISION):
         with controller.actor(1):
@@ -338,7 +340,7 @@ def test_partial_fill_then_cancel_replace_private_reports():
             assert other.open_orders == ()
             assert other.executions[0].root_order_id == sell_root
             assert other.executions[0].order_type == -1
-    execute(controller, markets)
+    execute(controller, markets, actors)
     controller, _ = prepare(markets, 2)
     with controller.phase(TickPhase.DECISION):
         with controller.actor(1):
@@ -357,7 +359,7 @@ def test_partial_fill_then_cancel_replace_private_reports():
         with controller.actor(2):
             other = ParticipantViewPublisher.capture(seller, markets, agent_id=2, day=0, tick=2)
             assert other.acknowledgements == ()
-    execute(controller, markets)
+    execute(controller, markets, actors)
     controller, _ = prepare(markets, 3)
     with controller.phase(TickPhase.DECISION), controller.actor(1):
         own = ParticipantViewPublisher.capture(buyer, markets, agent_id=1, day=0, tick=3)
@@ -366,9 +368,9 @@ def test_partial_fill_then_cancel_replace_private_reports():
 
 
 def test_future_instruction_is_private_and_never_appears_in_public_snapshot():
-    market = market_fixture()
+    market, actors = market_fixture()
     markets = {7: market}
-    buyer = market.agents[1]
+    buyer = actors[1]
     controller, _ = prepare(markets, 0)
     with controller.phase(TickPhase.DECISION), controller.actor(1):
         g = gateway()
@@ -377,7 +379,7 @@ def test_future_instruction_is_private_and_never_appears_in_public_snapshot():
             asset_id=7, order_id=root, order_type=1, quantity=4, price=Decimal(99), arrival_tick=2
         )
         MarketMessageRouter.route(markets, g._close(), agent_id=1, day=0, tick=0, session_ticks=5)
-    execute(controller, markets)
+    execute(controller, markets, actors)
     controller, views = prepare(markets, 1)
     assert views[7].best_bid is None
     with controller.phase(TickPhase.DECISION):
@@ -386,23 +388,21 @@ def test_future_instruction_is_private_and_never_appears_in_public_snapshot():
             assert own.open_orders[0].awaiting_arrival
             assert own.open_orders[0].arrival_tick == 2
         with controller.actor(2):
-            other = ParticipantViewPublisher.capture(
-                market.agents[2], markets, agent_id=2, day=0, tick=1
-            )
+            other = ParticipantViewPublisher.capture(actors[2], markets, agent_id=2, day=0, tick=1)
             assert other.open_orders == ()
-    execute(controller, markets)
+    execute(controller, markets, actors)
     controller, views = prepare(markets, 2)
     assert views[7].best_bid is None
     with controller.phase(TickPhase.DECISION):
         pass
-    execute(controller, markets)
+    execute(controller, markets, actors)
     assert market.order_book.buy_unmatched.peek_order().order_id == root
 
 
 def test_failed_decision_does_not_forward_partially_buffered_instructions():
-    market = market_fixture()
+    market, actors = market_fixture()
     markets = {7: market}
-    agent = market.agents[1]
+    agent = actors[1]
     controller, views = prepare(markets, 0)
     held = []
 
@@ -431,15 +431,15 @@ def test_failed_decision_does_not_forward_partially_buffered_instructions():
 def test_simulator_dispatches_agents_using_published_views():
     from marketsim.simulator.simulator import Simulator
 
-    market = market_fixture()
-    agent = market.agents[1]
+    market, actors = market_fixture()
+    agent = actors[1]
     sim = object.__new__(Simulator)
     sim.day = 0
     sim.current_time = 0
     sim.sim_time = 5
     sim.lob_plot_interval = 10
     sim.markets = {7: market}
-    sim.agents = {1: agent}
+    sim.agents = actors
     seen = []
 
     def decide(*, market_views, participant_view, gateway):
@@ -465,9 +465,9 @@ def test_simulator_dispatches_agents_using_published_views():
 
 
 def test_future_command_is_private_and_duplicate_is_rejected_before_forwarding():
-    market = market_fixture()
+    market, actors = market_fixture()
     markets = {7: market}
-    agent = market.agents[1]
+    agent = actors[1]
     root = agent.order_ids.next_root()
     replacement = agent.order_ids.next_root()
     controller, _ = prepare(markets, 0)
@@ -483,7 +483,7 @@ def test_future_command_is_private_and_duplicate_is_rejected_before_forwarding()
             arrival_tick=2,
         )
         MarketMessageRouter.route(markets, g._close(), agent_id=1, day=0, tick=0, session_ticks=5)
-    execute(controller, markets)
+    execute(controller, markets, actors)
     controller, _ = prepare(markets, 1)
     with controller.phase(TickPhase.DECISION):
         with controller.actor(1):
@@ -516,15 +516,13 @@ def test_future_command_is_private_and_duplicate_is_rejected_before_forwarding()
                     markets, g._close(), agent_id=1, day=0, tick=1, session_ticks=5
                 )
         with controller.actor(2):
-            other = ParticipantViewPublisher.capture(
-                market.agents[2], markets, agent_id=2, day=0, tick=1
-            )
+            other = ParticipantViewPublisher.capture(actors[2], markets, agent_id=2, day=0, tick=1)
             assert other.pending_commands == () and other.arrivals == ()
-    execute(controller, markets)
+    execute(controller, markets, actors)
     controller, _ = prepare(markets, 2)
     with controller.phase(TickPhase.DECISION):
         pass
-    execute(controller, markets)
+    execute(controller, markets, actors)
     controller, _ = prepare(markets, 3)
     with controller.phase(TickPhase.DECISION), controller.actor(1):
         own = ParticipantViewPublisher.capture(agent, markets, agent_id=1, day=0, tick=3)
@@ -536,15 +534,15 @@ def test_future_command_is_private_and_duplicate_is_rejected_before_forwarding()
 def test_final_tick_reports_survive_session_reset():
     from marketsim.simulator.simulator import Simulator
 
-    market = market_fixture()
-    agent = market.agents[1]
+    market, actors = market_fixture()
+    agent = actors[1]
     sim = object.__new__(Simulator)
     sim.day = 0
     sim.current_time = 0
     sim.sim_time = 1
     sim.lob_plot_interval = 10
     sim.markets = {7: market}
-    sim.agents = {1: agent}
+    sim.agents = actors
     seen = []
     root = agent.order_ids.next_root()
 
@@ -562,9 +560,8 @@ def test_final_tick_reports_survive_session_reset():
     # Simulate the SoD clearing daily audit ledgers. The carried values are
     # serializable without the former market or its order objects.
     carried = pickle.loads(pickle.dumps(sim._gateway_final_reports))
-    next_market = market_fixture()
+    next_market, _ = market_fixture()
     next_market.current_day = 1
-    next_market.agents[1] = agent
     sim.markets = {7: next_market}
     sim.day = 1
     sim.current_time = 0
@@ -578,9 +575,9 @@ def test_final_tick_reports_survive_session_reset():
 
 
 def test_cancel_all_old_quotes_keeps_same_tick_new_quotes():
-    market = market_fixture()
+    market, actors = market_fixture()
     markets = {7: market}
-    agent = market.agents[1]
+    agent = actors[1]
     old_root = agent.order_ids.next_root()
     new_root = agent.order_ids.next_root()
     controller, _ = prepare(markets, 0)
@@ -588,14 +585,14 @@ def test_cancel_all_old_quotes_keeps_same_tick_new_quotes():
         g = gateway()
         g.submit_order(asset_id=7, order_id=old_root, order_type=1, quantity=10, price=Decimal(99))
         MarketMessageRouter.route(markets, g._close(), agent_id=1, day=0, tick=0, session_ticks=5)
-    execute(controller, markets)
+    execute(controller, markets, actors)
     controller, _ = prepare(markets, 1)
     with controller.phase(TickPhase.DECISION), controller.actor(1):
         g = gateway(tick=1)
         g.submit_order(asset_id=7, order_id=new_root, order_type=1, quantity=10, price=Decimal(98))
         g.cancel_all(asset_id=7, request_id="withdraw-old-quotes", resting_before_tick=1)
         MarketMessageRouter.route(markets, g._close(), agent_id=1, day=0, tick=1, session_ticks=5)
-    execute(controller, markets)
+    execute(controller, markets, actors)
     controller, _ = prepare(markets, 2)
     with controller.phase(TickPhase.DECISION), controller.actor(1):
         own = ParticipantViewPublisher.capture(agent, markets, agent_id=1, day=0, tick=2)
@@ -604,9 +601,10 @@ def test_cancel_all_old_quotes_keeps_same_tick_new_quotes():
 
 
 def test_multiple_markets_route_to_their_own_queues_and_enforce_registration():
-    first, second, forbidden = (market_fixture(asset_id) for asset_id in (7, 8, 9))
-    agent = first.agents[1]
-    second.agents[1] = agent
+    (first, actors), (second, _), (forbidden, _) = (
+        market_fixture(asset_id) for asset_id in (7, 8, 9)
+    )
+    agent = actors[1]
     del forbidden.agents[1]
     markets = {7: first, 8: second, 9: forbidden}
     controller, views = prepare(markets, 0)
@@ -646,7 +644,7 @@ def test_multiple_markets_route_to_their_own_queues_and_enforce_registration():
         for market, root in zip((first, second), roots, strict=True):
             (pending,) = market.event_queue.own_pending_orders(agent_id=1, current_time=0)
             assert pending.order_id == root
-    execute(controller, markets)
+    execute(controller, markets, actors)
     assert first.order_book.buy_unmatched.peek_order().order_id == roots[0]
     assert second.order_book.buy_unmatched.peek_order().order_id == roots[1]
     assert forbidden.order_book.buy_unmatched.peek_order() is None

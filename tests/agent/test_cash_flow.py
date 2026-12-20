@@ -3,6 +3,7 @@ from decimal import Decimal
 from marketsim.agent import MMZOHAgent, NoiseAgent
 from marketsim.market import Security
 from marketsim.market.fourheap import Order
+from tests.market_test_session import MarketTestSession
 
 # from tests.conftest import stock_tnt
 
@@ -18,7 +19,7 @@ def test_cf_1(
     sell_order_99_tnt: Order,
 ):
 
-    stock_tnt.add_agents([agent_mm, agent_noise])
+    MarketTestSession.register(market=stock_tnt, agents=[agent_mm, agent_noise])
     stock_tnt.sod()
     stock_tnt.add_orders([buy_order_101_tnt])
     stock_tnt.step(1)
@@ -26,8 +27,9 @@ def test_cf_1(
     stock_tnt.add_orders([sell_order_99_tnt])
     new_orders_matched = stock_tnt.step(2)
 
-    for matched_order in new_orders_matched:
-        stock_tnt.record_trade(matched_order=matched_order)
+    MarketTestSession.settle_matches(
+        market=stock_tnt, matched_orders=new_orders_matched, agents=(agent_mm, agent_noise), tick=2
+    )
 
     assert agent_noise.cash == {
         "USD": Decimal("0.00"),
@@ -84,8 +86,8 @@ def test_cf_after_two_trades(
     buy_order_101_mit: Order,
 ):
 
-    stock_tnt.add_agents([agent_mm, agent_noise])
-    stock_mit.add_agents([agent_mm, agent_noise])
+    MarketTestSession.register(market=stock_tnt, agents=[agent_mm, agent_noise])
+    MarketTestSession.register(market=stock_mit, agents=[agent_mm, agent_noise])
     stock_mit.sod()
     stock_tnt.sod()
 
@@ -100,12 +102,14 @@ def test_cf_after_two_trades(
     stock_mit.add_orders([sell_order_101_mit, buy_order_101_mit])
 
     new_orders_matched = stock_tnt.step(2)
-    for matched_order in new_orders_matched:
-        stock_tnt.record_trade(matched_order=matched_order)
+    MarketTestSession.settle_matches(
+        market=stock_tnt, matched_orders=new_orders_matched, agents=(agent_mm, agent_noise), tick=2
+    )
 
     new_orders_matched = stock_mit.step(2)
-    for matched_order in new_orders_matched:
-        stock_mit.record_trade(matched_order=matched_order)
+    MarketTestSession.settle_matches(
+        market=stock_mit, matched_orders=new_orders_matched, agents=(agent_mm, agent_noise), tick=2
+    )
 
     assert agent_noise.cash == {
         "USD": Decimal("0.00"),

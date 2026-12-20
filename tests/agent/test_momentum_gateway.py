@@ -5,7 +5,7 @@ import random
 from collections import defaultdict
 from dataclasses import FrozenInstanceError
 from datetime import date, timedelta
-from types import MappingProxyType, SimpleNamespace
+from types import MappingProxyType
 from unittest.mock import Mock
 
 import numpy as np
@@ -20,6 +20,7 @@ from marketsim.market.fourheap.event_queue import EventQueue
 from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.router import MarketMessageRouter
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
 from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.price import Price
 from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds
@@ -52,11 +53,7 @@ def market(asset_id=7, *, price=110, currency="PLN"):
     venue.last_traded_price = Price(price)
     venue.market_type = "continuous"
     venue.logger = Mock()
-    venue.agents = {
-        3: SimpleNamespace(
-            agent_id=3, group="peer", portfolio=Mock(agent_id=3), on_execution=Mock()
-        )
-    }
+    venue.agents = {3: RegisteredParticipant(agent_id=3, group="peer")}
     venue.agent_groups = {"peer", "test"}
     venue.orders_by_agent_type = {key: defaultdict(int) for key in venue.agent_groups}
     venue.trade_stats = {}
@@ -125,7 +122,7 @@ def actor(cls, markets, monkeypatch, **config):
     result.cash["PLN"] = Price(1000)
     result.record_valuation = Mock()
     for venue in markets.values():
-        venue.agents[17] = result
+        venue.agents[17] = RegisteredParticipant(agent_id=result.agent_id, group=result.group)
     return result
 
 
@@ -437,7 +434,7 @@ def test_passive_gateway_preserves_existing_actor_market_trajectory(monkeypatch)
             passive.order_ids = OwnedOrderIds(owner_id=18)
             passive.markets = markets.copy()
             passive.position = {7: 0}
-            markets[7].agents[18] = passive
+            markets[7].agents[18] = RegisteredParticipant(agent_id=18, group=passive.group)
             actors[18] = passive
         sim = object.__new__(Simulator)
         sim.day = 0

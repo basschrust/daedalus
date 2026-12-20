@@ -5,7 +5,7 @@ from collections import defaultdict
 from dataclasses import FrozenInstanceError
 from datetime import date
 from decimal import Decimal
-from types import MappingProxyType, SimpleNamespace
+from types import MappingProxyType
 from unittest.mock import Mock
 
 import pandas as pd
@@ -17,6 +17,7 @@ from marketsim.market.fourheap.event_queue import EventQueue
 from marketsim.market.fourheap.exchange_events import CancelAllOrders
 from marketsim.market.gateway.router import MarketMessageRouter
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
 from marketsim.market.market_data.market_maker_publisher import MarketMakerInputsPublisher
 from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.price import Price
@@ -48,11 +49,7 @@ def venue(asset_id=7, *, amplitude=0.0, price=100, volume=100_000):
     market.reference_price = market.last_traded_price = Price(price)
     market.market_type = "continuous"
     market.logger = Mock()
-    market.agents = {
-        3: SimpleNamespace(
-            agent_id=3, group="peer", portfolio=Mock(agent_id=3), on_execution=Mock()
-        )
-    }
+    market.agents = {3: RegisteredParticipant(agent_id=3, group="peer")}
     market.agent_groups = {"peer", "maker"}
     market.orders_by_agent_type = {group: defaultdict(int) for group in market.agent_groups}
     market.trade_stats = {}
@@ -107,7 +104,7 @@ def maker(markets, monkeypatch, **config):
     agent.order_ids = OwnedOrderIds(owner_id=17)
     agent.record_valuation = Mock()
     for market in markets.values():
-        market.agents[17] = agent
+        market.agents[17] = RegisteredParticipant(agent_id=agent.agent_id, group=agent.group)
     return agent
 
 

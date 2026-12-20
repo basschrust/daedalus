@@ -9,10 +9,12 @@ from datetime import date
 from decimal import Decimal
 from itertools import accumulate
 from pathlib import Path
+from time import perf_counter
 from typing import TYPE_CHECKING
 
 import pandas as pd
 
+from marketsim.database.price_tick_reference import load_price_rule_schedule_from_db
 from marketsim.loggers.basic import setup_market_logger
 from marketsim.market.fourheap import FourHeap
 from marketsim.market.fourheap.event_queue import EventQueue
@@ -29,7 +31,8 @@ from marketsim.market.market_data.lifecycle_view import (
     MarketClosingMetrics,
     RegisteredParticipant,
 )
-from marketsim.market.price import Price
+from marketsim.market.order_flow_reconciliation import reconcile_order_flow, summarize_failures
+from marketsim.market.price import Price, tick_for_price
 from marketsim.plot.candle import plot_candlestick
 from marketsim.plot.daedalus_plot_extensions import plot_combined_candles
 from marketsim.plot.simple_plot import (
@@ -38,14 +41,13 @@ from marketsim.plot.simple_plot import (
     plot_volume_transfers,
 )
 from marketsim.settlement.daily import ExpiryBatch
-from marketsim.settlement.engine import SettlementEngine
 from marketsim.settlement.execution import ExecutionLeg, SettlementBatch, SettlementTerms
 from marketsim.utils.id_generator import id_generator
+from marketsim.utils.logical_time import current_logical_time
 from marketsim.utils.session_phases import SessionContext, SessionPhase
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
-    from marketsim.agent import Agent
     from marketsim.database.connectors.duckdb_storage import Repository
     from marketsim.market import Index
     from marketsim.market.fourheap import MatchedOrder, Order
@@ -126,7 +128,7 @@ class Security(ABC):
         self.market_type = (
             market_type  # "discrete" or "continuous" # TODO: what if two phased? or more phased :)
         )
-        self.agents = {}
+        self.agents: dict[int, RegisteredParticipant] = {}
         self._participant_metrics: MarketClosingMetrics | None = None
         self.name = name
 
@@ -184,25 +186,17 @@ class Security(ABC):
         """Read an effective-dated immutable schedule from this instrument's DB."""
         if self.price_rule_set is None or self.price_rule_band is None:
             raise ValueError(f"No price-rule schedule assigned to {self.short_name}")
-        from datetime import date as _date
-
-        from marketsim.database.price_tick_reference import (
-            load_price_rule_schedule_from_db,
-        )
-
         return load_price_rule_schedule_from_db(
             repository=self.repository,
             rule_set=self.price_rule_set,
             band=self.price_rule_band,
-            as_of=as_of or self._price_rule_as_of or _date.today(),
+            as_of=as_of or self._price_rule_as_of or date.today(),
         )
 
     def tick_size_for(
         self, price: Decimal | str | float | int, *, as_of: date | None = None
     ) -> Decimal:
         """Return the configured minimum tick without normalizing price."""
-        from marketsim.market.price import tick_for_price
-
         return tick_for_price(
             price=price,
             schedule=self.load_price_rule_schedule(as_of=as_of),
@@ -211,22 +205,14 @@ class Security(ABC):
     def save(self):
         self.repository.save_security(self)
 
-    @property
-    def has_managed_participants(self) -> bool:
-        return bool(self.agents) and isinstance(
-            next(iter(self.agents.values())), RegisteredParticipant
-        )
-
     def register_participant(self, *, agent_id: int, group: str | None) -> None:
-        """Managed membership is identity only, not a reference to an Agent."""
+        """Exchange membership contains identity and group only."""
         if type(agent_id) is not int or agent_id < 0:
             raise ValueError("Participant ID must be a nonnegative integer")
         if group is not None and type(group) is not str:
             raise TypeError("Participant group must be a string or None")
         if agent_id in self.agents:
             raise ValueError(f"Participant {agent_id} is already registered")
-        if self.agents and not self.has_managed_participants:
-            raise RuntimeError("Cannot mix managed and standalone market membership")
         self.agents[agent_id] = RegisteredParticipant(agent_id=agent_id, group=group)
         self.agent_groups.add(group)
 
@@ -242,14 +228,17 @@ class Security(ABC):
             raise ValueError("Closing metrics disagree with the venue/session/membership")
         self._participant_metrics = metrics
 
-    def add_agents(self, agents: list[Agent] | None) -> None:
-        """Legacy standalone exchange fixtures only; managed registration uses IDs."""
-        if self.has_managed_participants:
-            raise RuntimeError("Managed markets cannot retain participant objects")
-        for agent in agents or ():
-            self.logger.info(f"Adding agent {str(agent)} to market {str(self)}")
-            self.agents[agent.get_id()] = agent
-            self.agent_groups.add(agent.group)
+    def _require_participant_metrics(self, *, day: int) -> MarketClosingMetrics:
+        metrics = getattr(self, "_participant_metrics", None)
+        if metrics is None:
+            raise RuntimeError("Closing participant metrics must be published before persistence")
+        if (metrics.asset_id, metrics.day, metrics.participant_ids) != (
+            self.asset_id,
+            day,
+            tuple(self.agents),
+        ):
+            raise ValueError("Closing metrics disagree with the venue/session/membership")
+        return metrics
 
     def add_to_index(self, index: Index):
         self.indices_member[index.index_id] = Index
@@ -266,8 +255,6 @@ class Security(ABC):
         TickContext.require_owner(agent_id, tick=current_time)
         if self.status != "active" or not self.is_tradable:
             return
-        from marketsim.agent.helpers.rng import current_logical_time
-
         address = current_logical_time()
         if address is not None:
             day, tick = address
@@ -380,23 +367,8 @@ class Security(ABC):
         """
         if self.instrument_class not in {"future", "option"}:
             raise ValueError("Open interest is defined only for derivatives")
-        metrics = getattr(self, "_participant_metrics", None)
-        if metrics is not None:
-            if metrics.day != day:
-                raise ValueError("Open interest metrics belong to another session")
-            long_contracts, short_contracts = metrics.long_contracts, metrics.short_contracts
-        else:
-            if self.has_managed_participants:
-                raise RuntimeError("Managed open interest requires closing participant metrics")
-            quantities = []
-            for agent in self.agents.values():
-                if self.instrument_class == "future":
-                    position = agent.futures_position.get(self.asset_id, 0)
-                else:
-                    position = agent.position.get(self.asset_id, 0)
-                quantities.append(int(position))
-            long_contracts = sum(max(position, 0) for position in quantities)
-            short_contracts = sum(max(-position, 0) for position in quantities)
+        metrics = self._require_participant_metrics(day=day)
+        long_contracts, short_contracts = metrics.long_contracts, metrics.short_contracts
         if long_contracts != short_contracts:
             raise ValueError(
                 f"Unbalanced derivative positions for {self.asset_id}: "
@@ -820,8 +792,8 @@ class Security(ABC):
     ) -> SettlementBatch:
         """Publish market-side effects and detach the fills for clearing.
 
-        Preserve the original market traversal and match-leg order. In the
-        managed path this runs before any participant accounting is invoked.
+        Preserve the original market traversal and match-leg order. This runs
+        before participant accounting is invoked.
         """
         TickContext.require(TickPhase.EXECUTION, asset_id=self.asset_id, tick=tick)
         batch = SettlementBatch(
@@ -834,13 +806,6 @@ class Security(ABC):
             self.logger.info(f"Matched order {str(matched_order)}")
             self.record_market_execution(matched_order=matched_order)
         return batch
-
-    def record_trade(self, matched_order: MatchedOrder) -> None:
-        """Standalone combined trade recording; managed ticks use settlement batches."""
-        if TickContext.current() is not None or self.has_managed_participants:
-            raise RuntimeError("Managed trades must use detached settlement batches")
-        self.record_market_execution(matched_order=matched_order)
-        self.agents[matched_order.order.agent_id].record_trade(matched_order=matched_order)
 
     def record_market_execution(self, matched_order: MatchedOrder) -> None:
         TickContext.require(TickPhase.EXECUTION, asset_id=self.asset_id, tick=matched_order.time)
@@ -1273,19 +1238,19 @@ class Security(ABC):
             self.trade_stats = {}
             self.trade_stats_df = pd.DataFrame()
 
-            for agent_id, agent in self.agents.items():
+            for participant in self.agents.values():
                 # TODO: we can relatively easily make those aggregations in the DB now
                 # or at least in the agent's SoD procedure - not, these are attributes of the Security class
                 self.orders_by_agent_type.setdefault(
-                    agent.group,
+                    participant.group,
                     {"count_buy": 0, "volume_buy": 0, "count_sell": 0, "volume_sell": 0},
                 )
                 self.trades_by_agent_type.setdefault(
-                    agent.group,
+                    participant.group,
                     {"count_buy": 0, "volume_buy": 0, "count_sell": 0, "volume_sell": 0},
                 )
                 self.trades_by_agent_type_ext.setdefault(
-                    agent.group,
+                    participant.group,
                     {
                         "count_buy": {"arrived": 0, "waited": 0},
                         "volume_buy": {"arrived": 0, "waited": 0},
@@ -1312,16 +1277,6 @@ class Security(ABC):
     def prepare_session_reference_data(self) -> None:
         """Derived instruments may supply an opening model/mark in this phase."""
         SessionContext.require(SessionPhase.REFERENCE_DATA)
-
-    def eod(self) -> None:
-        """Standalone closing follows the same hooks as a managed session."""
-        SessionContext.require_unmanaged()
-        if self.eod_status == "closed":
-            return
-        self.close_session()
-        self.finalize_session_prices()
-        self.settle_session_contract()
-        self.persist_eod()
 
     def close_session(self) -> None:
         """Freeze completed trading history without generating new cancellations."""
@@ -1365,32 +1320,12 @@ class Security(ABC):
         ):
             raise ValueError("Expiry acknowledgement does not match the live contract")
 
-    def settle_session_contract(self) -> None:
-        """Standalone lifecycle adapter; managed EoD uses the shared engine."""
-        SessionContext.require_unmanaged()
-        if self.eod_status == "closing":
-            self._settle_expiry_standalone()
-
-    def _settle_expiry_standalone(self) -> ExpiryBatch | None:
-        SessionContext.require_unmanaged()
-        batch = self.prepare_expiry()
-        if batch is not None:
-            if self.has_managed_participants:
-                raise RuntimeError("Managed expiry must be settled by the coordinator")
-            SettlementEngine(day=self.current_day).settle_batch(
-                batch=batch,
-                portfolios={
-                    identity: self.agents[identity].portfolio for identity in batch.participant_ids
-                },
-            )
-            self.complete_expiry(batch=batch)
-        return batch
-
     def persist_eod(self) -> None:
         if self.eod_status == "closed":
             return
         SessionContext.require(SessionPhase.MARKET_PERSISTENCE, day=self.current_day)
         if self.eod_status == "closing":
+            metrics = self._require_participant_metrics(day=self.current_day)
             self.eod_status = "closed"
             self.current_day += 1
             self.current_time = 0
@@ -1402,13 +1337,6 @@ class Security(ABC):
             reconciliation_checks = None
             order_audit_rows = None
             if reconcile_enabled:
-                from time import perf_counter
-
-                from marketsim.market.order_flow_reconciliation import (
-                    reconcile_order_flow,
-                    summarize_failures,
-                )
-
                 check_started = perf_counter()
                 order_audit_rows = self._build_order_audit_rows()
                 reconciliation_checks = reconcile_order_flow(
@@ -1582,8 +1510,6 @@ class Security(ABC):
             # reconciliation is enabled. Skip both its query and all fact writes
             # during regular fast simulation runs.
             if reconciliation_checks is not None:
-                from time import perf_counter
-
                 write_started = perf_counter()
                 id_metrics = self.repository.execution_id_metrics(
                     day=self.current_day - 1,
@@ -1609,17 +1535,6 @@ class Security(ABC):
             # EOD liquidity diagnostics: all submitted orders (not just unmatched),
             # actual executions, and per-market-maker limits.
 
-            metrics = getattr(self, "_participant_metrics", None)
-            if metrics is None:
-                if self.has_managed_participants:
-                    raise RuntimeError("Managed persistence requires closing participant metrics")
-                # The unmanaged adapter remains available to exchange fixtures.
-                metrics = MarketClosingMetrics.capture(
-                    asset_id=self.asset_id,
-                    day=self.current_day - 1,
-                    instrument_class=self.instrument_class,
-                    participants=self.agents,
-                )
             maker_groups = metrics.maker_groups
             mm_buy = sum(
                 int(self.orders_by_agent_type.get(group, {}).get("volume_buy", 0))

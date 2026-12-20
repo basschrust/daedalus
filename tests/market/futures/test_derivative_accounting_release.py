@@ -11,6 +11,7 @@ import pytest
 
 from marketsim.market.instruments.future import Future
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.lifecycle_view import MarketClosingMetrics, RegisteredParticipant
 from marketsim.portfolio.account import Portfolio, PortfolioMark
 from marketsim.utils.session_phases import SessionController, SessionPhase
 
@@ -108,17 +109,11 @@ def test_futures_full_close_releases_margin_and_keeps_realized_profit():
 
 def test_futures_candle_volume_recorded_once_for_two_counterparties():
     class Market:
-        record_trade = Future.record_trade
-        has_managed_participants = Security.has_managed_participants
         record_market_execution = Future.record_market_execution
         asset_id = 7
 
         def __init__(self):
             self.logger = SimpleNamespace(info=lambda *a, **k: None)
-            self.agents = {
-                1: SimpleNamespace(record_futures_trade=lambda **k: None),
-                2: SimpleNamespace(record_futures_trade=lambda **k: None),
-            }
             self.volumes = []
 
         def record_volume_and_price(self, *, matched_order):
@@ -126,8 +121,8 @@ def test_futures_candle_volume_recorded_once_for_two_counterparties():
 
     market = Market()
     for agent_id, side in ((1, 1), (2, -1)):
-        market.record_trade(
-            SimpleNamespace(
+        market.record_market_execution(
+            matched_order=SimpleNamespace(
                 price=Decimal("120"),
                 time=1,
                 order=SimpleNamespace(agent_id=agent_id, order_type=side, quantity=7),
@@ -141,7 +136,7 @@ def test_submitted_order_snapshot_survives_partial_fill_and_cancel():
     market.submitted_orders = []
     scheduled = []
     market.event_queue = SimpleNamespace(schedule_activity=scheduled.append)
-    market.agents = {11: SimpleNamespace(group="noise")}
+    market.agents = {11: RegisteredParticipant(agent_id=11, group="noise")}
     market.orders_by_agent_type = {
         "noise": {"count_buy": 0, "volume_buy": 0, "count_sell": 0, "volume_sell": 0}
     }
@@ -170,11 +165,19 @@ def test_derivative_open_interest_counts_contracts_not_agent_count(kind):
     market = object.__new__(Security)
     market.asset_id = 7
     market.instrument_class = kind
-    market.agents = {
+    participants = {
         1: SimpleNamespace(position={7: 4}, futures_position={7: 4}),
         2: SimpleNamespace(position={7: 3}, futures_position={7: 3}),
         3: SimpleNamespace(position={7: -7}, futures_position={7: -7}),
     }
+    market.agents = {i: RegisteredParticipant(agent_id=i, group="test") for i in participants}
+    market.current_day = 2
+    market.publish_participant_metrics(
+        metrics=MarketClosingMetrics.capture(
+            asset_id=7, day=2, instrument_class=market.instrument_class, participants=participants
+        )
+    )
+
     row = Security.derivative_open_interest_row(market, day=2)
     assert row == {
         "day": 2,
@@ -190,10 +193,18 @@ def test_unbalanced_open_interest_fails_loudly():
     market = object.__new__(Security)
     market.asset_id = 7
     market.instrument_class = "future"
-    market.agents = {
+    participants = {
         1: SimpleNamespace(futures_position={7: 2}),
         2: SimpleNamespace(futures_position={7: -1}),
     }
+    market.agents = {i: RegisteredParticipant(agent_id=i, group="test") for i in participants}
+    market.current_day = 1
+    market.publish_participant_metrics(
+        metrics=MarketClosingMetrics.capture(
+            asset_id=7, day=1, instrument_class=market.instrument_class, participants=participants
+        )
+    )
+
     with pytest.raises(ValueError, match="Unbalanced derivative positions"):
         Security.derivative_open_interest_row(market, day=1)
 

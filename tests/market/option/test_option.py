@@ -1,5 +1,6 @@
 from marketsim.database.connectors.duckdb_storage import Repository
 from marketsim.market import Option, Price, Security
+from tests.market_test_session import MarketTestSession
 
 ################    test functions         ###################
 
@@ -35,7 +36,7 @@ def test_exercise_option_call_itm_before(
     stock_tnt: Security, repository: Repository, option_call_before_expiration_itm: Option
 ) -> None:
     option = option_call_before_expiration_itm
-    premium = option.exercise()
+    premium = MarketTestSession.exercise(market=option)
 
     assert option is not None
     assert option.get_theoretical_price() > 0, "CALL ITM has positive price"
@@ -47,7 +48,7 @@ def test_exercise_option_call_itm_exp_day(
     stock_tnt: Security, repository: Repository, option_call_at_expiration_itm: Option
 ) -> None:
     option = option_call_at_expiration_itm
-    premium = option.exercise()
+    premium = MarketTestSession.exercise(market=option)
 
     assert option is not None
     assert option.get_theoretical_price() > 0, "CALL ITM has positive price"
@@ -61,7 +62,7 @@ def test_exercise_option_put_itm_before(
     stock_tnt: Security, repository: Repository, option_put_before_expiration_itm: Option
 ) -> None:
     option = option_put_before_expiration_itm
-    premium = option.exercise()
+    premium = MarketTestSession.exercise(market=option)
 
     assert option is not None
     assert option.get_theoretical_price() > 0, "CALL ITM has positive price"
@@ -74,7 +75,7 @@ def test_exercise_option_put_itm_exp_day(
 ) -> None:
     option = option_put_at_expiration_itm
     stock_tnt.last_traded_price = Price(67)
-    premium = option.exercise()
+    premium = MarketTestSession.exercise(market=option)
 
     assert option is not None
     assert premium == -stock_tnt.last_traded_price + option.strike, "Premium at expiration is K-S"
@@ -87,7 +88,7 @@ def test_exercise_option_call_atm_before(
     stock_tnt: Security, repository: Repository, option_call_before_expiration_atm: Option
 ) -> None:
     option = option_call_before_expiration_atm
-    premium = option.exercise()
+    premium = MarketTestSession.exercise(market=option)
 
     assert option is not None
     assert option.get_theoretical_price() > 0, "CALL ATM has positive price"
@@ -98,7 +99,7 @@ def test_exercise_option_call_atm_exp_day(
     stock_tnt: Security, repository: Repository, option_call_at_expiration_atm: Option
 ) -> None:
     option = option_call_at_expiration_atm
-    premium = option.exercise()
+    premium = MarketTestSession.exercise(market=option)
 
     assert option is not None
     assert premium == 0, "Premium of ATM at expiration should be 0"
@@ -108,7 +109,7 @@ def test_exercise_option_put_atm_before(
     stock_tnt: Security, repository: Repository, option_put_before_expiration_atm: Option
 ) -> None:
     option = option_put_before_expiration_atm
-    premium = option.exercise()
+    premium = MarketTestSession.exercise(market=option)
 
     assert option is not None
     assert option.get_theoretical_price() > 0, "CALL ITM has positive price"
@@ -120,7 +121,7 @@ def test_exercise_option_put_atm_exp_day(
     stock_tnt: Security, repository: Repository, option_put_at_expiration_atm: Option
 ) -> None:
     option = option_put_at_expiration_atm
-    premium = option.exercise()
+    premium = MarketTestSession.exercise(market=option)
 
     assert option is not None
     assert premium == 0, "Premium of ATM at expiration is 0"
@@ -133,7 +134,7 @@ def test_exercise_option_call_otm_before(
     stock_tnt: Security, repository: Repository, option_call_before_expiration_otm: Option
 ) -> None:
     option = option_call_before_expiration_otm
-    premium = option.exercise()
+    premium = MarketTestSession.exercise(market=option)
 
     assert option is not None
     assert option.get_theoretical_price() > 0, "CALL has positive price even if OTM"
@@ -145,7 +146,7 @@ def test_exercise_option_call_otm_exp_day(
     stock_tnt: Security, repository: Repository, option_call_at_expiration_otm: Option
 ) -> None:
     option = option_call_at_expiration_otm
-    premium = option.exercise()
+    premium = MarketTestSession.exercise(market=option)
 
     assert option is not None
     assert premium == 0, "Premium of OTM at expiration should be 0"
@@ -155,7 +156,7 @@ def test_exercise_option_put_otm_before(
     stock_tnt: Security, repository: Repository, option_put_before_expiration_otm: Option
 ) -> None:
     option = option_put_before_expiration_otm
-    premium = option.exercise()
+    premium = MarketTestSession.exercise(market=option)
 
     assert option is not None
     assert option.get_theoretical_price() > 0, "CALL ITM has positive price"
@@ -167,7 +168,7 @@ def test_exercise_option_put_otm_exp_day(
     stock_tnt: Security, repository: Repository, option_put_at_expiration_otm: Option
 ) -> None:
     option = option_put_at_expiration_otm
-    premium = option.exercise()
+    premium = MarketTestSession.exercise(market=option)
 
     assert option is not None
     assert premium == 0, "Premium of OTM at expiration should be 0"

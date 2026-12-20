@@ -560,11 +560,3 @@ class Option(Security):
             self.logger.info(f"Option EoD completed for day: {self.current_day - 1}")
         else:
             raise RuntimeError(f"Cannot persist market in state {self.eod_status}")
-
-    def exercise(self) -> Price | int:
-        """Standalone exercise; return the intrinsic premium, not a trade."""
-        batch = self._settle_expiry_standalone()
-        if batch is None:
-            return 0
-        assert batch.premium is not None
-        return Price(batch.premium)
