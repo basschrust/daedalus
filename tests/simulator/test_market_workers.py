@@ -124,6 +124,7 @@ def command_scenario(*, root: Path, workers: int, monkeypatch: pytest.MonkeyPatc
                 {
                     market.asset_id: {
                         "audit": asdict(market._audit),
+                        "ordering": market.event_queue.debug_snapshot(),
                         "resting": [
                             vars(order).copy() for order in market.order_book.resting_orders()
                         ],

@@ -8,6 +8,7 @@ from decimal import Decimal
 from typing import Protocol
 
 from marketsim.market.execution.audit import ExchangeAudit
+from marketsim.market.fourheap.event_queue import EventQueue, QueueOrdering, SealedArrivals
 from marketsim.market.fourheap.exchange_events import (
     COMMAND_TYPES,
     Command,
@@ -35,6 +36,34 @@ class MarketBatch:
     market_type: str
     registered_ids: frozenset[int]
     events: tuple[Order | Command, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SealedMarketBatch:
+    """Unordered but closed arrivals, distinct from the ordered matcher input."""
+
+    asset_id: int
+    day: int
+    tick: int
+    market_type: str
+    registered_ids: frozenset[int]
+    arrivals: SealedArrivals
+
+    def ordered(self) -> tuple[MarketBatch, QueueOrdering]:
+        if (self.arrivals.asset_id, self.arrivals.tick) != (self.asset_id, self.tick):
+            raise ValueError("Sealed arrivals belong to another market or tick")
+        events, receipt = EventQueue.order_sealed(arrivals=self.arrivals)
+        return (
+            MarketBatch(
+                self.asset_id,
+                self.day,
+                self.tick,
+                self.market_type,
+                self.registered_ids,
+                tuple(events),
+            ),
+            receipt,
+        )
 
 
 @dataclass(frozen=True, slots=True)

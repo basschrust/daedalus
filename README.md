@@ -286,8 +286,10 @@ python -m run.simulation_main --dataset wig20
 ```
 
 With more than one tradable market, persistent spawned processes own distinct
-market books, run expiry before observations and match sealed batches after
-decisions. The coordinator applies results in the original market traversal
+market books, run expiry before observations, then order and match sealed
+batches after decisions. Only the closed tick's unordered arrivals and its
+logical priority seed are transferred; future instructions remain in the
+coordinator's EventQueue. The coordinator applies results in the original market traversal
 order, publishes all traded prices and dependent marks, then settles and
 values portfolios. Non-tradable indices remain in the coordinator. Worker
 counts do not enter economic identity, order priority or RNG generation.

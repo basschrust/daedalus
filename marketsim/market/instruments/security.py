@@ -24,6 +24,7 @@ from marketsim.market.execution.matching import (
     MatchingBook,
     MatchResult,
     PythonMatchingBackend,
+    SealedMarketBatch,
     SubmissionSummary,
 )
 from marketsim.market.fourheap.event_queue import EventQueue
@@ -682,8 +683,8 @@ class Security(ABC):
             "volume": 0,
         }
 
-    def prepare_matching_batch(self, *, current_time: int, timings: PhaseTimings) -> MarketBatch:
-        """Instrument-local pre-work; drain the already sealed market queue."""
+    def _prepare_matching_state(self, *, current_time: int, timings: PhaseTimings) -> None:
+        """Shared instrument-local pre-work before draining the sealed queue."""
         context = TickContext.require(
             TickPhase.EXECUTION, asset_id=self.asset_id, tick=current_time
         )
@@ -718,6 +719,9 @@ class Security(ABC):
                 current_time, [self.order_book.get_best_bid(), self.order_book.get_best_ask()]
             )
 
+    def prepare_matching_batch(self, *, current_time: int, timings: PhaseTimings) -> MarketBatch:
+        """Sequential path: drain and order the already sealed market queue."""
+        self._prepare_matching_state(current_time=current_time, timings=timings)
         with timings.measure("execution.market_step.sealed_batch"):
             return MarketBatch(
                 asset_id=self.asset_id,
@@ -726,6 +730,21 @@ class Security(ABC):
                 market_type=self.market_type,
                 registered_ids=frozenset(self.agents),
                 events=tuple(self.event_queue.get_activities(current_time=current_time)),
+            )
+
+    def prepare_sealed_matching_batch(
+        self, *, current_time: int, timings: PhaseTimings
+    ) -> SealedMarketBatch:
+        """Parallel path: transfer only the closed tick, without ordering it."""
+        self._prepare_matching_state(current_time=current_time, timings=timings)
+        with timings.measure("execution.market_step.sealed_batch"):
+            return SealedMarketBatch(
+                asset_id=self.asset_id,
+                day=self.current_day,
+                tick=current_time,
+                market_type=self.market_type,
+                registered_ids=frozenset(self.agents),
+                arrivals=self.event_queue.drain_sealed(current_time=current_time),
             )
 
     def apply_matching_result(

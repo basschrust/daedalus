@@ -1,6 +1,6 @@
 """Persistent, run-local process shards for independent exchange matching.
 
-The coordinator owns submissions, sealed priority, publication and accounts.
+The coordinator owns submissions, the seal barrier, publication and accounts.
 Each worker owns the matching book and child allocator for its session shard.
 """
 
@@ -17,8 +17,9 @@ from typing import TYPE_CHECKING, Literal
 
 from marketsim.market.execution.audit import ExchangeAudit
 from marketsim.market.execution.audit_transport import AuditDelta
-from marketsim.market.execution.matching import MarketBatch, MatchingBackend, MatchResult
+from marketsim.market.execution.matching import MatchingBackend, MatchResult, SealedMarketBatch
 from marketsim.market.execution.remote_book import RemoteBook, RestingBookFrame
+from marketsim.market.fourheap.event_queue import QueueOrdering
 from marketsim.market.fourheap.exchange_events import COMMAND_TYPES
 from marketsim.utils.distributed_ids import MarketChildIds
 from marketsim.utils.phase_timings import PhaseTimings
@@ -41,7 +42,7 @@ class MarketSeed:
 @dataclass(frozen=True, slots=True)
 class MarketTask:
     asset_id: int
-    batch: MarketBatch | None = None
+    batch: SealedMarketBatch | None = None
     submissions: tuple[dict, ...] = ()
 
 
@@ -64,6 +65,7 @@ class MarketReply:
     child_ids: dict[str, int]
     match: MatchResult | None = None
     midprice: Decimal | float | None = None
+    ordering: QueueOrdering | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,11 +117,11 @@ class MarketWorkerState:
         )
 
     def match(self, *, task: MarketTask, timings: PhaseTimings) -> MarketReply:
-        batch = task.batch
+        sealed = task.batch
         if (
-            batch is None
+            sealed is None
             or not self.prepared
-            or (batch.asset_id, batch.day, batch.tick)
+            or (sealed.asset_id, sealed.day, sealed.tick)
             != (self.asset_id, self.audit.day, self.next_tick)
         ):
             raise ValueError("Unexpected sealed market batch")
@@ -128,13 +130,13 @@ class MarketWorkerState:
             if identity in self.audit.submitted_records:
                 raise ValueError("Duplicate market submission transfer")
             self.audit.submitted_records[identity] = record
-        with (
-            TickContext.worker_execution(day=batch.day, tick=batch.tick, asset_id=self.asset_id),
-            timings.measure("execution.market_worker.matching"),
-        ):
-            result = self.backend.match(
-                batch=batch, book=self.book, audit=self.audit, timings=timings
-            )
+        with TickContext.worker_execution(day=sealed.day, tick=sealed.tick, asset_id=self.asset_id):
+            with timings.measure("execution.market_worker.ordering"):
+                batch, ordering = sealed.ordered()
+            with timings.measure("execution.market_worker.matching"):
+                result = self.backend.match(
+                    batch=batch, book=self.book, audit=self.audit, timings=timings
+                )
         # The backend assigns queue positions even to zero-sized arrivals.
         positions = tuple(
             (event.order_id, self.audit.submitted_records[event.order_id]["seq_num"])
@@ -154,6 +156,7 @@ class MarketWorkerState:
             child_ids=self.child_ids.snapshot(),
             match=result,
             midprice=self.book.midprices.get(batch.tick),
+            ordering=ordering,
         )
 
 
@@ -322,11 +325,15 @@ class MarketExecutor:
                             for reply in response.replies:
                                 match = reply.match
                                 if (
-                                    (operation == "prepare" and match is not None)
+                                    (
+                                        operation == "prepare"
+                                        and (match is not None or reply.ordering is not None)
+                                    )
                                     or (
                                         operation == "match"
                                         and (
                                             match is None
+                                            or type(reply.ordering) is not QueueOrdering
                                             or reply.book is None
                                             or (match.asset_id, match.day, match.tick)
                                             != (reply.asset_id, day, tick)
@@ -385,7 +392,7 @@ class MarketExecutor:
         self,
         *,
         markets: list[Security],
-        batches: dict[int, MarketBatch],
+        batches: dict[int, SealedMarketBatch],
         day: int,
         tick: int,
         timings: PhaseTimings,
@@ -404,7 +411,44 @@ class MarketExecutor:
                 )
                 for market in markets
             }
-        return self._request(day=day, tick=tick, operation="match", tasks=tasks, timings=timings)
+        replies = self._request(day=day, tick=tick, operation="match", tasks=tasks, timings=timings)
+        # Validate all ordering receipts before any instrument result is applied.
+        # This is linear identity checking, not another priority sort.
+        try:
+            with timings.measure("execution.market_worker.ordering_receipts"):
+                for identity, batch in batches.items():
+                    receipt = replies[identity].ordering
+                    if receipt is None:
+                        raise ValueError("Missing ordering receipt")
+                    receipt.validate_for(arrivals=batch.arrivals)
+                    events = receipt.shuffled_events
+                    if events is None:
+                        positions = tuple(
+                            (order_id, seq)
+                            for seq, order_id in enumerate(receipt.shuffled_ids, start=1)
+                        )
+                        commands = ()
+                    else:
+                        positions = tuple(
+                            (order_id, seq)
+                            for seq, (kind, order_id) in enumerate(events, start=1)
+                            if kind == "Order"
+                        )
+                        commands = tuple(event for event in events if event[0] != "Order")
+                    audit = replies[identity].audit
+                    if (
+                        audit.positions != positions
+                        or tuple(
+                            (type(result.command).__name__, result.command.identity)
+                            for result in audit.commands
+                        )
+                        != commands
+                    ):
+                        raise ValueError("Queue ordering receipt disagrees with exchange audit")
+        except BaseException:
+            self.close(abort=True)
+            raise
+        return replies
 
     def _apply(self, *, market: Security, reply: MarketReply, tick: int) -> None:
         if not isinstance(market.order_book, RemoteBook):
@@ -426,9 +470,10 @@ class MarketExecutor:
         self, *, market: Security, reply: MarketReply, tick: int, timings: PhaseTimings
     ) -> MatchResult:
         """Apply a validated barrier result in original coordinator order."""
-        if reply.match is None:
-            raise ValueError("Missing sealed matching result")
+        if reply.match is None or reply.ordering is None:
+            raise ValueError("Missing sealed matching result or ordering receipt")
         with timings.measure("execution.market_worker.apply"):
+            market.event_queue.record_ordering(receipt=reply.ordering)
             self._apply(market=market, reply=reply, tick=tick)
             self._submitted[market.asset_id] = len(market._audit.submitted_orders)
         return reply.match

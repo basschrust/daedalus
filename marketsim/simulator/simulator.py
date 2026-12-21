@@ -1050,7 +1050,7 @@ class Simulator:
                             if tick > 0 and tick % self.lob_plot_interval == 0:
                                 with timings.measure("execution.lob_plot"):
                                     market.plot_lob(tick)
-                            sealed_batches[market.asset_id] = market.prepare_matching_batch(
+                            sealed_batches[market.asset_id] = market.prepare_sealed_matching_batch(
                                 current_time=tick, timings=timings
                             )
                     replies = market_executor.match(
