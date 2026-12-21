@@ -130,8 +130,13 @@ class TickController:
         self._previous: TickPhase | None = None
         self._prepared: set[int] = set()
         self._executed: list[int] = []
+        self._executed_ids: set[int] = set()
         self._settled = 0
         self._failed = False
+
+    @property
+    def completed(self) -> bool:
+        return not self._failed and self._previous is TickPhase.VALUATION
 
     @contextmanager
     def execution_input(self, *, asset_id: int) -> Iterator[None]:
@@ -190,10 +195,10 @@ class TickController:
         if (
             phase is TickPhase.PUBLICATION
             and self._expected is not None
-            and set(self._executed) != self._expected
+            and self._executed_ids != self._expected
         ):
             raise RuntimeError("Price publication requires every sealed market to execute")
-        if phase is TickPhase.EXECUTION and asset_id in self._executed:
+        if phase is TickPhase.EXECUTION and asset_id in self._executed_ids:
             raise RuntimeError("Market already executed in this tick")
         if phase is TickPhase.SETTLEMENT and (
             self._settled >= len(self._executed) or asset_id != self._executed[self._settled]
@@ -211,6 +216,7 @@ class TickController:
             self._previous = phase
             if phase is TickPhase.EXECUTION:
                 self._executed.append(asset_id)
+                self._executed_ids.add(asset_id)
             if phase is TickPhase.SETTLEMENT:
                 self._settled += 1
         finally:

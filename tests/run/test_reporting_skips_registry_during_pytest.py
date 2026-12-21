@@ -39,3 +39,9 @@ def test_pytest_context_disables_registry_but_not_reporting(tmp_path, monkeypatc
 def test_registry_enabled_for_normal_command(monkeypatch):
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     assert _should_register_simulation()
+
+
+def test_benchmark_context_disables_registry(monkeypatch) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("DAEDALUS_BENCHMARK_WORKER", "1")
+    assert not _should_register_simulation()

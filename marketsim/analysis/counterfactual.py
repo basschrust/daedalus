@@ -22,6 +22,7 @@ from marketsim.database.counterfactual_queries import (
     AGENT_TABLES,
     FUNDAMENTAL_TABLE,
     MARKET_TABLES,
+    REPLAY_TABLES,
     Difference,
     added_agent_activity,
     first_difference,
@@ -34,6 +35,7 @@ from marketsim.database.market_fingerprint import (
     MarketFingerprint,
     fingerprint_market_outcomes,
 )
+from marketsim.settlement.reconciliation import AccountingReports
 from marketsim.utils.distributed_ids import StableIdPlan, agent_group_keys, plan_from_scenario
 
 Mode = Literal["replay", "passive", "treatment"]
@@ -72,6 +74,7 @@ class Comparison:
     added_executions: int
     accounting_checked: bool
     fundamental_checked: bool
+    accounting_sha256: str | None = None
 
     @property
     def matches(self) -> tuple[bool, ...]:
@@ -112,6 +115,8 @@ class Comparison:
             lines.append(
                 f"Original-agent EOD accounting: {'DIFFERENT' if differences else 'MATCH'}"
             )
+        if self.accounting_sha256 is not None:
+            lines.append(f"Full accounting replay: {self.accounting_sha256}")
         if self.differences:
             lines.append("First differing row in each divergent table (day/tick order):")
             lines.extend(f"  {difference}" for difference in self.differences)
@@ -276,16 +281,24 @@ def _compatible(a: _Run, b: _Run, mode: Mode) -> None:
 
 
 def compare_runs(
-    baseline: Path | str, candidate: Path | str, *, mode: Mode = "passive"
+    baseline: Path | str,
+    candidate: Path | str,
+    *,
+    mode: Mode = "passive",
+    require_full_replay: bool = False,
 ) -> Comparison:
     """Validate provenance, all three ledger hashes, and original EOD accounting.
 
     A treatment comparison reports observations; it cannot establish that an
     intervention had its intended effect or that differences are statistically
     significant. Use validate_counterfactual to require a passing control first.
+    Strict replay also compares all published market marks and calibration rows
+    and requires complete, identical daily accounting audit reports.
     """
     if mode not in ("replay", "passive", "treatment"):
         raise CounterfactualError(f"Unknown comparison mode: {mode}")
+    if require_full_replay and mode != "replay":
+        raise CounterfactualError("Full accounting replay requires identical actor sets")
     a, b = _read_run(baseline), _read_run(candidate)
     _compatible(a, b, mode)
     original_agents = len(a.plan.agents)
@@ -327,7 +340,19 @@ def compare_runs(
             difference = first_difference(left, right, table, original_agents=original_agents)
             if difference is not None:
                 differences.append(difference)
+        if require_full_replay:
+            for table in REPLAY_TABLES:
+                difference = first_difference(left, right, table, original_agents=original_agents)
+                if difference is not None:
+                    differences.append(difference)
         added_orders, added_executions = added_agent_activity(right, original_agents)
+    accounting_sha256 = None
+    if require_full_replay and not differences and hashes_a == hashes_b:
+        accounting_sha256 = AccountingReports.verify_replay(
+            baseline=a.directory / AccountingReports.FILENAME,
+            candidate=b.directory / AccountingReports.FILENAME,
+            expected_days=days,
+        )
     if mode == "treatment":
         if not added_orders and not added_executions:
             status = "NO_APPENDED_ORDER_ACTIVITY"
@@ -358,6 +383,7 @@ def compare_runs(
         added_executions,
         True,
         fundamental_checked,
+        accounting_sha256,
     )
 
 
@@ -380,12 +406,24 @@ def validation_cli(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--treatment", type=Path, help="Optional active intervention run")
     parser.add_argument("--replay", action="store_true", help="Require identical scenarios")
+    parser.add_argument(
+        "--full-replay", action="store_true", help="Require all marks and daily audit reports"
+    )
     args = parser.parse_args(argv)
+    if args.full_replay and not args.replay:
+        parser.error("--full-replay requires --replay")
     if args.replay and args.treatment:
         parser.error("--replay cannot be combined with --treatment")
     try:
         reports = (
-            (compare_runs(args.baseline, args.candidate, mode="replay"),)
+            (
+                compare_runs(
+                    args.baseline,
+                    args.candidate,
+                    mode="replay",
+                    require_full_replay=args.full_replay,
+                ),
+            )
             if args.replay
             else validate_counterfactual(args.baseline, args.candidate, args.treatment)
         )

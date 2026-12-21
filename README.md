@@ -304,6 +304,23 @@ daily request/response payload volumes and full-equivalent versus incremental
 resting-order counts. Profile before expecting a speedup. See
 [the market concurrency design](docs/parallel_market_execution.md).
 
+## Stage 4.g worker-scaling acceptance
+
+Run the controlled worker matrix from an existing frozen-input simulation:
+
+```powershell
+python -m run.benchmark_workers "output\run_20261221_193737"
+```
+
+The example directory must be replaced with your chosen completed run.
+The command runs 1/1, 4/1, 4/4, 4/8, 8/4 and 8/8 agent/market workers
+sequentially plus an EoD checkpoint replay from 8/8 to 1/1. It uses identical
+resolved inputs, enables profiling and full accounting reconciliation, and
+compares traded ledgers, all published marks, calibration and daily audit
+fingerprints. No fresh market-data preparation or .env edits are needed.
+See [Stage 4.g acceptance](docs/stage4g_acceptance.md) for the matrix,
+custom worker counts, interpretation and completion criteria.
+
 ## Parallel ensembles (independent processes)
 
 ### Recovering an interrupted ensemble

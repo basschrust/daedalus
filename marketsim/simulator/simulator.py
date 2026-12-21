@@ -1175,6 +1175,8 @@ class Simulator:
                             )
                             for agent_id in self.agents
                         }
+            if not controller.completed:
+                raise RuntimeError("Trading tick did not complete every phase")
             self.current_time += 1
 
     @simulation_ids

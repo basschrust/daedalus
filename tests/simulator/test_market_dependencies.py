@@ -285,8 +285,10 @@ def test_publication_requires_all_sealed_markets_and_cannot_reenter_execution() 
     for identity in (2, 1):
         with controller.phase(TickPhase.SETTLEMENT, asset_id=identity):
             pass
+    assert not controller.completed
     with controller.phase(TickPhase.VALUATION):
-        pass
+        assert not controller.completed
+    assert controller.completed
 
 
 def test_missing_or_stale_mark_rejected() -> None:
