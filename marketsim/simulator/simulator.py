@@ -41,6 +41,7 @@ from marketsim.market.market_data.lifecycle_view import (
     MarketClosingMetrics,
 )
 from marketsim.market.market_data.observation_service import ObservationService
+from marketsim.market.market_data.price_publication import MarketPricePublisher
 from marketsim.market.market_data.strategy_inputs_publisher import StrategyInputsPublisher
 from marketsim.market.volume_regime import VolumeRegime
 from marketsim.plot.execution_volumes import plot_execution_volumes_by_asset
@@ -939,7 +940,6 @@ class Simulator:
         with timings.measure("tick.total"):
             tick = self.current_time
             accounting = getattr(self, "_accounting_audit", None)
-            controller = TickController(day=self.day, tick=tick)
             observations = ObservationService(
                 day=self.day,
                 tick=tick,
@@ -949,6 +949,10 @@ class Simulator:
             active_markets = [
                 market for market in self.markets.values() if market.status == "active"
             ]
+
+            controller = TickController(
+                day=self.day, tick=tick, asset_ids=(market.asset_id for market in active_markets)
+            )
 
             # PREPARATION: every venue expires old orders before anyone observes it.
             with timings.measure("preparation"), controller.phase(TickPhase.PREPARATION):
@@ -966,6 +970,10 @@ class Simulator:
                     # All venues must finish preparation before any view is captured.
                     # Build a fresh batch and publish it atomically, once per tick.
                     with timings.measure("preparation.public_observations"):
+                        if getattr(self, "_session_state", None) == "ready":
+                            MarketPricePublisher.require_completed(
+                                markets=self.markets, day=self.day, tick=tick - 1
+                            )
                         self._market_views = observations.capture_public(self.markets)
 
             # DECISION: all agents see the same completed exchange state. They can
@@ -986,24 +994,39 @@ class Simulator:
                 for market in active_markets:
                     market.event_queue.seal_tick(current_time=tick)
 
-            # Complete matching and market-side publication in the existing
-            # traversal order. Derivative marks still see earlier markets' marks.
+            # Match every sealed venue before publishing any tick-t prices.
+            # Worker completion order must never become information order.
             batches: dict[int, SettlementBatch] = {}
-            for market in active_markets:
-                with (
-                    timings.measure("execution"),
-                    controller.phase(TickPhase.EXECUTION, asset_id=market.asset_id),
-                ):
-                    if tick > 0 and tick % self.lob_plot_interval == 0 and market.is_tradable:
-                        with timings.measure("execution.lob_plot"):
-                            market.plot_lob(tick)
-                    with timings.measure("execution.market_step"):
-                        new_orders_matched = market.step(current_time=tick, timings=timings)
+            matched = {}
+            with timings.measure("execution"):
+                for market in active_markets:
+                    with controller.phase(TickPhase.EXECUTION, asset_id=market.asset_id):
+                        if tick > 0 and tick % self.lob_plot_interval == 0 and market.is_tradable:
+                            with timings.measure("execution.lob_plot"):
+                                market.plot_lob(tick)
+                        with timings.measure("execution.market_step"):
+                            matched[market.asset_id] = market.step(
+                                current_time=tick, timings=timings
+                            )
 
-                    if new_orders_matched:
-                        with timings.measure("execution.publish_batch"):
-                            batches[market.asset_id] = market.publish_execution_batch(
-                                matched_orders=new_orders_matched, tick=tick
+                with controller.phase(TickPhase.PUBLICATION):
+                    # Traded prices first, in the original canonical venue order.
+                    for market in active_markets:
+                        if fills := matched[market.asset_id]:
+                            with timings.measure("execution.publish_batch"):
+                                batches[market.asset_id] = market.publish_execution_batch(
+                                    matched_orders=fills, tick=tick
+                                )
+                    # Then calculate each derived mark from the completed prices.
+                    # The existing session dependency ordering is reused.
+                    with timings.measure("execution.publish_marks"):
+                        order = getattr(self, "_market_publication_order", None)
+                        if order is None:
+                            order = SessionMarketOrder.ordered(self.markets)
+                        MarketPricePublisher.publish(markets=self.markets, order=order, tick=tick)
+                        if getattr(self, "_session_state", None) == "ready":
+                            MarketPricePublisher.require_completed(
+                                markets=self.markets, day=self.day, tick=tick
                             )
             # Financial settlement starts only after every market has executed.
             # The engine receives detached values and registered recipients,
@@ -1227,6 +1250,7 @@ class Simulator:
                     self.current_time = 0
                     self._market_views = {}
                     market_order = SessionMarketOrder.ordered(self.markets)
+                    self._market_publication_order = market_order
 
                 with (
                     timings.measure("sod.instrument_initialization"),

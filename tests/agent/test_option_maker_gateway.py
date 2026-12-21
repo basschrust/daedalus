@@ -193,10 +193,13 @@ def execute(controller, markets, agent):
         for market in tradable:
             market.event_queue.seal_tick(tick)
     batches = {}
+    matched = {}
     for market in tradable:
         with controller.phase(TickPhase.EXECUTION, asset_id=market.asset_id):
-            fills = market.step(tick)
-            if fills:
+            matched[market.asset_id] = market.step(tick)
+    with controller.phase(TickPhase.PUBLICATION):
+        for market in tradable:
+            if fills := matched[market.asset_id]:
                 batches[market.asset_id] = market.publish_execution_batch(
                     matched_orders=fills, tick=tick
                 )

@@ -807,40 +807,11 @@ class SnowflakeRepository:
 
     ######### calculations
 
-    def calculate_index_values(self, day: int) -> None:
-        self._execute(
-            """
-            INSERT INTO MARKET_INDEX_VALUES (DAY, TIME_TICK, INDEX_ID, OPEN, HIGH, LOW, CLOSE)
-            SELECT TP.DAY, TP.TIME_TICK, IC.INDEX_ID,
-                   SUM(IC.VALUATION_COEFFICIENT * TP.OPEN),
-                   SUM(IC.VALUATION_COEFFICIENT * TP.CLOSE),
-                   SUM(IC.VALUATION_COEFFICIENT * TP.CLOSE),
-                   SUM(IC.VALUATION_COEFFICIENT * TP.CLOSE)
-            FROM SECURITIES_INDEX_COMPONENTS IC
-            JOIN MARKET_PRICES TP ON IC.ASSET_ID = TP.ASSET_ID
-            WHERE TP.DAY = %s
-            GROUP BY TP.DAY, TP.TIME_TICK, IC.INDEX_ID
-        """,
-            (day,),
-        )
-
-    def calculate_eod_index_values(self, day: int) -> None:
-        self._execute(
-            """
-            INSERT INTO EOD_INDEX_VALUES (DAY, INDEX_ID, OPEN, HIGH, LOW, CLOSE)
-            SELECT DAY, INDEX_ID,
-                   MIN_BY(OPEN, TIME_TICK),
-                   MAX(CLOSE), MIN(CLOSE),
-                   MAX_BY(CLOSE, TIME_TICK)
-            FROM MARKET_INDEX_VALUES
-            WHERE DAY = %s
-            GROUP BY DAY, INDEX_ID
-        """,
-            (day,),
-        )
-
-    ###################################
-    ###  L1 calculations
+    def save_index_values(
+        self, *, index_values_df: pd.DataFrame, eod_index_values_df: pd.DataFrame
+    ) -> None:
+        self._insert_frame("market_index_values", index_values_df)
+        self._insert_frame("eod_index_values", eod_index_values_df)
 
     def calculate_group_flows(self) -> None:
         """Rebuild L1 group flows, atomically."""

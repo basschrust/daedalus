@@ -109,7 +109,7 @@ class SessionController:
 
 
 class SessionMarketOrder:
-    """Stable dependency ordering for reference data and closing prices.
+    """Stable dependency ordering for reference data and price publication.
 
     Preserve existing traversal when it is already topological. This is not
     the intraday matching order, which remains untouched.

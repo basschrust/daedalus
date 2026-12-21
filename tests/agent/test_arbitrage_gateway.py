@@ -22,6 +22,7 @@ from marketsim.market.market_data.arbitrage_publisher import ArbitrageInputsPubl
 from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
 from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.price import Price
+from marketsim.simulator.simulator import Simulator
 from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds
 from marketsim.utils.tick_phases import TickController, TickPhase
 from tests.standalone_actions import StandaloneActions
@@ -348,17 +349,14 @@ def test_gateway_and_legacy_order_parity(monkeypatch):
 
 
 def test_actual_futures_fill_hedged_at_next_simulator_tick(monkeypatch):
-    from marketsim.simulator.simulator import Simulator
-
     agent, markets, future, stock = scenario(monkeypatch, order_quantity=2)
     # Real futures settlement callback, with a lightweight Security fixture.
     future.record_market_execution = Future.record_market_execution.__get__(future)
     agent.cash["PLN"] = Price(1_000_000)
     seed_book(future, bid=3030, ask=3031, quantity=1)
     seed_book(stock, bid=99, ask=100)
-    # Exclude nontradable index from this matching test's simulator loop; the
-    # futures metadata still carries its ID and immutable replication data.
-    markets.pop(99)
+    # Nontradable underlyings must now remain in the coordinator dependency graph.
+    # A fully isolated matching test may omit them; Simulator.step cannot.
     sim = object.__new__(Simulator)
     sim.markets = markets
     sim.agents = StandaloneActions.coordinator_agents(markets=markets, actors={17: agent})

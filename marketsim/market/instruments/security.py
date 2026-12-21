@@ -761,6 +761,28 @@ class Security(ABC):
             )
         return self.apply_matching_result(result=result, current_time=current_time, timings=timings)
 
+    def publish_tick_mark(self, *, prices: Mapping[int, Decimal], tick: int) -> None:
+        """Ordinary traded instruments have no additional derived mark."""
+        context = TickContext.require(TickPhase.PUBLICATION, tick=tick)
+        if context is not None and context.day != self.current_day:
+            raise RuntimeError("Price publication belongs to another session")
+
+    def _store_theoretical_mark(self, *, value: Decimal | float, tick: int) -> None:
+        """Record one model value; tick -1 denotes the session opening mark."""
+        if tick == -1:
+            SessionContext.require(SessionPhase.REFERENCE_DATA, day=self.current_day)
+        else:
+            TickContext.require(TickPhase.PUBLICATION, tick=tick)
+        self.traded_prices[max(0, tick)]["theoretical"] = value
+        self._published_mark_clock = (self.current_day, tick)
+
+    def _completed_theoretical_mark(self, *, day: int) -> Decimal | float | None:
+        """Return the final published mark (legacy standalone calls may have none)."""
+        last_tick = max(self.traded_prices)
+        if getattr(self, "_published_mark_clock", None) == (day, last_tick):
+            return self.traded_prices[last_tick]["theoretical"]
+        return None
+
     def get_midprices(self) -> Mapping[int, Decimal | float]:
         return self.order_book.midprices
 
@@ -803,7 +825,7 @@ class Security(ABC):
         Preserve the original market traversal and match-leg order. This runs
         before participant accounting is invoked.
         """
-        TickContext.require(TickPhase.EXECUTION, asset_id=self.asset_id, tick=tick)
+        TickContext.require(TickPhase.PUBLICATION, asset_id=self.asset_id, tick=tick)
         batch = SettlementBatch(
             day=self.current_day,
             tick=tick,
@@ -815,7 +837,7 @@ class Security(ABC):
         return batch
 
     def record_market_execution(self, matched_order: MatchedOrder) -> None:
-        TickContext.require(TickPhase.EXECUTION, asset_id=self.asset_id, tick=matched_order.time)
+        TickContext.require(TickPhase.PUBLICATION, asset_id=self.asset_id, tick=matched_order.time)
         self.last_traded_price = matched_order.price
 
         # record for plots and summary:
@@ -1200,6 +1222,7 @@ class Security(ABC):
                 f"\n\n\nStarting Start-of-Day procedure for {self.name}, day: {self.current_day}"
             )
             self.eod_status = "open"
+            self._published_mark_clock: tuple[int, int] | None = None
 
             self._exchange_audit = ExchangeAudit(
                 asset_id=self.asset_id, day=self.current_day, tick=0

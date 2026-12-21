@@ -59,7 +59,7 @@ class MarketViewPublisher:
             order_book=depth,
             recent_trades=cls._trades(market, day=day, tick=tick) if active else (),
             recent_bars=cls._bars(market, tick=tick) if active else (),
-            theoretical_price=cls._theoretical_price(market)
+            theoretical_price=cls._theoretical_price(market, tick=tick)
             if active and instrument.is_tradable
             else None,
         )
@@ -71,12 +71,22 @@ class MarketViewPublisher:
         return Decimal(value) if isinstance(value, Decimal) else Decimal(str(value))
 
     @classmethod
-    def _theoretical_price(cls, market: Security) -> Decimal | None:
-        """Evaluate the existing derivative model once for all agents in this tick."""
+    def _theoretical_price(cls, market: Security, *, tick: int) -> Decimal | None:
+        """Read the opening or last completed derived mark, not unfinished events."""
+        if market.instrument_class not in ("future", "option", "etf"):
+            return None
+        mark = (market.traded_prices or {}).get(max(0, tick - 1), {}).get("theoretical")
+        if mark is not None:
+            return cls._decimal(mark)
+        # Existing isolated fixtures without full session/publication orchestration.
+        # Production derivatives always publish a mark before the first decision
+        # and after every completed tick.
         if market.instrument_class == "future":
             model = getattr(market, "calculate_theoretical_value", None)
         elif market.instrument_class == "option":
             model = getattr(market, "get_theoretical_price", None)
+        elif market.instrument_class == "etf":
+            model = getattr(market, "calculate_theoretical_price", None)
         else:
             return None
         # Standalone metadata-only market fixtures have no valuation model.

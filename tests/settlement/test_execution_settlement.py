@@ -150,6 +150,8 @@ def test_execution_and_settlement_are_distinct_phases():
     for asset_id in (7, 8):
         with controller.phase(TickPhase.EXECUTION, asset_id=asset_id):
             pass
+    with controller.phase(TickPhase.PUBLICATION):
+        pass
     with pytest.raises(RuntimeError, match="completed market execution order"):
         with controller.phase(TickPhase.SETTLEMENT, asset_id=8):
             pass

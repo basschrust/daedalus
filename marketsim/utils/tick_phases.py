@@ -7,7 +7,7 @@ calls remain supported for standalone exchange and strategy tests.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -20,6 +20,7 @@ class TickPhase(Enum):
     DECISION = auto()
     SEAL = auto()
     EXECUTION = auto()
+    PUBLICATION = auto()
     SETTLEMENT = auto()
     VALUATION = auto()
 
@@ -103,13 +104,15 @@ class TickContext:
 class TickController:
     """One transient controller per Simulator.step; markets keep their own queues.
 
-    Preparation, decision and seal run once. All markets execute before any
-    financial settlement. Settlement visits the same market sequence. The
+    Preparation, decision and seal run once. All markets execute before the
+    single global price publication barrier and any financial settlement.
+    Settlement visits the same market sequence. The
     valuation barrier comes after all executed markets have settled. A failed
     phase cannot be retried on this controller: changes are not transactional.
     """
 
-    def __init__(self, *, day: int, tick: int) -> None:
+    def __init__(self, *, day: int, tick: int, asset_ids: Iterable[int] | None = None) -> None:
+        self._expected = None if asset_ids is None else frozenset(asset_ids)
         self.day = day
         self.tick = tick
         self._previous: TickPhase | None = None
@@ -118,7 +121,7 @@ class TickController:
         self._failed = False
 
     @contextmanager
-    def phase(self, phase: TickPhase, *, asset_id: int | None = None):
+    def phase(self, phase: TickPhase, *, asset_id: int | None = None) -> Iterator[None]:
         if TickContext.current() is not None or self._failed:
             raise RuntimeError("Cannot enter a nested or failed tick phase")
         previous = self._previous
@@ -126,8 +129,9 @@ class TickController:
             None: (TickPhase.PREPARATION,),
             TickPhase.PREPARATION: (TickPhase.DECISION,),
             TickPhase.DECISION: (TickPhase.SEAL,),
-            TickPhase.SEAL: (TickPhase.EXECUTION, TickPhase.VALUATION),
-            TickPhase.EXECUTION: (TickPhase.EXECUTION, TickPhase.SETTLEMENT),
+            TickPhase.SEAL: (TickPhase.EXECUTION, TickPhase.PUBLICATION),
+            TickPhase.EXECUTION: (TickPhase.EXECUTION, TickPhase.PUBLICATION),
+            TickPhase.PUBLICATION: (TickPhase.SETTLEMENT, TickPhase.VALUATION),
             TickPhase.SETTLEMENT: (TickPhase.SETTLEMENT, TickPhase.VALUATION),
             TickPhase.VALUATION: (),
         }
@@ -136,6 +140,18 @@ class TickController:
         market_phase = phase in (TickPhase.EXECUTION, TickPhase.SETTLEMENT)
         if market_phase != (asset_id is not None):
             raise RuntimeError("Execution/settlement requires exactly one market identity")
+        if (
+            phase is TickPhase.EXECUTION
+            and self._expected is not None
+            and asset_id not in self._expected
+        ):
+            raise RuntimeError("Market is not in the sealed execution roster")
+        if (
+            phase is TickPhase.PUBLICATION
+            and self._expected is not None
+            and set(self._executed) != self._expected
+        ):
+            raise RuntimeError("Price publication requires every sealed market to execute")
         if phase is TickPhase.EXECUTION and asset_id in self._executed:
             raise RuntimeError("Market already executed in this tick")
         if phase is TickPhase.SETTLEMENT and (

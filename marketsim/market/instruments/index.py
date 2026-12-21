@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
 
 import pandas as pd
-from typing_extensions import TYPE_CHECKING
 
 from marketsim.market.instruments.security import Security
 from marketsim.market.price import Price
@@ -12,9 +12,7 @@ from marketsim.plot.daedalus_plot_extensions import (
     plot_combined_candles,
 )
 from marketsim.utils.phase_timings import PhaseTimings
-
-if TYPE_CHECKING:
-    pass
+from marketsim.utils.tick_phases import TickContext, TickPhase
 
 
 class Index(Security):
@@ -66,13 +64,21 @@ class Index(Security):
         self.logger(f"Index components of {self.name} are properly configured")
         # it doesn't need to be 100% in total
 
-    def calculate_value(self):
+    def calculate_value(self, *, prices: Mapping[int, Decimal] | None = None) -> Price:
+        """Compute an index from already completed prices, without mutating it."""
+        TickContext.require(TickPhase.PUBLICATION)
+        if prices is None:
+            # Construction, session reference/finalization and standalone callers.
+            prices = {
+                asset_id: Decimal(str(component["security"].last_traded_price))
+                for asset_id, component in self.components.items()
+            }
         if self.base_index_level is None:
             # Legacy indices: preserve existing behaviour.
             return Price(
                 sum(
-                    Decimal(str(c["weight"])) * Decimal(str(c["security"].last_traded_price))
-                    for c in self.components.values()
+                    Decimal(str(c["weight"])) * prices[asset_id]
+                    for asset_id, c in self.components.items()
                 )
             )
 
@@ -84,10 +90,10 @@ class Index(Security):
 
         weighted_return = Decimal("0")
 
-        for component in self.components.values():
+        for asset_id, component in self.components.items():
             weight = Decimal(str(component["weight"]))
             base_price = Decimal(str(component["base_price"]))
-            current_price = Decimal(str(component["security"].last_traded_price))
+            current_price = prices[asset_id]
 
             if weight <= 0 or base_price <= 0:
                 raise ValueError("Invalid index weight or base price")
@@ -132,18 +138,79 @@ class Index(Security):
         components_df = pd.DataFrame(components_table)
         self.repository.save_index_components(components_df=components_df)
 
+    def _record_value(self, *, value: Price, tick: int) -> None:
+        """One observation per tick; extrema are sampled, not imagined intratick paths."""
+        TickContext.require(TickPhase.PUBLICATION, tick=tick)
+        previous = self.last_traded_price
+        self.value = self.last_traded_price = value
+        self.traded_prices[tick] = {
+            "open": previous,
+            "high": max(previous, value),
+            "low": min(previous, value),
+            "close": value,
+            "volume": 0,
+        }
+
+    def sod(self) -> None:
+        super().sod()
+        self.prepare_session_reference_data()
+
+    def prepare_session_reference_data(self) -> None:
+        super().prepare_session_reference_data()
+        if self.status == "active" and self.eod_status == "open":
+            value = self.calculate_value()
+            self.value = self.last_traded_price = value
+            self._record_value(value=value, tick=0)
+            self._published_mark_clock = (self.current_day, -1)
+
+    def publish_tick_mark(self, *, prices: Mapping[int, Decimal], tick: int) -> None:
+        super().publish_tick_mark(prices=prices, tick=tick)
+        self._record_value(value=self.calculate_value(prices=prices), tick=tick)
+        self._published_mark_clock = (self.current_day, tick)
+
     def finalize_session_prices(self) -> None:
         super().finalize_session_prices()
         if self.eod_status == "closing":
-            self.value = self.calculate_value()
-            self.last_traded_price = Price(self.value)
+            # A normal managed run already has the final published value.
+            # Standalone lifecycle callers may have changed a component directly.
+            if getattr(self, "_published_mark_clock", None) == (
+                self.current_day,
+                max(self.traded_prices),
+            ):
+                return
+            value = self.calculate_value()
+            if value != self.last_traded_price:
+                tick = max(self.traded_prices)
+                self._record_value(value=value, tick=tick)
+                row = self.traded_prices[tick]
+                for column in ("open", "high", "low", "close"):
+                    self.traded_prices_df.loc[
+                        self.traded_prices_df["time_tick"] == tick, column
+                    ] = row[column]
 
     def persist_eod(self) -> None:
         if self.eod_status == "closed":
             return
         super().persist_eod()
-        self.repository.calculate_index_values(day=self.current_day - 1)
-        self.repository.calculate_eod_index_values(day=self.current_day - 1)
+        # Store precisely the same intraday index used by derivative models.
+        # Do not recalculate it a second time from component OHLC in SQL.
+        frame = self.traded_prices_df[["time_tick", "open", "high", "low", "close"]].copy()
+        frame["day"] = self.current_day - 1
+        frame["index_id"] = self.asset_id
+        frame = frame.sort_values("time_tick")
+        eod = pd.DataFrame(
+            [
+                {
+                    "day": self.current_day - 1,
+                    "index_id": self.asset_id,
+                    "open": frame.iloc[0]["open"],
+                    "high": frame["high"].max(),
+                    "low": frame["low"].min(),
+                    "close": frame.iloc[-1]["close"],
+                }
+            ]
+        )
+        self.repository.save_index_values(index_values_df=frame, eod_index_values_df=eod)
 
     def show_summary(self):
         self.logger.info(f"\n\nIndex {str(self)} summary:")

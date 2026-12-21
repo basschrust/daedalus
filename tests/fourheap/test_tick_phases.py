@@ -125,6 +125,8 @@ def test_decision_visibility_and_matching(agent_order):
         market.event_queue.seal_tick(1)
     with controller.phase(TickPhase.EXECUTION, asset_id=7):
         legs = market.step(1)
+    with controller.phase(TickPhase.PUBLICATION):
+        pass
     with controller.phase(TickPhase.SETTLEMENT, asset_id=7):
         assert len(legs) == 2
     with controller.phase(TickPhase.VALUATION):
@@ -162,6 +164,8 @@ def test_seal_barrier_covers_all_venues_and_execution_is_market_scoped():
         markets[0].step(0)
     with controller.phase(TickPhase.EXECUTION, asset_id=8):
         markets[1].step(0)
+    with controller.phase(TickPhase.PUBLICATION):
+        pass
     with controller.phase(TickPhase.SETTLEMENT, asset_id=7):
         pass
     with controller.phase(TickPhase.SETTLEMENT, asset_id=8):

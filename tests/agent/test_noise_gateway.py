@@ -148,10 +148,13 @@ def execute(markets, controller, actor):
         for venue in markets.values():
             venue.event_queue.seal_tick(controller.tick)
     batches = {}
+    matched = {}
     for asset_id, venue in markets.items():
         with controller.phase(TickPhase.EXECUTION, asset_id=asset_id):
-            legs = venue.step(controller.tick)
-            if legs:
+            matched[asset_id] = venue.step(controller.tick)
+    with controller.phase(TickPhase.PUBLICATION):
+        for asset_id, venue in markets.items():
+            if legs := matched[asset_id]:
                 batches[asset_id] = venue.publish_execution_batch(
                     matched_orders=legs, tick=controller.tick
                 )

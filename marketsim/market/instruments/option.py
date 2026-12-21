@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
 
@@ -19,7 +20,6 @@ from marketsim.settlement.execution import SettlementTerms
 
 if TYPE_CHECKING:
     from marketsim.database.connectors.duckdb_storage import Repository
-    from marketsim.market.fourheap import MatchedOrder
 
 
 def parse_expiration(value: int | str) -> int:
@@ -179,14 +179,17 @@ class Option(Security):
     def calculate_greeks(self):
         pass
 
-    def get_theoretical_price(self, as_of_day: int | None = None) -> Price:
+    def get_theoretical_price(
+        self, as_of_day: int | None = None, *, spot_override: Decimal | float | None = None
+    ) -> Price | float:
         # TODO: is current_time needed as parameter?
         # as_of_day - day for which the option is valuated, could be current, could be future
         # returns theoretical price of the option, using BS formula
         as_of_day = as_of_day if as_of_day is not None else self.current_day
+        spot = self.underlying.last_traded_price if spot_override is None else spot_override
         if self.option_side == "CALL":
             call_option = BSCall(
-                S=self.underlying.last_traded_price,
+                S=spot,
                 K=self.strike,
                 r=self.r,
                 volatility=self.volatility,
@@ -197,7 +200,7 @@ class Option(Security):
             return call_option["price"]
         elif self.option_side == "PUT":
             put_option = BSPut(
-                S=self.underlying.last_traded_price,
+                S=spot,
                 K=self.strike,
                 r=self.r,
                 volatility=self.volatility,
@@ -207,35 +210,27 @@ class Option(Security):
             # TODO: this gives us the option price along with its Greeks :)
             return put_option["price"]
         else:
-            ValueError(f"Unknown option side: {self.option_side}")
+            raise ValueError(f"Unknown option side: {self.option_side}")
 
-    def fill_theoretical_price(self):
-        # as_of_day - value of the option is calculated for that day
-        for t, price_row in self.traded_prices.items():
-            if "theoretical" in price_row:
-                pass
-            else:
-                if self.option_side == "CALL":
-                    call_option = BSCall(  # S=price_row.get("close"),
-                        S=self.underlying.traded_prices.get(t, {}).get("close"),
-                        K=self.strike,
-                        r=self.r,
-                        volatility=self.volatility,
-                        Time=(self.expiration - self.current_day - 1) / 248,
-                        d=0.0,
-                    )
-                    price_row["theoretical"] = call_option.get("price", 100)
-                elif self.option_side == "PUT":
-                    put_option = BSPut(  # S=price_row.get("close"),
-                        S=self.underlying.traded_prices.get(t, {}).get("close"),
-                        K=self.strike,
-                        r=self.r,
-                        volatility=self.volatility,
-                        Time=(self.expiration - self.current_day - 1) / 248,
-                        d=0.0,
-                    )
-                    # TODO: check if this is called as of D (today) or as of D-1 (yesterday) during EoD
-                    price_row["theoretical"] = put_option.get("price", 100)
+    def publish_tick_mark(self, *, prices: Mapping[int, Decimal], tick: int) -> None:
+        super().publish_tick_mark(prices=prices, tick=tick)
+        self._store_theoretical_mark(
+            value=self.get_theoretical_price(spot_override=prices[self.underlying.asset_id]),
+            tick=tick,
+        )
+
+    def fill_theoretical_price(self) -> None:
+        """Standalone/legacy history fallback; never replace a published mark."""
+        for tick, row in self.traded_prices.items():
+            if "theoretical" not in row:
+                observed = (
+                    (getattr(self.underlying, "traded_prices", None) or {})
+                    .get(tick, {})
+                    .get("close")
+                )
+                row["theoretical"] = self.get_theoretical_price(
+                    as_of_day=self.current_day - 1, spot_override=observed
+                )
 
     def get_theoretical_history(self) -> pd.Series | None:
         """Black-Scholes values on every available underlying-market session.
@@ -349,32 +344,6 @@ class Option(Security):
         # TODO we need the day number here, too to calculate it
         #  "theoretical": self.get_theoretical_price(), }
 
-    def record_volume_and_price(self, matched_order: MatchedOrder) -> None:
-        # overriden in derivatives to include theoretical
-        current_time = matched_order.time
-        price = matched_order.price
-        volume = matched_order.order.quantity
-        if current_time in self.traded_prices:
-            # update data
-            if price > self.traded_prices[current_time]["high"]:
-                self.traded_prices[current_time]["high"] = price
-            elif price < self.traded_prices[current_time]["low"]:
-                self.traded_prices[current_time]["low"] = price
-            old_volume = self.traded_prices[current_time]["volume"]
-            self.traded_prices[current_time]["volume"] = volume + old_volume
-            self.traded_prices[current_time]["close"] = price
-            self.traded_prices[current_time]["theoretical"] = self.get_theoretical_price()
-        else:
-            # enter as first day in this time tick
-            self.traded_prices[current_time] = {
-                "open": price,
-                "low": price,
-                "high": price,
-                "close": price,
-                "volume": volume,
-                "theoretical": self.get_theoretical_price(),
-            }
-
     def plot_history(self, traded_prices: dict):
         # ensure that theoretical will be plotted, too:
         # self.fill_theoretical_price() # TODO: check if in historical analysis this takes proper Time
@@ -458,11 +427,11 @@ class Option(Security):
                     "low": Price(theoretical_price),
                     "high": Price(theoretical_price),
                     "close": Price(theoretical_price),
-                    "theoretical": Price(theoretical_price),
                     "volume": 0,
                 }
             }
 
+            self._store_theoretical_mark(value=theoretical_price, tick=-1)
             self.logger.info(f"Option SoD completed for day: {self.current_day}")
 
     def prepare_expiry(self) -> ExpiryBatch | None:
@@ -517,6 +486,10 @@ class Option(Security):
         if self.eod_status == "closing":
             super().persist_eod()
 
+            valuation_day = self.current_day - 1
+            closing_mark = self._completed_theoretical_mark(day=valuation_day)
+            if closing_mark is None:
+                closing_mark = self.get_theoretical_price(as_of_day=valuation_day)
             self.fill_theoretical_price()
             self.traded_prices_df = (
                 pd.DataFrame.from_dict(self.traded_prices, orient="index")
@@ -547,7 +520,7 @@ class Option(Security):
                         "volume": self.traded_prices_df["volume"].sum(),
                         "asset_id": self.asset_id,
                         "day": self.current_day - 1,
-                        "theoretical": self.get_theoretical_price(as_of_day=self.current_day - 1),
+                        "theoretical": closing_mark,
                     }
                 ]
             )
