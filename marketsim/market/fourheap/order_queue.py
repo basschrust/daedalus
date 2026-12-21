@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 
 class OrderQueue:
-    def __init__(self, is_max_heap: bool = False, is_matched: bool = False, logger=None):
+    def __init__(self, is_max_heap: bool = False, is_matched: bool = False) -> None:
         self.is_max_heap = is_max_heap
         self.is_matched = is_matched
 
@@ -21,7 +21,6 @@ class OrderQueue:
         self.heap = []
         self.order_dict = {}
         self.deleted_ids = set()
-        self.logger = logger
 
     def add_order(
         self,
@@ -30,33 +29,6 @@ class OrderQueue:
         executed_mode: str | None = None,
         matched_with: int | None = None,
     ) -> None:
-        # self.logger.debug(
-        #     f"order_queue.add_order {order} with executed_price: {executed_price}, executed_mode: {executed_mode}, matched_with: {matched_with}"
-        # )
-        self.logger.debug(
-            "QUEUE ADD | matched_queue={} "
-            "object_id={} order_id={} parent_id={} "
-            "asset_id={} agent_id={} "
-            "price={} qty={} valid_until={} "
-            "previous_match={} new_match={} "
-            "previous_exec_price={} new_exec_price={} "
-            "previous_mode={} new_mode={}",
-            self.is_matched,
-            id(order),
-            order.order_id,
-            order.parent_id,
-            order.asset_id,
-            order.agent_id,
-            order.price,
-            order.quantity,
-            order.valid_until,
-            order.matched_with,
-            matched_with,
-            order.executed_price,
-            executed_price,
-            order.executed_mode,
-            executed_mode,
-        )
         price = order.price if not self.is_max_heap else -order.price
         order_id = order.order_id
         if self.contains(order_id):
@@ -105,10 +77,6 @@ class OrderQueue:
         if len(self.heap) == 0:
             return c * math.inf
 
-        # AK - for matched heaps this should always be empty, always return inf
-        if self.is_matched:
-            self.logger.info(f"Peeking matched heap: {self.heap[0]}")
-            # raise
         return c * self.heap[0][0]
 
     def peek_order(self) -> Order | None:
@@ -175,7 +143,6 @@ class OrderQueue:
         return self.size
 
     def remove(self, order_id: int) -> None:
-        self.logger.info(f"Removing order {order_id}")
         if self.contains(order_id):
             self.deleted_ids.add(order_id)
             self.size -= self.order_dict[

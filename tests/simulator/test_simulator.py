@@ -105,6 +105,8 @@ def test_step_executes_agents_before_markets_and_valuation(simulator):
 
     def observe(label, phase, *, agent_id=None, asset_id=None):
         def callback(**kwargs):
+            if label == "market_step":
+                assert kwargs.pop("timings") is simulator._phase_timings
             assert kwargs == {"current_time": 0}
             context = TickContext.current()
             assert context is not None
@@ -151,6 +153,7 @@ def test_step_executes_agents_before_markets_and_valuation(simulator):
     market.prepare_tick.side_effect = observe("prepare", TickPhase.PREPARATION)
     market.event_queue.seal_tick.side_effect = observe("seal", TickPhase.SEAL)
     market.order_book = Mock()
+    market.order_book.resting_orders.return_value = ()
 
     market.order_book.buy_matched.heap = []
     market.order_book.sell_matched.heap = []
@@ -188,7 +191,7 @@ def test_step_executes_agents_before_markets_and_valuation(simulator):
     market.event_queue.seal_tick.assert_called_once_with(current_time=0)
     assert TickContext.current() is None
     agent.take_action.assert_called_once()
-    market.step.assert_called_once_with(current_time=0)
+    market.step.assert_called_once_with(current_time=0, timings=simulator._phase_timings)
     agent.record_valuation.assert_called_once_with(current_time=0)
     assert simulator.current_time == 1
 

@@ -242,10 +242,10 @@ def test_simulator_step_orchestrates_all_markets_and_agents(monkeypatch):
             events.append(("prepare", m.asset_id))
             return fn(current_time)
 
-        def observe_step(current_time, *, m=market, fn=step):
+        def observe_step(current_time, *, timings=None, m=market, fn=step):
             assert all(q.event_queue._closed_through == current_time for q in markets.values())
             events.append(("execute", m.asset_id))
-            return fn(current_time)
+            return fn(current_time, timings=timings)
 
         market.prepare_tick = observe_prepare
         market.step = observe_step

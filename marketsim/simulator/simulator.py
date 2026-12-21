@@ -997,32 +997,14 @@ class Simulator:
                     if tick > 0 and tick % self.lob_plot_interval == 0 and market.is_tradable:
                         with timings.measure("execution.lob_plot"):
                             market.plot_lob(tick)
-                    buy_matched_queue_length = (
-                        0 if market.order_book is None else len(market.order_book.buy_matched.heap)
-                    )
-                    sell_matched_queue_length = (
-                        0 if market.order_book is None else len(market.order_book.sell_matched.heap)
-                    )
-                    market.logger.info(
-                        "Starting orders execution, matched queues should be empty here: "
-                        f"{buy_matched_queue_length} {sell_matched_queue_length}"
-                    )
                     with timings.measure("execution.market_step"):
-                        new_orders_matched = market.step(current_time=tick)
+                        new_orders_matched = market.step(current_time=tick, timings=timings)
 
                     if new_orders_matched:
                         with timings.measure("execution.publish_batch"):
                             batches[market.asset_id] = market.publish_execution_batch(
                                 matched_orders=new_orders_matched, tick=tick
                             )
-                    market.logger.info(
-                        f"After clearing the market the last traded price is: {market.last_traded_price}"
-                    )
-                    market.logger.info(
-                        f"And the spread: {market.order_book.buy_unmatched.peek()} "
-                        f"{market.order_book.sell_unmatched.peek()}"
-                    )
-
             # Financial settlement starts only after every market has executed.
             # The engine receives detached values and registered recipients,
             # never mutable exchange orders or market objects.

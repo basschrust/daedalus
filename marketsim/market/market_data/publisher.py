@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
@@ -16,6 +17,7 @@ from marketsim.market.market_data.order_book_view import OrderBookView, PriceLev
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
+    from marketsim.market.fourheap.order import Order
     from marketsim.market.instruments.security import Security
 
 
@@ -41,8 +43,8 @@ class MarketViewPublisher:
         book = market.order_book if active and instrument.is_tradable else None
         depth = (
             OrderBookView(
-                bids=cls._levels(book.buy_unmatched, reverse=True),
-                asks=cls._levels(book.sell_unmatched, reverse=False),
+                bids=cls._levels(book.resting_orders(side=1), reverse=True),
+                asks=cls._levels(book.resting_orders(side=-1), reverse=False),
             )
             if book is not None
             else OrderBookView()
@@ -109,12 +111,11 @@ class MarketViewPublisher:
         )
 
     @classmethod
-    def _levels(cls, queue, *, reverse: bool) -> tuple[PriceLevel, ...]:
+    def _levels(cls, orders: Iterable[Order], *, reverse: bool) -> tuple[PriceLevel, ...]:
         totals: dict[Decimal, tuple[int, int]] = {}
-        # order_dict contains the live remainders. Do not use the heap, which
-        # can retain lazy-deletion entries, or peek(), which mutates the heap.
-        for order_id, order in queue.order_dict.items():
-            if order_id in queue.deleted_ids or order.quantity <= 0:
+        # The backend supplies live resting orders, never lazy heap tombstones.
+        for order in orders:
+            if order.quantity <= 0:
                 continue
             price = cls._decimal(order.price)
             quantity, count = totals.get(price, (0, 0))

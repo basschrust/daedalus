@@ -4,7 +4,8 @@ import math
 from abc import ABC
 from bisect import bisect_left
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from itertools import accumulate
@@ -16,7 +17,15 @@ import pandas as pd
 
 from marketsim.database.price_tick_reference import load_price_rule_schedule_from_db
 from marketsim.loggers.basic import setup_market_logger
-from marketsim.market.fourheap import FourHeap
+from marketsim.market.execution.audit import ExchangeAudit
+from marketsim.market.execution.matching import (
+    MarketBatch,
+    MatchingBackend,
+    MatchingBook,
+    MatchResult,
+    PythonMatchingBackend,
+    SubmissionSummary,
+)
 from marketsim.market.fourheap.event_queue import EventQueue
 from marketsim.market.fourheap.exchange_events import (
     COMMAND_TYPES,
@@ -24,7 +33,6 @@ from marketsim.market.fourheap.exchange_events import (
     Command,
     CommandResult,
     OwnOrderObservation,
-    apply_command,
 )
 from marketsim.market.historical_volume import historical_volume
 from marketsim.market.market_data.lifecycle_view import (
@@ -108,21 +116,12 @@ class Security(ABC):
 
         self.agent_groups = set()
 
+        # Order matching and its audit are one market's local state. The
+        # instrument retains reporting, prices, and participant registration.
+        self._exchange_audit = ExchangeAudit(asset_id=self.asset_id, day=0)
+        self._matching_backend: MatchingBackend = PythonMatchingBackend()
         self.order_book = self._create_order_book()
         self.event_queue = EventQueue(asset_id=self.asset_id)
-        # A market may receive orders before the first SoD (e.g. isolated
-        # option market maker actions). SoD resets this daily ledger.
-        self.submitted_orders = []
-        self._submitted_order_records = {}
-        self._executions = []
-        self._order_arrivals = []
-        self._exchange_command_results: list[CommandResult] = []
-        self._exchange_event_seq = 0
-        self._arrival_seq = 0
-        self._execution_seq = 0
-        self._order_remainders = {}
-        self._order_cancellations = {}
-        self._order_audit_tick = None
         # Set once by the simulation entry point. Pickled with checkpoints.
         self.reconcile_order_flow = False
 
@@ -303,34 +302,125 @@ class Security(ABC):
                 resting = cache[1]
             else:
                 resting: dict[int, dict[int, OwnOrderObservation]] = defaultdict(dict)
-                for queue in (self.order_book.buy_unmatched, self.order_book.sell_unmatched):
-                    for order in queue.order_dict.values():
-                        if (
-                            (context is not None or order.agent_id == agent_id)
-                            and order.quantity > 0
-                            and (order.valid_until is None or order.valid_until >= current_time)
-                        ):
-                            resting[order.agent_id][order.order_id] = (
-                                OwnOrderObservation.from_order(order, awaiting_arrival=False)
-                            )
+                for order in self.order_book.resting_orders():
+                    if (
+                        (context is not None or order.agent_id == agent_id)
+                        and order.quantity > 0
+                        and (order.valid_until is None or order.valid_until >= current_time)
+                    ):
+                        resting[order.agent_id][order.order_id] = OwnOrderObservation.from_order(
+                            order, awaiting_arrival=False
+                        )
                 if context is not None:
                     self._resting_observation_cache = (clock, resting)
             pending.update(resting.get(agent_id, {}))
         return tuple(pending[order_id] for order_id in sorted(pending))
 
     @property
+    def _audit(self) -> ExchangeAudit:
+        # Standalone fixtures may construct a Security without __init__.
+        audit = getattr(self, "_exchange_audit", None)
+        if audit is None:
+            audit = ExchangeAudit(
+                asset_id=getattr(self, "asset_id", -1), day=getattr(self, "current_day", 0)
+            )
+            self._exchange_audit = audit
+        return audit
+
+    @property
     def submitted_orders(self) -> list[dict]:
         """Private submission audit; not a public order-arrival history."""
         if TickContext.current() is not None:
             raise RuntimeError("Submission audit is private during a managed tick")
-        return self.__dict__["submitted_orders"]
+        return self._audit.submitted_orders
 
     @submitted_orders.setter
     def submitted_orders(self, value: list[dict]) -> None:
         if TickContext.current() is not None:
             raise RuntimeError("Submission audit is private during a managed tick")
-        # Preserve the legacy checkpoint field name.
-        self.__dict__["submitted_orders"] = value
+        self._audit.submitted_orders = value
+
+    # Legacy exchange-side audit accessors. There is only one authoritative
+    # ledger, including when a standalone test writes one of these fields.
+    @property
+    def _submitted_order_records(self) -> dict[int, dict]:
+        return self._audit.submitted_records
+
+    @_submitted_order_records.setter
+    def _submitted_order_records(self, value: dict[int, dict]) -> None:
+        self._audit.submitted_records = value
+
+    @property
+    def _executions(self) -> list[dict]:
+        return self._audit.executions
+
+    @_executions.setter
+    def _executions(self, value: list[dict]) -> None:
+        self._audit.executions = value
+
+    @property
+    def _order_arrivals(self) -> list[tuple[int, int, int]]:
+        return self._audit.arrivals
+
+    @_order_arrivals.setter
+    def _order_arrivals(self, value: list[tuple[int, int, int]]) -> None:
+        self._audit.arrivals = value
+
+    @property
+    def _exchange_command_results(self) -> list[CommandResult]:
+        return self._audit.command_results
+
+    @_exchange_command_results.setter
+    def _exchange_command_results(self, value: list[CommandResult]) -> None:
+        self._audit.command_results = value
+
+    @property
+    def _exchange_event_seq(self) -> int:
+        return self._audit.event_seq
+
+    @_exchange_event_seq.setter
+    def _exchange_event_seq(self, value: int) -> None:
+        self._audit.event_seq = value
+
+    @property
+    def _arrival_seq(self) -> int:
+        return self._audit.arrival_seq
+
+    @_arrival_seq.setter
+    def _arrival_seq(self, value: int) -> None:
+        self._audit.arrival_seq = value
+
+    @property
+    def _execution_seq(self) -> int:
+        return self._audit.execution_seq
+
+    @_execution_seq.setter
+    def _execution_seq(self, value: int) -> None:
+        self._audit.execution_seq = value
+
+    @property
+    def _order_remainders(self) -> dict[int, dict]:
+        return self._audit.remainders
+
+    @_order_remainders.setter
+    def _order_remainders(self, value: dict[int, dict]) -> None:
+        self._audit.remainders = value
+
+    @property
+    def _order_cancellations(self) -> dict[int, tuple[str, int | None, int]]:
+        return self._audit.cancellations
+
+    @_order_cancellations.setter
+    def _order_cancellations(self, value: dict[int, tuple[str, int | None, int]]) -> None:
+        self._audit.cancellations = value
+
+    @property
+    def _order_audit_tick(self) -> int | None:
+        return self._audit.tick
+
+    @_order_audit_tick.setter
+    def _order_audit_tick(self, value: int | None) -> None:
+        self._audit.tick = value
 
     def public_order_arrivals(
         self, *, start_tick: int, before_tick: int
@@ -399,72 +489,26 @@ class Security(ABC):
 
     @staticmethod
     def _order_record(order: Order) -> dict:
-        """Immutable submission snapshot; internal remainder orders use the same format."""
-        return {
-            "day": order.day,
-            "price": order.price,
-            "order_type": order.order_type,
-            "quantity": order.quantity,
-            "agent_id": order.agent_id,
-            "time": order.time,
-            "order_id": order.order_id,
-            "asset_id": order.asset_id,
-            "executed_price": None,
-            "executed_mode": None,
-            "parent_id": order.parent_id,
-            "root_order_id": getattr(order, "root_order_id", order.order_id),
-            "seq_num": getattr(order, "seq_num", None),
-            "matched_with": None,
-            "valid_until": order.valid_until,
-        }
+        return ExchangeAudit.order_record(order)
 
     def _record_execution(
         self,
         arriving: Order,
         resting: Order,
-        price,
+        price: Price,
         quantity: int,
         arrival_seq: int | None,
         trading_phase: str,
     ) -> None:
-        """One execution per match. Never mutate the orders or the matching book."""
-        self._execution_seq += 1
-        self._exchange_event_seq += 1
-        buying = arriving if arriving.order_type == 1 else resting
-        selling = arriving if arriving.order_type == -1 else resting
-        self._executions.append(
-            {
-                "day": self.current_day,
-                "time_tick": self._order_audit_tick,
-                "event_seq": self._exchange_event_seq,
-                "arrival_seq": arrival_seq,
-                "asset_id": self.asset_id,
-                "price": float(price),
-                "quantity": int(quantity),
-                "buy_order_id": buying.order_id,
-                "sell_order_id": selling.order_id,
-                "buy_agent_id": buying.agent_id,
-                "sell_agent_id": selling.agent_id,
-                "aggressor_side": "BUY" if arriving.order_type == 1 else "SELL",
-                "trading_phase": trading_phase,
-            }
-        )
+        """Compatibility for standalone fixtures that bind a book directly."""
+        self._audit.asset_id = self.asset_id
+        self._audit.day = self.current_day
+        self._audit.record_execution(arriving, resting, price, quantity, arrival_seq, trading_phase)
 
     def _record_order_audit(
         self, event: str, order: Order, reason: str | None = None, tick: int | None = None
     ) -> None:
-        """Observe order-book events without changing matching or cancellation behavior."""
-        if event == "remainder":
-            self._order_remainders[order.order_id] = self._order_record(order)
-        elif event == "cancelled":
-            self._order_cancellations.setdefault(
-                order.order_id,
-                (
-                    reason or "AGENT_WITHDRAWAL",
-                    tick if tick is not None else self._order_audit_tick,
-                    int(order.quantity),
-                ),
-            )
+        self._audit.record_order_event(event, order, reason, tick)
 
     def _build_order_audit_rows(self) -> list[dict]:
         """One record per original order or internally split remainder.
@@ -553,27 +597,20 @@ class Security(ABC):
         return rows
 
     def _register_order_submission(self, order: Order) -> None:
-        """Record an accepted submission, including a replacement at arrival."""
-        # Preserve the pre-match quantity, even when the exchange later splits
-        # the mutable order. A replacement has its own new root and snapshot.
-        record = self._order_record(order)
-        if TickContext.current() is None:
-            self.submitted_orders.append(record)
-        else:
-            self.__dict__["submitted_orders"].append(record)
-        if not hasattr(self, "_submitted_order_records"):
-            self._submitted_order_records = {}  # isolated legacy test fixtures
-        self._submitted_order_records[order.order_id] = record
-        if order.order_type == 1:
-            self.orders_by_agent_type[self.agents[order.agent_id].group]["count_buy"] += 1
-            self.orders_by_agent_type[self.agents[order.agent_id].group]["volume_buy"] += (
-                order.quantity
-            )
-        elif order.order_type == -1:
-            self.orders_by_agent_type[self.agents[order.agent_id].group]["count_sell"] += 1
-            self.orders_by_agent_type[self.agents[order.agent_id].group]["volume_sell"] += (
-                order.quantity
-            )
+        """Record an accepted root before its quantity can change."""
+        self._audit.register_submission(order=order)
+        self._record_submission_statistics(
+            submission=SubmissionSummary(order.agent_id, order.order_type, order.quantity)
+        )
+
+    def _record_submission_statistics(self, *, submission: SubmissionSummary) -> None:
+        stats = self.orders_by_agent_type[self.agents[submission.agent_id].group]
+        if submission.order_type == 1:
+            stats["count_buy"] += 1
+            stats["volume_buy"] += submission.quantity
+        elif submission.order_type == -1:
+            stats["count_sell"] += 1
+            stats["volume_sell"] += submission.quantity
 
     def _validate_managed_submission(self, event) -> None:
         if TickContext.current() is None:
@@ -614,23 +651,6 @@ class Security(ABC):
         else:
             self.event_queue.schedule_command(command, _from_market=True)
 
-    def _execute_exchange_command(
-        self, command: Command, *, current_time: int, batch_seq: int
-    ) -> Order | None:
-        TickContext.require(TickPhase.EXECUTION, asset_id=self.asset_id, tick=current_time)
-        result, replacement = apply_command(self, command, tick=current_time)
-        self._exchange_event_seq += 1
-        result = replace(result, event_seq=self._exchange_event_seq)
-        if not hasattr(self, "_exchange_command_results"):
-            self._exchange_command_results = []
-        self._exchange_command_results.append(result)
-        if replacement is not None:
-            # The sealed inbox must not be re-opened. Register the new root and
-            # let the existing arrival/matching loop insert it immediately.
-            replacement.seq_num = batch_seq
-            self._register_order_submission(replacement)
-        return replacement
-
     def prepare_tick(self, current_time: int) -> None:
         """Complete venue-driven expiry before any agent can observe the book."""
         context = TickContext.require(
@@ -638,7 +658,9 @@ class Security(ABC):
         )
         if context is not None and context.day != self.current_day:
             raise RuntimeError("Market session disagrees with the simulator day")
-        self._order_audit_tick = current_time
+        self._audit.asset_id = self.asset_id
+        self._audit.day = self.current_day
+        self._audit.tick = current_time
         self._resting_observation_cache = None
         if self.status == "active" and self.order_book is not None:
             self.cancel_outdated_orders(current_time=current_time)
@@ -660,115 +682,86 @@ class Security(ABC):
             "volume": 0,
         }
 
-    def step(self, current_time: int) -> list[MatchedOrder]:
+    def prepare_matching_batch(self, *, current_time: int, timings: PhaseTimings) -> MarketBatch:
+        """Instrument-local pre-work; drain the already sealed market queue."""
         context = TickContext.require(
             TickPhase.EXECUTION, asset_id=self.asset_id, tick=current_time
         )
-        # step is operations happening during single time_tick
-        # TODO Need to figure out how to handle ties for price and time - AK: maybe fractal time?
-        self._order_audit_tick = current_time
-        self.logger.info(
-            f"Starting step for time tick: {str(current_time)} (day: {str(self.current_day)})"
-        )
         if self.status != "active":
-            self.logger.info(f"Security {self.name} is inactive!")
-            return []
-
-        # Managed expiry is already complete at the preparation barrier.
-        # Keep standalone market.step() compatible with the exchange tests.
+            raise RuntimeError("Cannot match an inactive market")
+        audit = self._audit
+        audit.asset_id = self.asset_id
+        audit.day = self.current_day
+        audit.tick = current_time
         if context is None:
             self.cancel_outdated_orders(current_time=current_time)
 
-        # second: rolling the traded_prices just for one tick... so not in sod()
-        if current_time - 1 in self.traded_prices and current_time not in self.traded_prices:
-            self.roll_traded_prices(current_time=current_time)
+        with timings.measure("execution.market_step.instrument_roll"):
+            # Roll the instrument bar and initialize per-tick group totals.
+            if current_time - 1 in self.traded_prices and current_time not in self.traded_prices:
+                self.roll_traded_prices(current_time=current_time)
 
-            for g1 in self.agent_groups:
-                for g2 in self.agent_groups:
-                    key = (current_time, g1, g2)
-                    self.trade_stats[key] = {
-                        "count_buy": 0,
-                        "volume_buy": 0,
-                        "cash_buy": 0,
-                        "count_sell": 0,
-                        "volume_sell": 0,
-                        "cash_sell": 0,
-                    }
+                for g1 in self.agent_groups:
+                    for g2 in self.agent_groups:
+                        key = (current_time, g1, g2)
+                        self.trade_stats[key] = {
+                            "count_buy": 0,
+                            "volume_buy": 0,
+                            "cash_buy": 0,
+                            "count_sell": 0,
+                            "volume_sell": 0,
+                            "cash_sell": 0,
+                        }
 
-        # taking the orders from queue to LOB:
-        # All agents have submitted before the simulator calls market.step().
-        # get_activities atomically seals the tick; late submissions fail.
-        orders = self.event_queue.get_activities(current_time=current_time)
-        records = getattr(self, "_submitted_order_records", None)
-        if records is not None:
-            for order in orders:
-                if isinstance(order, COMMAND_TYPES):
-                    continue
-                record = records.get(order.order_id)
-                if record is not None:
-                    record["seq_num"] = order.seq_num
-        self.buy_init_volume, self.sell_init_volume = 0, 0
-        newly_matched_orders = []
-        self.bid_ask_history.setdefault(
-            current_time,
-            [self.order_book.buy_unmatched.peek(), self.order_book.sell_unmatched.peek()],
-        )
-        self.logger.info(
-            f"Starting step {current_time}. Current spread is: {self.order_book.buy_unmatched.peek()} {self.order_book.sell_unmatched.peek()}"
-        )
-        self.logger.info(
-            f"Defined by orders: buy: {self.order_book.buy_unmatched.heap[0][1] if not self.order_book.buy_unmatched.is_empty() else '<None>'}"
-            f", sell: {self.order_book.sell_unmatched.heap[0][1] if not self.order_book.sell_unmatched.is_empty() else '<None>'}"
-        )
-        self.logger.info(
-            f"With volumes: buy: {self.order_book.buy_unmatched.peek_order()}"
-            f", sell: {self.order_book.sell_unmatched.peek_order()}"
-        )
-        # plot the order book state here - first just print it:
-        self.logger.info(f"The LOB buy orders: {self.order_book.buy_unmatched.heap}")
-        self.logger.info(f"The LOB sell orders: {self.order_book.sell_unmatched.heap}")
+            self.buy_init_volume, self.sell_init_volume = 0, 0
+            self.bid_ask_history.setdefault(
+                current_time, [self.order_book.get_best_bid(), self.order_book.get_best_ask()]
+            )
 
-        for batch_seq, order in enumerate(orders, start=1):
-            if isinstance(order, COMMAND_TYPES):
-                order = self._execute_exchange_command(
-                    order, current_time=current_time, batch_seq=batch_seq
-                )
-                if order is None:
-                    continue
-            if order.quantity <= 0:
-                continue
-            if order.executed_price is not None or order.matched_with is not None:
-                raise AssertionError(
-                    f"Previously matched order re-entering book: "
-                    f"day={self.current_day}, tick={current_time}, "
-                    f"order={order}"
-                )
-            self.logger.info(f"Inserting order: {order}")
-            # Count actual LOB arrivals *after* EventQueue's seeded shuffle,
-            # not scheduled submissions. One exchange timeline per market/day.
-            self._exchange_event_seq += 1
-            self._arrival_seq = self._exchange_event_seq
-            self._order_arrivals.append((current_time, self._arrival_seq, order.order_id))
-            self.order_book.current_arrival_seq = self._arrival_seq
-            self.order_book.insert(order)
-            # if we are in continuous mode we should clear the market here, after entering each order
-            # let's see what happens ...
-            if self.market_type == "continuous":
-                newly_matched_orders += self.clear_market(current_time=current_time)
+        with timings.measure("execution.market_step.sealed_batch"):
+            return MarketBatch(
+                asset_id=self.asset_id,
+                day=self.current_day,
+                tick=current_time,
+                market_type=self.market_type,
+                registered_ids=frozenset(self.agents),
+                events=tuple(self.event_queue.get_activities(current_time=current_time)),
+            )
 
-        # after all orders have been inserted into LOB the cleraing procedure should start in the "fixing" phase
-        newly_matched_orders_2 = self.clear_market(current_time=current_time)
-        newly_matched_orders += newly_matched_orders_2
-        if newly_matched_orders_2:
-            # raise # currently we're in continuous only - so here no order should be matched
-            # but it reaches this point :/
-            self.logger.info(f"Should not reach this point, matched: {newly_matched_orders}")
+    def apply_matching_result(
+        self, *, result: MatchResult, current_time: int, timings: PhaseTimings
+    ) -> list[MatchedOrder]:
+        """Attach matched legs and group statistics in coordinator order."""
+        TickContext.require(TickPhase.EXECUTION, asset_id=self.asset_id, tick=current_time)
+        with timings.measure("execution.market_step.local_results"):
+            if (result.asset_id, result.day, result.tick) != (
+                self.asset_id,
+                self.current_day,
+                current_time,
+            ):
+                raise ValueError("Matching result belongs to another market or tick")
+            for submission in result.replacement_submissions:
+                self._record_submission_statistics(submission=submission)
+            self.matched_orders.extend(result.matched_orders)
+            for matched_order in result.matched_orders:
+                self.matched_orders_hashed[matched_order.order.order_id] = matched_order
+            return list(result.matched_orders)
 
-        # Compute midprices. AK - in continuous mode it may need a change
-        self.order_book.update_midprice(current_time=current_time)
-        return newly_matched_orders
+    def step(self, current_time: int, *, timings: PhaseTimings | None = None) -> list[MatchedOrder]:
+        """Sequential orchestration of the independent matching boundary."""
+        TickContext.require(TickPhase.EXECUTION, asset_id=self.asset_id, tick=current_time)
+        if self.status != "active":
+            self._audit.tick = current_time
+            return []
+        timings = timings if timings is not None else PhaseTimings()
+        batch = self.prepare_matching_batch(current_time=current_time, timings=timings)
+        with timings.measure("execution.market_step.matching"):
+            result = self._backend.match(
+                batch=batch, book=self.order_book, audit=self._audit, timings=timings
+            )
+        return self.apply_matching_result(result=result, current_time=current_time, timings=timings)
 
-    def get_midprices(self) -> list:
+    def get_midprices(self) -> Mapping[int, Decimal | float]:
         return self.order_book.midprices
 
     def reset(self) -> None:
@@ -818,7 +811,6 @@ class Security(ABC):
             legs=tuple(ExecutionLeg.from_match(matched_order=fill) for fill in matched_orders),
         )
         for matched_order in matched_orders:
-            self.logger.info(f"Matched order {str(matched_order)}")
             self.record_market_execution(matched_order=matched_order)
         return batch
 
@@ -1003,18 +995,11 @@ class Security(ABC):
     ## plotting and supporting functions     #######################
 
     def aggregate_order_queue(
-        self, order_queue: dict, reverse: bool = False, cumulative: bool = False
-    ):
-        aggregated = defaultdict(int)
-
-        for price, order_id in order_queue:
-            buy_order = self.order_book.buy_unmatched.order_dict.get(order_id)
-            sell_order = self.order_book.sell_unmatched.order_dict.get(order_id)
-
-            quantity = (buy_order.quantity if buy_order is not None else 0) + (
-                sell_order.quantity if sell_order is not None else 0
-            )
-            aggregated[abs(price)] += quantity
+        self, order_queue: Iterable[Order], reverse: bool = False, cumulative: bool = False
+    ) -> dict[Price, int]:
+        aggregated: dict[Price, int] = defaultdict(int)
+        for order in order_queue:
+            aggregated[abs(order.price)] += order.quantity
 
         items = sorted(aggregated.items(), reverse=reverse)
 
@@ -1028,15 +1013,12 @@ class Security(ABC):
         if not self.is_tradable:
             self.logger.info(f"Not tradable instrument {self.name}, skipping LOB plotting.")
             return
-        bids = self.aggregate_order_queue(order_queue=self.order_book.buy_unmatched.heap)
-        asks = self.aggregate_order_queue(order_queue=self.order_book.sell_unmatched.heap)
+        bids = self.aggregate_order_queue(order_queue=self.order_book.resting_orders(side=1))
+        asks = self.aggregate_order_queue(order_queue=self.order_book.resting_orders(side=-1))
 
         if not bids and not asks:
             self.logger.debug(f"Skipping empty LOB plot for {self.name}")
             return
-
-        self.logger.info(f"Bids: {bids}")
-        self.logger.info(f"Asks: {asks}")
 
         plot_order_book(
             bids=bids,
@@ -1219,6 +1201,9 @@ class Security(ABC):
             )
             self.eod_status = "open"
 
+            self._exchange_audit = ExchangeAudit(
+                asset_id=self.asset_id, day=self.current_day, tick=0
+            )
             self.order_book = self._create_order_book()
             self.event_queue = EventQueue(asset_id=self.asset_id)
             self.matched_orders = []  # stores a list of all trades from the beginning of trading to the end of simulation
@@ -1226,21 +1211,10 @@ class Security(ABC):
 
             self.bid_ask_history = {}
             self.realized_volatility = {0: 0}
-            self.submitted_orders = []
-            self._submitted_order_records = {}
-            self._executions = []
-            self._order_arrivals = []
-            self._exchange_command_results = []
-            self._exchange_event_seq = 0
             self._participant_metrics = None
-            self._arrival_seq = 0
-            self._execution_seq = 0
-            self._order_remainders = {}
-            self._order_cancellations = {}
             self._completed_order_flow_index = None
             self._resting_observation_cache = None
             self._public_order_flow_cache = (None, None, {})
-            self._order_audit_tick = 0
             self.orders_by_agent_type = {}
             self.trades_by_agent_type = {}
             self.trades_by_agent_type_ext = {}
@@ -1608,7 +1582,7 @@ class Security(ABC):
 
     def cleanup(self):
         self.logger.info(f"Cleaning up the security {self.name} ...")
-        self.order_book = None  # FourHeap(plus_one=True, market=self)
+        self.order_book = None
         self.matched_orders = None  # stores a list of all trades from the beginning of trading to the end of simulation
         self.matched_orders_hashed = None  # {order_id: { "price": price, "quantity":quantity }}
 
@@ -1630,19 +1604,25 @@ class Security(ABC):
         self.trades_by_agent_type_ext = None
         self.trade_history_by_groups = None
 
-    def _create_order_book(self) -> FourHeap:
+    @property
+    def _backend(self) -> MatchingBackend:
+        # Standalone fixtures can construct the instrument without __init__.
+        backend = getattr(self, "_matching_backend", None)
+        if backend is None:
+            backend = self._matching_backend = PythonMatchingBackend()
+        return backend
+
+    def _create_order_book(self) -> MatchingBook:
         # Support checkpoints captured before the child-ID migration. Existing
         # legacy IDs were below CHILD_FLAG, so the new namespace is disjoint.
         if not hasattr(self, "child_ids"):
             self.child_ids = id_generator.child_ids_for(self.asset_id)
-        book = FourHeap(
-            plus_one=True,
-            market_id=self.asset_id,
-            child_ids=self.child_ids,
+        audit = self._audit
+        audit.asset_id = self.asset_id
+        audit.day = getattr(self, "current_day", 0)
+        return self._backend.create_book(
+            asset_id=self.asset_id, child_ids=self.child_ids, audit=audit
         )
-        book.order_audit_callback = self._record_order_audit
-        book.execution_audit_callback = self._record_execution
-        return book
 
     def get_theoretical_history(self) -> pd.Series | None:
         return None

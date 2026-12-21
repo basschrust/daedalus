@@ -53,6 +53,18 @@ class TickContext:
             cls._current.reset(token)
 
     @classmethod
+    @contextmanager
+    def worker_execution(cls, *, day: int, tick: int, asset_id: int) -> Iterator[None]:
+        """Authenticate one detached, already sealed market execution job."""
+        if cls.current() is not None:
+            raise RuntimeError("Cannot nest a worker execution context")
+        token = cls._current.set(cls(day, tick, TickPhase.EXECUTION, asset_id=asset_id))
+        try:
+            yield
+        finally:
+            cls._current.reset(token)
+
+    @classmethod
     def require(
         cls, *phases: TickPhase, asset_id: int | None = None, tick: int | None = None
     ) -> TickContext | None:

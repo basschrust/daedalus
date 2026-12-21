@@ -104,6 +104,11 @@ def _market():
         _exchange_event_seq=5,
         traded_prices={2: {"volume": 40}, 4: {"volume": 25}},
     )
+    market.order_book.resting_orders = lambda: (
+        order
+        for queue in (market.order_book.buy_unmatched, market.order_book.sell_unmatched)
+        for order in queue.order_dict.values()
+    )
     return market
 
 

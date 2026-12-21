@@ -35,6 +35,7 @@ def test_lob_plots_share_one_dir_and_day_tick_prevent_overwrites(tmp_path):
     market.order_book = SimpleNamespace(
         buy_unmatched=SimpleNamespace(heap=[]),
         sell_unmatched=SimpleNamespace(heap=[]),
+        resting_orders=lambda **_: (),
     )
     market.aggregate_order_queue = Mock(side_effect=[{100: 5}, {101: 4}])
 

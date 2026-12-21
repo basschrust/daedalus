@@ -48,6 +48,11 @@ class Market:
                     self.cancellations += 1
 
         self.order_book.remove = remove
+        self.order_book.resting_orders = lambda: (
+            order
+            for queue in (self.order_book.buy_unmatched, self.order_book.sell_unmatched)
+            for order in queue.order_dict.values()
+        )
         self.event_queue = EventQueue(rand_seed=67)
         self.agents = {45: SimpleNamespace(group="hedger")}
         self.command_results = []

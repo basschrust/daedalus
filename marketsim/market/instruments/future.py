@@ -65,7 +65,6 @@ class Future(Security):
 
     def record_market_execution(self, matched_order: MatchedOrder) -> None:
         TickContext.require(TickPhase.EXECUTION, asset_id=self.asset_id, tick=matched_order.time)
-        self.logger.info(f"Recording trade on futures {matched_order}")
         self.last_traded_price = matched_order.price
         # Matching emits a fill for each counterparty; volume is one-sided.
         if matched_order.order.order_type == 1:

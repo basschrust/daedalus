@@ -227,11 +227,11 @@ def test_real_simulator_does_not_mutate_portfolios_during_execution(monkeypatch,
     step = markets[1].step
     seen = []
 
-    def later_market(current_time):
+    def later_market(current_time, *, timings=None):
         assert len(markets[0]._executions) == 1
         assert all(not any(actor.position.values()) for actor in actors)
         assert all(actor.cash["PLN"] == 100000 for actor in actors)
-        return step(current_time)
+        return step(current_time, timings=timings)
 
     markets[1].step = later_market
     original_apply = Portfolio.apply_execution
