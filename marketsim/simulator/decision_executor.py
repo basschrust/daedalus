@@ -27,6 +27,10 @@ from marketsim.simulator.decision_private_transport import (
 )
 from marketsim.simulator.decision_public_transport import PublicObservationTransport
 from marketsim.simulator.decision_replica import DecisionReplica
+from marketsim.simulator.decision_workload import (
+    DecisionWorkloadPlanner,
+    DecisionWorkloadSchedule,
+)
 from marketsim.simulator.worker_diagnostics import (
     WorkerDispatchTiming,
     WorkerReceiptTiming,
@@ -63,6 +67,7 @@ class DecisionResult:
     messages: tuple[Instruction, ...]
     state: tuple[bytes, ...]
     logs: tuple[tuple[str, str], ...]
+    work_ns: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,15 +127,12 @@ class DecisionWorker:
                                 request.initialization
                             )
                             identities = tuple(spec.identity.agent_id for spec in specs)
-                            if (
-                                identities != task_ids
-                                or len(set(identities)) != len(identities)
-                                or (session_day is not None and identities != membership)
-                            ):
+                            if identities != task_ids or len(set(identities)) != len(identities):
                                 raise ValueError("Invalid decision session membership")
                             # Capture after coordinator SoD/preparation, exactly as with
                             # session-local spawning. Never carry stale strategy state
-                            # or observation references across an EoD boundary.
+                            # or observation references across an EoD boundary. A new
+                            # shard may own different participants after rebalancing.
                             actors = {spec.identity.agent_id: spec.build() for spec in specs}
                             fields = {spec.identity.agent_id: spec.state_fields for spec in specs}
                             previous = {
@@ -160,6 +162,7 @@ class DecisionWorker:
                     results = []
                     for task in request.tasks:
                         identity = task.gateway.agent_id
+                        work_started_ns = perf_counter_ns()
                         with timings.measure(f"decision.worker_agent.{identity}"):
                             actor = actors[identity]
                             vars(actor).update(task.feedback)
@@ -194,12 +197,17 @@ class DecisionWorker:
                                     if value != previous[identity].get(name)
                                 )
                                 previous[identity] = state
+                            logs = tuple(actor.logger.entries)
+                            actor.logger.entries.clear()
                             results.append(
                                 DecisionResult(
-                                    identity, messages, delta, tuple(actor.logger.entries)
+                                    identity,
+                                    messages,
+                                    delta,
+                                    logs,
+                                    max(1, perf_counter_ns() - work_started_ns),
                                 )
                             )
-                            actor.logger.entries.clear()
                 response = DecisionResponse(request.day, request.tick, tuple(results), timings)
                 if request.profile:
                     compute_finished_ns = perf_counter_ns()
@@ -259,7 +267,8 @@ class AgentDecisionExecutor:
         self._context = get_context("spawn")
         self._processes: list[BaseProcess] = []
         self._connections: list[Connection] = []
-        self._shards: tuple[tuple[int, ...], ...] = ()
+        self._schedule = DecisionWorkloadSchedule(shards=(), loads=(), dispatch_order=())
+        self._work_totals: dict[int, int] = {}
         self._closed = False
         self._session_day: int | None = None
         self._public_transport = PublicObservationTransport()
@@ -286,14 +295,8 @@ class AgentDecisionExecutor:
     def worker_pids(self) -> tuple[int, ...]:
         return tuple(process.pid for process in self._processes if process.pid is not None)
 
-    def _start(self, *, decisions: list[PreparedDecision]) -> None:
-        # Fixed round-robin shards, independent of RNG and completion order.
-        count = min(self.workers, len(decisions))
-        groups = [decisions[index::count] for index in range(count)]
-        self._shards = tuple(
-            tuple(decision.gateway.agent_id for decision in group) for group in groups
-        )
-        for _ in groups:
+    def _start(self) -> None:
+        for _ in self._schedule.shards:
             parent, child = self._context.Pipe()
             process = self._context.Process(
                 target=DecisionWorker.serve,
@@ -336,17 +339,41 @@ class AgentDecisionExecutor:
         diagnostics: dict[tuple[int, ...], WorkerTickDiagnostics] = {}
         with timings.measure("decision.parallel_workers"):
             try:
-                if not self._processes:
-                    with timings.measure("decision.worker_startup"):
-                        self._start(decisions=decisions)
-                if len(by_id) != len(decisions) or set(by_id) != {
-                    identity for group in self._shards for identity in group
-                }:
+                if len(by_id) != len(decisions) or (
+                    self._processes
+                    and set(by_id)
+                    != {identity for shard in self._schedule.shards for identity in shard}
+                ):
                     raise ValueError("Decision membership changed within a run")
                 refresh = self._session_day != day
                 if refresh:
                     if self._session_day is not None and (day <= self._session_day or tick != 0):
                         raise ValueError("Invalid decision session transition")
+                    with timings.measure("decision.worker_balance"):
+                        if self._session_day is None:
+                            costs = {
+                                identity: getattr(
+                                    type(decision.agent),
+                                    "decision_workload_hint",
+                                    DecisionWorkloadPlanner.DEFAULT_HINT,
+                                )
+                                for identity, decision in by_id.items()
+                            }
+                            previous = None
+                        else:
+                            # Every participant has one successful task per tick.
+                            # Session totals therefore have the same denominator.
+                            costs = self._work_totals
+                            previous = self._schedule
+                            if set(costs) != set(by_id):
+                                raise RuntimeError("Incomplete decision workload estimates")
+                        self._schedule = DecisionWorkloadPlanner.plan(
+                            costs=costs, workers=self.workers, previous=previous
+                        )
+                        self._work_totals = dict.fromkeys(by_id, 0)
+                    if not self._processes:
+                        with timings.measure("decision.worker_startup"):
+                            self._start()
                     with timings.measure("decision.session_refresh"):
                         initializations = {
                             shard: cloudpickle.dumps(
@@ -356,7 +383,7 @@ class AgentDecisionExecutor:
                                 ),
                                 protocol=5,
                             )
-                            for shard in self._shards
+                            for shard in self._schedule.shards
                         }
                         self._public_transport = PublicObservationTransport()
                         self._private_transports = {
@@ -371,7 +398,9 @@ class AgentDecisionExecutor:
                         public = self._public_transport.encode(
                             public=dict(decisions[0].market_views), day=day, tick=tick
                         )
-                    for connection, shard in zip(self._connections, self._shards, strict=True):
+                    for worker_id in self._schedule.dispatch_order:
+                        connection = self._connections[worker_id]
+                        shard = self._schedule.shards[worker_id]
                         dispatch_started_ns = perf_counter_ns() if profile else 0
                         with timings.measure("decision.worker_send.private_delta"):
                             tasks = tuple(
@@ -416,7 +445,7 @@ class AgentDecisionExecutor:
                                 request_bytes=len(payload),
                             )
                 responses = {}
-                pending = dict(zip(self._connections, self._shards, strict=True))
+                pending = dict(zip(self._connections, self._schedule.shards, strict=True))
                 with timings.measure("decision.worker_receive"):
                     while pending:
                         for connection in wait(list(pending)):
@@ -477,7 +506,7 @@ class AgentDecisionExecutor:
                 barrier_end_ns = perf_counter_ns() if profile else 0
                 if profile:
                     with timings.measure("decision.worker_diagnostics"):
-                        for worker_id, shard in enumerate(self._shards):
+                        for worker_id, shard in enumerate(self._schedule.shards):
                             if diagnostics[shard].reply.pid != self._processes[worker_id].pid:
                                 raise ValueError("Invalid worker timing process identity")
                             diagnostics[shard].record(
@@ -496,9 +525,14 @@ class AgentDecisionExecutor:
                 with timings.measure("decision.worker_state"):
                     results = {
                         result.agent_id: result
-                        for shard in self._shards
+                        for shard in self._schedule.shards
                         for result in responses[shard].results
                     }
+                    if any(
+                        type(result.work_ns) is not int or result.work_ns < 1
+                        for result in results.values()
+                    ):
+                        raise ValueError("Invalid decision workload measurement")
                     states = {
                         identity: DecisionReplica.validate_state(
                             actor=by_id[identity].agent, payload=result.state
@@ -514,8 +548,11 @@ class AgentDecisionExecutor:
                         for level, message in results[identity].logs:
                             getattr(decision.agent.logger, level)(message)
                         decision.gateway._close()
-                    for shard in self._shards:
+                    for shard in self._schedule.shards:
                         timings.merge_worker(worker=responses[shard].timings)
+                with timings.measure("decision.worker_workload_update"):
+                    for identity, result in results.items():
+                        self._work_totals[identity] += result.work_ns
                 return [results[identity].messages for identity in by_id]
             except BaseException:
                 self.close(abort=True)
@@ -543,4 +580,5 @@ class AgentDecisionExecutor:
         self._connections.clear()
         self._processes.clear()
         self._private_transports.clear()
+        self._work_totals.clear()
         self._public_transport = PublicObservationTransport()

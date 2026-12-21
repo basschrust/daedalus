@@ -54,6 +54,10 @@ class Agent(ABC):
     decision_state_fields = ("order_ids", "rng", "rng_streams")
     decision_feedback_fields: tuple[str, ...] = ()
 
+    # Relative bootstrap cost for the scheduler, not a strategy parameter.
+    # Measured per-agent workloads supersede this hint after a session.
+    decision_workload_hint: int = 10
+
     def __init__(
         self,
         *,

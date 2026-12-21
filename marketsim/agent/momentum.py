@@ -36,6 +36,8 @@ class MomentumAgent(Agent):
     # Momentum Agent trades using moving average to catch the market trend
     ###
 
+    decision_workload_hint: int = 8
+
     decision_configuration_fields = Agent.decision_configuration_fields + (
         "period",
         "daily_lookback",

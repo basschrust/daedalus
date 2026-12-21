@@ -12,6 +12,7 @@ import pytest
 from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
 from marketsim.simulator.checkpoint import _serialize_state
 from marketsim.simulator.decision_replica import DecisionReplica
+from marketsim.simulator.decision_workload import DecisionWorkloadPlanner, DecisionWorkloadSchedule
 from marketsim.simulator.simulator import Simulator
 
 
@@ -203,7 +204,12 @@ def mixed_simulator(*, output_dir: Path) -> Simulator:
 
 
 def experiment(
-    *, root: Path, workers: int, monkeypatch: pytest.MonkeyPatch, profile: bool = True
+    *,
+    root: Path,
+    workers: int,
+    monkeypatch: pytest.MonkeyPatch,
+    profile: bool = True,
+    force_rebalance: bool = False,
 ) -> tuple:
     monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", str(workers))
     monkeypatch.setenv("DAEDALUS_PROFILE_PHASES", str(profile).lower())
@@ -219,6 +225,8 @@ def experiment(
             assert all(type(member) is RegisteredParticipant for member in market.agents.values())
         pids = ()
         executor = None
+        schedules: dict[int, DecisionWorkloadSchedule] = {}
+        next_schedule: DecisionWorkloadSchedule | None = None
         for day in range(2):
             sim.sod(day=day)
             for tick in range(10):
@@ -232,12 +240,38 @@ def experiment(
                     else:
                         assert current is executor
                         assert current.worker_pids == pids
+                        assert current._schedule == next_schedule
+                    schedules[day] = current._schedule
+                    assert set(
+                        identity for shard in current._schedule.shards for identity in shard
+                    ) == set(sim.agents)
+                    if day == 1 and force_rebalance:
+                        assert current._schedule.shards != schedules[0].shards
+                if workers > 1:
+                    # Ownership cannot change halfway through a trading session.
+                    assert (
+                        sim._agent_decision_executor is None
+                        or sim._agent_decision_executor._schedule == schedules[day]
+                    )
                 for identity, agent in sim.agents.items():
                     assert agent.order_ids is sim.id_generator.root_ids_for(identity)
             sim.eod(day=day)
             if day == 0 and workers > 1:
                 assert sim._agent_decision_executor is executor
                 assert executor.worker_pids == pids
+                assert set(executor._work_totals) == set(sim.agents)
+                assert all(cost > 0 for cost in executor._work_totals.values())
+                if force_rebalance:
+                    # Force a predictable change in measured cost independently
+                    # of host timing.
+                    first, second = max(schedules[0].shards, key=len)[:2]
+                    executor._work_totals = {
+                        identity: 10000 if identity in (first, second) else 1
+                        for identity in sim.agents
+                    }
+                next_schedule = DecisionWorkloadPlanner.plan(
+                    costs=executor._work_totals, workers=workers, previous=schedules[day]
+                )
                 # A real idle executor contains live processes and pipes.
                 # A periodic checkpoint must exclude it without stopping it.
                 state = cloudpickle.loads(_serialize_state(sim, next_day=1))
@@ -251,6 +285,8 @@ def experiment(
             if workers > 1 and profile:
                 rows = {row["stage"]: row for row in sim._phase_timings.rows()}
                 assert ("decision.worker_startup" in rows) == (day == 0)
+                assert rows["decision.worker_balance"]["calls"] == 1
+                assert rows["decision.worker_workload_update"]["calls"] == sim.sim_time
                 assert rows["decision.session_refresh"]["calls"] == 1
                 assert rows["decision.worker_session_refresh"]["calls"] == workers
         worker_path = root / "worker_timings.csv"
@@ -283,8 +319,9 @@ def experiment(
                     row.barrier_end_ms - row.response_sent_ms, abs=2e-6
                 )
             for (day, worker_id), group in daily.groupby(["day", "worker_id"]):
-                # Membership must be exact and stable across session refresh.
-                expected = list(sim.agents)[int(worker_id) :: workers]
+                # The actual process membership is session-local, not tied to
+                # registration-order striping or arrival order of the replies.
+                expected = schedules[day].shards[worker_id]
                 assert json.loads(group.agent_ids.iloc[0]) == {
                     str(identity): type(sim.agents[identity]).__name__ for identity in expected
                 }
@@ -301,6 +338,12 @@ def experiment(
                 assert calls["decision.worker_response_encode"] == sim.sim_time
                 assert calls["decision.worker_response_transport"] == sim.sim_time
                 assert calls["decision.worker_session_refresh"] == 1
+            for (day, _), group in ticks.groupby(["day", "tick"]):
+                dispatch_offsets = group.set_index("worker_id").dispatch_start_ms
+                offsets = [
+                    dispatch_offsets[worker_id] for worker_id in schedules[day].dispatch_order
+                ]
+                assert offsets == sorted(offsets)
             by_stage = daily.groupby(["day", "stage"]).inclusive_seconds.sum()
             merged = phase.set_index(["day", "stage"]).inclusive_seconds
             for key, value in by_stage.items():
@@ -349,10 +392,15 @@ def test_spawn_all_builtin_strategies_match_sequential(
 ) -> None:
     monkeypatch.setenv("RECONCILE_ACCOUNTING", "true")
     sequential = experiment(root=tmp_path / "serial", workers=1, monkeypatch=monkeypatch)
-    parallel = experiment(root=tmp_path / "spawn", workers=4, monkeypatch=monkeypatch)
+    parallel = experiment(
+        root=tmp_path / "spawn", workers=4, monkeypatch=monkeypatch, force_rebalance=True
+    )
     assert parallel == sequential
     unprofiled = experiment(
-        root=tmp_path / "unprofiled", workers=4, monkeypatch=monkeypatch, profile=False
+        root=tmp_path / "unprofiled",
+        workers=3,
+        monkeypatch=monkeypatch,
+        profile=False,
     )
     assert unprofiled == sequential
 

@@ -37,6 +37,8 @@ if TYPE_CHECKING:
 
 
 class RelativeMomentumAgent(Agent):
+    decision_workload_hint: int = 3
+
     decision_configuration_fields = Agent.decision_configuration_fields + (
         "rebalance_offset",
         "rebalance_sessions",

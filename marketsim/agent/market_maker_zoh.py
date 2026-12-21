@@ -37,6 +37,8 @@ class MMZOHAgent(InstrumentLimitMixin, Agent):
     # symmetrically on both sides of this last traded price in each rebalance period
     ###
 
+    decision_workload_hint: int = 13
+
     decision_configuration_fields = Agent.decision_configuration_fields + (
         "K",
         "xi",

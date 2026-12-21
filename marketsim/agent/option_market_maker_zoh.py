@@ -50,6 +50,8 @@ class _UnderlyingRebalanceState:
 class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
     """Quote individual option series and hedge aggregate risk per underlying."""
 
+    decision_workload_hint: int = 150
+
     decision_configuration_fields = Agent.decision_configuration_fields + (
         "K",
         "xi",

@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 class HBLAgent(Agent):
     """Historical belief learner driven by completed anonymous order flow."""
 
+    decision_workload_hint: int = 470
+
     decision_configuration_fields = Agent.decision_configuration_fields + (
         "L",
         "buy_half_shade",

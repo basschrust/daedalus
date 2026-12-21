@@ -22,6 +22,8 @@ class PassiveAgent(Agent):
     Simulator-injected RNG and agent-local allocator deliberately remain unused.
     """
 
+    decision_workload_hint: int = 1
+
     def get_id(self) -> int:
         return self.agent_id
 

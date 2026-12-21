@@ -37,6 +37,8 @@ class IndexFuturesArbitrageAgent(Agent):
     otherwise caused thousands of one-sided submissions on day zero.
     """
 
+    decision_workload_hint: int = 5
+
     decision_configuration_fields = Agent.decision_configuration_fields + (
         "entry_threshold",
         "exit_threshold",
