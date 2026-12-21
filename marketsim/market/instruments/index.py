@@ -11,6 +11,7 @@ from marketsim.market.price import Price
 from marketsim.plot.daedalus_plot_extensions import (
     plot_combined_candles,
 )
+from marketsim.utils.phase_timings import PhaseTimings
 
 if TYPE_CHECKING:
     pass
@@ -149,38 +150,43 @@ class Index(Security):
 
         # plot the security values history for all period - take data from DB:
         # TODO: for one day simulations plot the daily candlestick
-        eod_prices_df = self.repository.get_eod_index_values(index_id=self.index_id)
+        with PhaseTimings.report_measure("db.prices"):
+            eod_prices_df = self.repository.get_eod_index_values(index_id=self.index_id)
         # The index is non-tradable; its EoD values have no trading volume.
-        eod_prices_df = eod_prices_df.copy()
-        eod_prices_df["volume"] = 0
+        with PhaseTimings.report_measure("prepare.prices"):
+            eod_prices_df = eod_prices_df.copy()
+            eod_prices_df["volume"] = 0
 
-        self.logger.info(f"EoD prices DF: {eod_prices_df}")
-        eod_prices = eod_prices_df.set_index("day").to_dict(orient="index")
-        self.logger.info(f"EOD prices: {eod_prices}")
+            self.logger.info(f"EoD prices DF: {eod_prices_df}")
+            eod_prices = eod_prices_df.set_index("day").to_dict(orient="index")
+            self.logger.info(f"EOD prices: {eod_prices}")
 
-        if self.historical_ohlcv is not None and self.simulation_dates is not None:
-            history = self.historical_ohlcv
+        with PhaseTimings.report_measure("plot"):
+            if self.historical_ohlcv is not None and self.simulation_dates is not None:
+                history = self.historical_ohlcv
 
-            if isinstance(history, tuple):
-                if len(history) == 1 and isinstance(history[0], pd.DataFrame):
-                    history = history[0]
-                else:
+                if isinstance(history, tuple):
+                    if len(history) == 1 and isinstance(history[0], pd.DataFrame):
+                        history = history[0]
+                    else:
+                        raise TypeError(
+                            f"Invalid historical_ohlcv for {self.name}: "
+                            f"tuple of {[type(item).__name__ for item in history]}"
+                        )
+
+                if not isinstance(history, pd.DataFrame):
                     raise TypeError(
-                        f"Invalid historical_ohlcv for {self.name}: "
-                        f"tuple of {[type(item).__name__ for item in history]}"
+                        f"Expected DataFrame for {self.name}, got {type(history).__name__}"
                     )
 
-            if not isinstance(history, pd.DataFrame):
-                raise TypeError(f"Expected DataFrame for {self.name}, got {type(history).__name__}")
-
-            plot_combined_candles(
-                historical=history,
-                simulated=eod_prices_df,
-                simulation_dates=self.simulation_dates,
-                output_file=str(
-                    Path(self.output_dir) / "candle_plots" / f"{self.candle_plot_stem()}.png"
-                ),
-                title=self.name,
-            )
-        else:
-            self.plot_history(traded_prices=eod_prices)
+                plot_combined_candles(
+                    historical=history,
+                    simulated=eod_prices_df,
+                    simulation_dates=self.simulation_dates,
+                    output_file=str(
+                        Path(self.output_dir) / "candle_plots" / f"{self.candle_plot_stem()}.png"
+                    ),
+                    title=self.name,
+                )
+            else:
+                self.plot_history(traded_prices=eod_prices)

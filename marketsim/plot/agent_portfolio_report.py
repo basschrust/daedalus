@@ -9,6 +9,8 @@ from typing import Any
 import matplotlib.pyplot as plt
 import pandas as pd
 
+from marketsim.utils.phase_timings import PhaseTimings
+
 plt.switch_backend("Agg")
 
 
@@ -42,15 +44,18 @@ def _infer_asset_class(label: str) -> str:
 
 
 def _prepare_position_matrix(position_history: pd.DataFrame) -> pd.DataFrame:
-    if position_history.empty:
-        return pd.DataFrame()
-    frame = position_history[["time_step", "asset_id", "position"]].copy()
-    return (
-        frame.pivot_table(index="time_step", columns="asset_id", values="position", aggfunc="last")
-        .sort_index()
-        .sort_index(axis=1)
-        .fillna(0)
-    )
+    with PhaseTimings.report_measure("plot.position_matrix"):
+        if position_history.empty:
+            return pd.DataFrame()
+        frame = position_history[["time_step", "asset_id", "position"]].copy()
+        return (
+            frame.pivot_table(
+                index="time_step", columns="asset_id", values="position", aggfunc="last"
+            )
+            .sort_index()
+            .sort_index(axis=1)
+            .fillna(0)
+        )
 
 
 def _active_asset_ids(position_history: pd.DataFrame) -> list[int]:
@@ -172,7 +177,8 @@ def _extract_market_series(market: Any) -> dict[int, float]:
     repository = getattr(market, "repository", None)
     get_prices = getattr(repository, "get_eod_prices", None)
     if callable(get_prices):
-        frame = get_prices(asset_id=market.asset_id)
+        with PhaseTimings.report_measure("plot.db_price_query"):
+            frame = get_prices(asset_id=market.asset_id)
         if not isinstance(frame, pd.DataFrame):
             raise ValueError(f"EOD prices for asset {market.asset_id} must be a DataFrame")
         if frame.empty:
@@ -368,7 +374,8 @@ def plot_agent_history_multicurrency(
             if _instrument_class(asset_id, labels_map, markets_map) == "option"
         ]
         position_matrix = _prepare_position_matrix(active_positions)
-        value_matrix, _ = _value_matrix(position_matrix, markets_map, missing_policy="gap")
+        with PhaseTimings.report_measure("plot.valuation"):
+            value_matrix, _ = _value_matrix(position_matrix, markets_map, missing_policy="gap")
         overview_path = output_path.with_name(f"{output_path.stem}_overview.png")
         _plot_option_maker_overview(
             position_matrix=position_matrix,
@@ -460,7 +467,8 @@ def plot_agent_history_multicurrency(
     )
 
     position_matrix = _prepare_position_matrix(active_positions)
-    value_matrix, _ = _value_matrix(position_matrix, markets_map, missing_policy="gap")
+    with PhaseTimings.report_measure("plot.valuation"):
+        value_matrix, _ = _value_matrix(position_matrix, markets_map, missing_policy="gap")
 
     class_groups: dict[str, list[int]] = {"stock": [], "future": [], "option": [], "other": []}
     for asset_id in active_assets:
@@ -582,7 +590,8 @@ def _plot_option_maker_overview(
     )
     fig.suptitle(f"{title} — Overview")
     fig.tight_layout()
-    fig.savefig(output_path, dpi=150, bbox_inches="tight")
+    with PhaseTimings.report_measure("plot.savefig"):
+        fig.savefig(output_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -599,7 +608,8 @@ def _plot_simple_multicurrency(
     calendar_dates: list[str] | None,
 ) -> None:
     position_matrix = _prepare_position_matrix(position_history)
-    value_matrix, _ = _value_matrix(position_matrix, markets_map, missing_policy="gap")
+    with PhaseTimings.report_measure("plot.valuation"):
+        value_matrix, _ = _value_matrix(position_matrix, markets_map, missing_policy="gap")
     assets = list(value_matrix.columns) if not value_matrix.empty else []
     currencies = _active_cash_currencies(cash_history)
     n = max(1, len(assets) + len(currencies) + 1)
@@ -637,7 +647,8 @@ def _plot_simple_multicurrency(
 
     fig.suptitle(title)
     fig.tight_layout()
-    fig.savefig(output_path, dpi=150, bbox_inches="tight")
+    with PhaseTimings.report_measure("plot.savefig"):
+        fig.savefig(output_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -688,12 +699,13 @@ def _plot_overview(
         axes[1].legend(title="Currency", loc="best")
     axes[1].grid(alpha=0.3)
 
-    executed = _executed_turnover(
-        trade_activity=trade_activity,
-        markets_map=markets_map,
-        reporting_currency=reporting_currency,
-        fx_rate_provider=fx_rate_provider,
-    )
+    with PhaseTimings.report_measure("plot.turnover"):
+        executed = _executed_turnover(
+            trade_activity=trade_activity,
+            markets_map=markets_map,
+            reporting_currency=reporting_currency,
+            fx_rate_provider=fx_rate_provider,
+        )
     if not value_history.empty:
         days = sorted(set(value_history["time_step"].astype(int)))
     elif not position_matrix.empty:
@@ -739,7 +751,8 @@ def _plot_overview(
     )
     fig.suptitle(f"{title} — Overview")
     fig.tight_layout()
-    fig.savefig(output_path, dpi=150, bbox_inches="tight")
+    with PhaseTimings.report_measure("plot.savefig"):
+        fig.savefig(output_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -790,5 +803,6 @@ def _plot_grouped_assets(
     )
     fig.suptitle(title)
     fig.tight_layout()
-    fig.savefig(output_path, dpi=150, bbox_inches="tight")
+    with PhaseTimings.report_measure("plot.savefig"):
+        fig.savefig(output_path, dpi=150, bbox_inches="tight")
     plt.close(fig)

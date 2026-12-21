@@ -239,11 +239,12 @@ def test_workers_overlap_and_commit_in_registration_order(
 
 
 @pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize("profile", [False, True])
 def test_failed_strategy_never_routes_any_outbox(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: int, profile: bool
 ) -> None:
     monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", str(workers))
-    sim = build_scenario(tmp_path, enabled=False)
+    sim = build_scenario(tmp_path, enabled=profile)
     sim._session_state = "ready"
     market = sim.markets[7]
     sim.agents[2].fail = True
@@ -265,11 +266,12 @@ def test_invalid_worker_count_rejected(monkeypatch: pytest.MonkeyPatch, value: s
         AgentDecisionExecutor.configured_workers()
 
 
+@pytest.mark.parametrize("profile", [False, True])
 def test_worker_crash_never_routes_and_closes_pool(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: bool
 ) -> None:
     monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "2")
-    sim = build_scenario(tmp_path, enabled=False)
+    sim = build_scenario(tmp_path, enabled=profile)
     sim._session_state = "ready"
     sim.agents[2].fail = "crash"
     with pytest.raises(RuntimeError, match="Decision worker exited"):

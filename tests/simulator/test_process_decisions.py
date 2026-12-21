@@ -1,5 +1,6 @@
 """Real spawned strategies, account isolation, and deterministic output."""
 
+import json
 from collections import Counter
 from datetime import date
 from pathlib import Path
@@ -201,9 +202,11 @@ def mixed_simulator(*, output_dir: Path) -> Simulator:
     )
 
 
-def experiment(*, root: Path, workers: int, monkeypatch: pytest.MonkeyPatch) -> tuple:
+def experiment(
+    *, root: Path, workers: int, monkeypatch: pytest.MonkeyPatch, profile: bool = True
+) -> tuple:
     monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", str(workers))
-    monkeypatch.setenv("DAEDALUS_PROFILE_PHASES", "true")
+    monkeypatch.setenv("DAEDALUS_PROFILE_PHASES", str(profile).lower())
     sim = mixed_simulator(output_dir=root)
     try:
         # Worker construction excludes all coordinator-owned resources.
@@ -245,11 +248,80 @@ def experiment(*, root: Path, workers: int, monkeypatch: pytest.MonkeyPatch) -> 
                 assert sim._agent_decision_executor is None
                 if workers > 1:
                     assert executor.worker_pids == ()
-            if workers > 1:
+            if workers > 1 and profile:
                 rows = {row["stage"]: row for row in sim._phase_timings.rows()}
                 assert ("decision.worker_startup" in rows) == (day == 0)
                 assert rows["decision.session_refresh"]["calls"] == 1
                 assert rows["decision.worker_session_refresh"]["calls"] == workers
+        worker_path = root / "worker_timings.csv"
+        tick_path = root / "worker_tick_timings.csv"
+        if workers > 1 and profile:
+            daily = pd.read_csv(worker_path)
+            ticks = pd.read_csv(tick_path)
+            phase = pd.read_csv(root / "phase_timings.csv")
+            assert len(ticks) == 2 * sim.sim_time * workers
+            assert not ticks.duplicated(["day", "tick", "worker_id"]).any()
+            assert set(ticks["pid"]) == set(pids)
+            assert ticks.groupby("worker_id").pid.nunique().eq(1).all()
+            assert ticks.groupby(["day", "tick"]).agent_count.sum().eq(len(sim.agents)).all()
+            assert ticks.groupby(["day", "tick"]).barrier_end_ms.nunique().eq(1).all()
+            for row in ticks.itertuples():
+                assert row.dispatch_start_ms <= row.request_send_start_ms <= row.request_send_end_ms
+                assert (
+                    row.request_received_ms
+                    <= row.worker_compute_start_ms
+                    <= row.worker_compute_end_ms
+                )
+                assert row.worker_compute_end_ms <= row.response_encoded_ms <= row.response_sent_ms
+                assert row.receive_start_ms <= row.response_received_ms <= row.response_decoded_ms
+                assert row.response_decoded_ms <= row.diagnostics_received_ms <= row.barrier_end_ms
+                assert row.response_sent_ms <= row.barrier_end_ms
+                assert row.request_bytes > 0 and row.response_bytes > 0
+                assert row.worker_compute_ms >= row.strategy_ms >= 0
+                assert row.worker_compute_cpu_ms >= row.strategy_cpu_ms >= 0
+                assert row.completion_gap_ms == pytest.approx(
+                    row.barrier_end_ms - row.response_sent_ms, abs=2e-6
+                )
+            for (day, worker_id), group in daily.groupby(["day", "worker_id"]):
+                # Membership must be exact and stable across session refresh.
+                expected = list(sim.agents)[int(worker_id) :: workers]
+                assert json.loads(group.agent_ids.iloc[0]) == {
+                    str(identity): type(sim.agents[identity]).__name__ for identity in expected
+                }
+                assert json.loads(group.agent_classes.iloc[0]) == Counter(
+                    type(sim.agents[identity]).__name__ for identity in expected
+                )
+                assert group.agent_count.eq(len(expected)).all()
+                assert group.pid.nunique() == 1
+                calls = group.set_index("stage").calls
+                for identity in expected:
+                    assert calls[f"decision.worker_agent.{identity}"] == sim.sim_time
+                assert calls["decision.worker_compute"] == sim.sim_time
+                assert calls["decision.strategy"] == sim.sim_time * len(expected)
+                assert calls["decision.worker_response_encode"] == sim.sim_time
+                assert calls["decision.worker_response_transport"] == sim.sim_time
+                assert calls["decision.worker_session_refresh"] == 1
+            by_stage = daily.groupby(["day", "stage"]).inclusive_seconds.sum()
+            merged = phase.set_index(["day", "stage"]).inclusive_seconds
+            for key, value in by_stage.items():
+                assert merged.loc[key] == pytest.approx(value, abs=5e-9)
+            # Participant timings remain coordinator-owned.
+            for stage in (
+                "positions",
+                "cash",
+                "orders_and_pending",
+                "open_orders",
+                "pending_commands",
+                "completed_reports",
+            ):
+                name = f"decision.observations.participant.{stage}"
+                assert name in set(phase.stage)
+                assert name not in set(daily.stage)
+        else:
+            assert not worker_path.exists()
+            assert not tick_path.exists()
+        if not profile:
+            assert not (root / "phase_timings.csv").exists()
         connection = sim.repository.connection
         tables = tuple(row[0] for row in connection.execute("show tables").fetchall())
         data = {
@@ -279,6 +351,10 @@ def test_spawn_all_builtin_strategies_match_sequential(
     sequential = experiment(root=tmp_path / "serial", workers=1, monkeypatch=monkeypatch)
     parallel = experiment(root=tmp_path / "spawn", workers=4, monkeypatch=monkeypatch)
     assert parallel == sequential
+    unprofiled = experiment(
+        root=tmp_path / "unprofiled", workers=4, monkeypatch=monkeypatch, profile=False
+    )
+    assert unprofiled == sequential
 
 
 def test_failed_sod_closes_idle_workers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -310,6 +386,7 @@ def test_worker_exit_between_sessions_aborts_next_decision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "2")
+    monkeypatch.setenv("DAEDALUS_PROFILE_PHASES", "true")
     sim = mixed_simulator(output_dir=tmp_path)
     try:
         sim.sod(day=0)

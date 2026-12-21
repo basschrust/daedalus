@@ -7,8 +7,11 @@ They are never used as logical time, RNG input, or strategy observations.
 from __future__ import annotations
 
 import csv
+import json
 import os
-from contextlib import contextmanager, nullcontext
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter_ns, process_time_ns
@@ -60,11 +63,77 @@ class PhaseTimings:
         "cpu_max_ms",
     )
 
+    WORKER_FILENAME = "worker_timings.csv"
+    WORKER_TICK_FILENAME = "worker_tick_timings.csv"
+    WORKER_COLUMNS = (
+        "day",
+        "worker_id",
+        "pid",
+        "agent_count",
+        "agent_classes",
+        "agent_ids",
+    ) + COLUMNS[1:]
+    WORKER_TICK_COLUMNS = (
+        "day",
+        "tick",
+        "worker_id",
+        "pid",
+        "agent_count",
+        "request_bytes",
+        "response_bytes",
+        "dispatch_start_ms",
+        "request_send_start_ms",
+        "request_send_end_ms",
+        "request_received_ms",
+        "worker_compute_start_ms",
+        "worker_compute_end_ms",
+        "response_encoded_ms",
+        "response_sent_ms",
+        "receive_start_ms",
+        "response_received_ms",
+        "response_decoded_ms",
+        "diagnostics_received_ms",
+        "barrier_end_ms",
+        "private_delta_ms",
+        "request_encode_ms",
+        "request_decode_ms",
+        "worker_compute_ms",
+        "worker_compute_cpu_ms",
+        "strategy_ms",
+        "strategy_cpu_ms",
+        "response_encode_ms",
+        "response_send_ms",
+        "response_recv_ms",
+        "response_decode_ms",
+        "completion_gap_ms",
+    )
+    # Only active inside a coordinator report call. Keep report APIs unchanged,
+    # including subclass overrides and standalone report generation.
+    _report_context: ContextVar[tuple[PhaseTimings, str] | None] = ContextVar(
+        "phase_timing_report_context", default=None
+    )
+
     def __init__(self, *, enabled: bool = False) -> None:
         self.enabled = enabled
         self.day: int | None = None
         self._stats: dict[str, _TimingStats] = {}
         self._children: list[tuple[int, int]] = []
+        self._worker_stats: dict[int, tuple[int, tuple[tuple[int, str], ...], PhaseTimings]] = {}
+        self._worker_ticks: list[dict[str, int | float]] = []
+
+    def __getstate__(self) -> dict:
+        state = vars(self).copy()
+        # Persisted CSVs are the durable diagnostics; do not copy worker rows
+        # into checkpoint snapshots or response packets.
+        state["_worker_stats"] = {}
+        state["_worker_ticks"] = []
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        # Checkpoints from before 4.f.5b lack these diagnostic-only fields.
+        self.__dict__.setdefault("_worker_stats", {})
+        self.__dict__.setdefault("_worker_ticks", [])
 
     @classmethod
     def for_simulator(cls, simulator, *, refresh: bool = False) -> PhaseTimings:
@@ -82,12 +151,28 @@ class PhaseTimings:
             raise RuntimeError("Cannot reset timings inside a measured operation")
         self.day = day
         self._stats.clear()
+        self._worker_stats = {}
+        self._worker_ticks = []
 
-    def measure(self, stage: str):
+    @contextmanager
+    def reporting(self, prefix: str) -> Iterator[None]:
+        """Scope report internals to this accumulator without retaining actor references."""
+        token = self._report_context.set((self, prefix) if self.enabled else None)
+        try:
+            yield
+        finally:
+            self._report_context.reset(token)
+
+    @classmethod
+    def report_measure(cls, stage: str) -> AbstractContextManager[None]:
+        report = cls._report_context.get()
+        return report[0].measure(f"{report[1]}.{stage}") if report else nullcontext()
+
+    def measure(self, stage: str) -> AbstractContextManager[None]:
         return self._measure(stage) if self.enabled else nullcontext()
 
     @contextmanager
-    def _measure(self, stage: str):
+    def _measure(self, stage: str) -> Iterator[None]:
         self._children.append((0, 0))
         start = perf_counter_ns()
         cpu_start = process_time_ns()
@@ -109,6 +194,57 @@ class PhaseTimings:
                 cpu_ns=cpu,
                 child_cpu_ns=child_cpu,
             )
+
+    def add_sample(self, *, stage: str, elapsed_ns: int, cpu_ns: int) -> None:
+        """Record a completed operation measured outside a nested timing scope."""
+        if self.enabled:
+            self._stats.setdefault(stage, _TimingStats()).add(
+                elapsed_ns=elapsed_ns, child_ns=0, cpu_ns=cpu_ns, child_cpu_ns=0
+            )
+
+    def duration(self, stage: str) -> tuple[int, int]:
+        stats = self._stats.get(stage)
+        return (stats.elapsed_ns, stats.cpu_ns) if stats else (0, 0)
+
+    def record_worker(
+        self,
+        *,
+        worker_id: int,
+        pid: int,
+        members: tuple[tuple[int, str], ...],
+        worker: PhaseTimings,
+        tick_row: dict[str, int | float],
+    ) -> None:
+        """Keep per-shard aggregates and a small scalar record per completed tick."""
+        if not self.enabled or not worker.enabled:
+            return
+        if self.day is None or self.day != worker.day or worker._children:
+            raise ValueError("Worker timings must belong to the current completed tick")
+        if worker_id not in self._worker_stats:
+            aggregate = PhaseTimings(enabled=True)
+            aggregate.begin_day(self.day)
+            self._worker_stats[worker_id] = (pid, members, aggregate)
+        recorded_pid, recorded_members, aggregate = self._worker_stats[worker_id]
+        if (recorded_pid, recorded_members) != (pid, members):
+            raise ValueError("Worker timing membership changed within a session")
+        aggregate.merge_worker(worker=worker)
+        self._worker_ticks.append(tick_row)
+
+    def worker_rows(self) -> list[dict]:
+        rows = []
+        for worker_id, (pid, members, aggregate) in sorted(self._worker_stats.items()):
+            classes: dict[str, int] = {}
+            for _, name in members:
+                classes[name] = classes.get(name, 0) + 1
+            metadata = {
+                "worker_id": worker_id,
+                "pid": pid,
+                "agent_count": len(members),
+                "agent_classes": json.dumps(classes, sort_keys=True),
+                "agent_ids": json.dumps(dict(members)),
+            }
+            rows.extend(row | metadata for row in aggregate.rows())
+        return rows
 
     def merge_worker(self, *, worker: PhaseTimings) -> None:
         """Aggregate worker timings without adding overlapping time to the parent phase."""
@@ -163,21 +299,78 @@ class PhaseTimings:
             return
         if self.day is None or self._children:
             raise RuntimeError("Timing flush requires a completed measurement boundary")
-        path = Path(output_dir) / self.FILENAME
+        output_dir = Path(output_dir)
+        files = [(self.FILENAME, self.rows(), self.COLUMNS, ("stage",), self.LEGACY_COLUMNS)]
+        if self.day != -1:
+            files.extend(
+                (
+                    (
+                        self.WORKER_FILENAME,
+                        self.worker_rows(),
+                        self.WORKER_COLUMNS,
+                        ("worker_id", "stage"),
+                        None,
+                    ),
+                    (
+                        self.WORKER_TICK_FILENAME,
+                        self._worker_ticks,
+                        self.WORKER_TICK_COLUMNS,
+                        ("tick", "worker_id"),
+                        None,
+                    ),
+                )
+            )
+        errors = []
+        for name, rows, columns, sort_fields, legacy in files:
+            try:
+                self._flush_rows(
+                    path=output_dir / name,
+                    rows=rows,
+                    columns=columns,
+                    sort_fields=sort_fields,
+                    legacy_columns=legacy,
+                )
+            except (OSError, ValueError) as exc:
+                errors.append(exc)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise OSError("; ".join(str(error) for error in errors))
+
+    def _flush_rows(
+        self,
+        *,
+        path: Path,
+        rows: list[dict],
+        columns: tuple[str, ...],
+        sort_fields: tuple[str, ...],
+        legacy_columns: tuple[str, ...] | None = None,
+    ) -> None:
+        if not rows and not path.exists():
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         previous = []
         if path.exists():
             with path.open(newline="", encoding="utf-8") as stream:
                 reader = csv.DictReader(stream)
-                if tuple(reader.fieldnames or ()) not in (self.COLUMNS, self.LEGACY_COLUMNS):
+                if tuple(reader.fieldnames or ()) not in (columns, legacy_columns):
                     raise ValueError(f"Incompatible timing CSV schema: {path}")
                 previous = [row for row in reader if int(row["day"]) != self.day]
-        rows = previous + self.rows()
-        rows.sort(key=lambda row: (int(row["day"]) == -1, int(row["day"]), row["stage"]))
+        rows = previous + rows
+        rows.sort(
+            key=lambda row: (
+                int(row["day"]) == -1,
+                int(row["day"]),
+                *(
+                    str(row[field]) if field == "stage" else int(row[field])
+                    for field in sort_fields
+                ),
+            )
+        )
         temp = path.with_suffix(".csv.tmp")
         try:
             with temp.open("w", newline="", encoding="utf-8") as stream:
-                writer = csv.DictWriter(stream, fieldnames=self.COLUMNS)
+                writer = csv.DictWriter(stream, fieldnames=columns)
                 writer.writeheader()
                 writer.writerows(rows)
             os.replace(temp, path)

@@ -1169,7 +1169,13 @@ class Simulator:
                 self.show_progress_bar(step=0, total=len(self.agents), step_name="Agents")
                 agent_steps = 0
                 for agent_key, agent in self.agents.items():
-                    agent.show_summary()
+                    with (
+                        timings.measure(
+                            f"finalization.agent_reports.{type(agent).__name__}.{agent_key}"
+                        ),
+                        timings.reporting("finalization.agent_reports"),
+                    ):
+                        agent.show_summary()
 
                     self.show_progress_bar(
                         step=agent_steps, total=len(self.agents), step_name="Agents"
@@ -1182,7 +1188,13 @@ class Simulator:
                 self.show_progress_bar(step=0, total=len(self.markets), step_name="Markets")
                 market_steps = 0
                 for market_key, market in self.markets.items():
-                    market.show_summary()
+                    with (
+                        timings.measure(
+                            f"finalization.market_reports.{market.instrument_class}.{market_key}"
+                        ),
+                        timings.reporting("finalization.market_reports"),
+                    ):
+                        market.show_summary()
 
                     self.show_progress_bar(
                         step=market_steps, total=len(self.markets), step_name="Markets"

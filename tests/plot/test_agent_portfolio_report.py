@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pandas as pd
 
 from marketsim.plot.agent_portfolio_report import plot_agent_history_multicurrency
+from marketsim.utils.phase_timings import PhaseTimings
 
 
 def _cash_history() -> pd.DataFrame:
@@ -457,3 +458,32 @@ def test_option_maker_hedging_future_remains_in_separate_plot(tmp_path: Path) ->
     assert (tmp_path / "60_60_option_market_makers_options.png").exists()
     assert (tmp_path / "60_60_option_market_makers_futures.png").exists()
     assert not (tmp_path / "60_60_option_market_makers_stocks.png").exists()
+
+
+def test_profiled_report_collects_query_valuation_and_savefig(tmp_path: Path) -> None:
+    profiler = PhaseTimings(enabled=True)
+    profiler.begin_day(-1)
+    repository = SimpleNamespace(
+        get_eod_prices=lambda *, asset_id: pd.DataFrame(
+            {"day": [0, 1, 2], "close": [10.0, 11.0, 12.0]}
+        )
+    )
+    market = SimpleNamespace(asset_id=1, repository=repository)
+    positions = pd.DataFrame({"time_step": [0, 1, 2], "asset_id": [1, 1, 1], "position": [1, 2, 3]})
+    output = tmp_path / "profiled.png"
+    with profiler.reporting("finalization.agent_reports"):
+        with PhaseTimings.report_measure("plot"):
+            plot_agent_history_multicurrency(
+                position_history=positions,
+                cash_history=_cash_history(),
+                value_history=_value_history(),
+                output_file=output,
+                markets_map={1: market},
+            )
+    assert output.is_file()
+    rows = {row["stage"]: row for row in profiler.rows()}
+    prefix = "finalization.agent_reports.plot"
+    assert rows[f"{prefix}.db_price_query"]["calls"] == 1
+    assert rows[f"{prefix}.valuation"]["calls"] == 1
+    assert rows[f"{prefix}.savefig"]["calls"] == 1
+    assert rows[f"{prefix}.position_matrix"]["calls"] == 2

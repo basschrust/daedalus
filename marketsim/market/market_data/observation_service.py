@@ -161,6 +161,7 @@ class ObservationService:
                     tick=self.tick,
                     previous_session_reports=previous_session_reports,
                     report_cache=self._completed_reports,
+                    timings=self.timings,
                 )
             updates = {}
             for request in self.requests_for(agent):

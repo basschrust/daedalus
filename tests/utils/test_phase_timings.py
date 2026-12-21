@@ -116,3 +116,54 @@ def test_legacy_csv_preserves_unknown_cpu_time(tmp_path):
         rows = list(csv.DictReader(stream))
     assert rows[0]["cpu_inclusive_seconds"] == ""
     assert float(rows[1]["cpu_inclusive_seconds"]) >= 0
+
+
+def test_report_scope_is_local_and_unwinds_on_failure() -> None:
+    profiler = PhaseTimings(enabled=True)
+    profiler.begin_day(-1)
+    with pytest.raises(RuntimeError, match="report failure"):
+        with profiler.reporting("finalization.agent_reports"):
+            with PhaseTimings.report_measure("plot"):
+                raise RuntimeError("report failure")
+    with PhaseTimings.report_measure("unscoped"):
+        pass
+    assert [row["stage"] for row in profiler.rows()] == ["finalization.agent_reports.plot"]
+
+
+def test_worker_files_replace_replayed_days_and_do_not_enter_checkpoint(tmp_path) -> None:
+    master = PhaseTimings(enabled=True)
+    for day, pid in [(0, 7), (1, 7), (0, 8)]:
+        master.begin_day(day)
+        worker = PhaseTimings(enabled=True)
+        worker.begin_day(day)
+        worker.add_sample(stage="decision.strategy", elapsed_ns=100, cpu_ns=70)
+        master.merge_worker(worker=worker)
+        master.record_worker(
+            worker_id=0,
+            pid=pid,
+            members=((42, "NoiseAgent"),),
+            worker=worker,
+            tick_row={"day": day, "tick": 0, "worker_id": 0, "pid": pid},
+        )
+        master.flush(tmp_path)
+    for name in (master.WORKER_FILENAME, master.WORKER_TICK_FILENAME):
+        with (tmp_path / name).open(newline="", encoding="utf-8") as file:
+            rows = list(csv.DictReader(file))
+        assert [(row["day"], row["pid"]) for row in rows] == [("0", "8"), ("1", "7")]
+    restored = pickle.loads(pickle.dumps(master))
+    assert restored.rows() == master.rows()
+    assert restored.worker_rows() == []
+    assert restored._worker_ticks == []
+    # Replaying as a sequential profiled session must not leave stale shard rows.
+    master.begin_day(0)
+    with master.measure("decision"):
+        pass
+    master.flush(tmp_path)
+    # Finalization must not remove worker data from any trading day.
+    master.begin_day(-1)
+    with master.measure("finalization.base"):
+        pass
+    master.flush(tmp_path)
+    for name in (master.WORKER_FILENAME, master.WORKER_TICK_FILENAME):
+        with (tmp_path / name).open(newline="", encoding="utf-8") as file:
+            assert [row["day"] for row in csv.DictReader(file)] == ["1"]

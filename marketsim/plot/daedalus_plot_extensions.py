@@ -14,6 +14,8 @@ import matplotlib.pyplot as plt
 import pandas as pd
 from matplotlib.patches import Rectangle
 
+from marketsim.utils.phase_timings import PhaseTimings
+
 
 def combine_candles(
     historical: pd.DataFrame,
@@ -135,11 +137,12 @@ def plot_combined_candles(
     A dashed vertical line marks the transition to simulation.
     """
 
-    combined, first_simulated = combine_candles(
-        historical=historical,
-        simulated=simulated,
-        simulation_dates=simulation_dates,
-    )
+    with PhaseTimings.report_measure("plot.combine_candles"):
+        combined, first_simulated = combine_candles(
+            historical=historical,
+            simulated=simulated,
+            simulation_dates=simulation_dates,
+        )
 
     fig, (ax_price, ax_volume) = plt.subplots(
         2,
@@ -328,11 +331,12 @@ def plot_combined_candles(
         exist_ok=True,
     )
 
-    fig.savefig(
-        output_path,
-        dpi=150,
-        bbox_inches="tight",
-    )
+    with PhaseTimings.report_measure("plot.savefig"):
+        fig.savefig(
+            output_path,
+            dpi=150,
+            bbox_inches="tight",
+        )
 
     plt.close(fig)
 

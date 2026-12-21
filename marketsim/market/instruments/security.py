@@ -44,6 +44,7 @@ from marketsim.settlement.daily import ExpiryBatch
 from marketsim.settlement.execution import ExecutionLeg, SettlementBatch, SettlementTerms
 from marketsim.utils.id_generator import id_generator
 from marketsim.utils.logical_time import current_logical_time
+from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.session_phases import SessionContext, SessionPhase
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
@@ -1139,41 +1140,46 @@ class Security(ABC):
         # TODO: for one day simulations plot the daily candlestick
 
         # Get simulated daily OHLCV from repository
-        eod_prices_df = self.repository.get_eod_prices(asset_id=self.asset_id)
+        with PhaseTimings.report_measure("db.prices"):
+            eod_prices_df = self.repository.get_eod_prices(asset_id=self.asset_id)
 
         # An indicative/theoretical candle is not a simulated execution.
         # Retain the index benchmark, which is not an executable security.
-        if self.instrument_class != "index":
-            total_executed = (
-                pd.to_numeric(eod_prices_df["volume"], errors="coerce").fillna(0).sum()
-                if "volume" in eod_prices_df.columns
-                else 0
-            )
-            if total_executed <= 0:
-                self.logger.info(f"Skipping inactive market plot for {self.name}")
-                return
+        with PhaseTimings.report_measure("prepare.volume_filter"):
+            if self.instrument_class != "index":
+                total_executed = (
+                    pd.to_numeric(eod_prices_df["volume"], errors="coerce").fillna(0).sum()
+                    if "volume" in eod_prices_df.columns
+                    else 0
+                )
+                if total_executed <= 0:
+                    self.logger.info(f"Skipping inactive market plot for {self.name}")
+                    return
 
         candlestick_filename = (
             Path(self.output_dir) / "candle_plots" / f"{self.candle_plot_stem()}.png"
         )
 
-        if self.historical_ohlcv is not None and self.simulation_dates is not None:
-            plot_combined_candles(
-                historical=self.historical_ohlcv,
-                simulated=eod_prices_df,
-                simulation_dates=self.simulation_dates,
-                output_file=str(candlestick_filename),
-                title=self.candle_title(),
-                theoretical=self.get_theoretical_history(),
-            )
-        else:
-            # Derivatives override plot_history to show the theoretical curve.
-            # Keep that specialized plot but normalize its legacy filename here.
-            eod_prices = eod_prices_df.set_index("day").to_dict(orient="index")
-            self.plot_history(traded_prices=eod_prices)
-            legacy = Path(self.output_dir) / "candle_plots" / f"candlestick_{self}.png"
-            if legacy.is_file() and legacy != candlestick_filename:
-                legacy.replace(candlestick_filename)
+        with PhaseTimings.report_measure("plot"):
+            if self.historical_ohlcv is not None and self.simulation_dates is not None:
+                with PhaseTimings.report_measure("plot.theoretical_history"):
+                    theoretical = self.get_theoretical_history()
+                plot_combined_candles(
+                    historical=self.historical_ohlcv,
+                    simulated=eod_prices_df,
+                    simulation_dates=self.simulation_dates,
+                    output_file=str(candlestick_filename),
+                    title=self.candle_title(),
+                    theoretical=theoretical,
+                )
+            else:
+                # Derivatives override plot_history to show the theoretical curve.
+                # Keep that specialized plot but normalize its legacy filename here.
+                eod_prices = eod_prices_df.set_index("day").to_dict(orient="index")
+                self.plot_history(traded_prices=eod_prices)
+                legacy = Path(self.output_dir) / "candle_plots" / f"candlestick_{self}.png"
+                if legacy.is_file() and legacy != candlestick_filename:
+                    legacy.replace(candlestick_filename)
 
         # plotting by type - TODO: take overall data from DB:
         # plot_by_type(self.orders_by_agent_type,

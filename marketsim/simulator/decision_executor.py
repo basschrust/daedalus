@@ -11,6 +11,8 @@ from decimal import Context as DecimalContext, getcontext, localcontext
 from multiprocessing import get_context
 from multiprocessing.connection import Connection, wait
 from multiprocessing.process import BaseProcess
+from multiprocessing.reduction import ForkingPickler
+from time import perf_counter_ns, process_time_ns
 from types import MappingProxyType
 from typing import Any
 
@@ -25,6 +27,12 @@ from marketsim.simulator.decision_private_transport import (
 )
 from marketsim.simulator.decision_public_transport import PublicObservationTransport
 from marketsim.simulator.decision_replica import DecisionReplica
+from marketsim.simulator.worker_diagnostics import (
+    WorkerDispatchTiming,
+    WorkerReceiptTiming,
+    WorkerReplyTiming,
+    WorkerTickDiagnostics,
+)
 from marketsim.utils.logical_time import logical_tick
 from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.tick_phases import TickContext
@@ -81,98 +89,152 @@ class DecisionWorker:
             membership: tuple[int, ...] = ()
             while True:
                 try:
-                    request: DecisionRequest | None = pickle.loads(connection.recv_bytes())
+                    payload = connection.recv_bytes()
+                    received_ns = perf_counter_ns()
+                    decode_cpu_started = process_time_ns()
+                    request: DecisionRequest | None = pickle.loads(payload)
+                    decode_cpu_ns = process_time_ns() - decode_cpu_started
+                    decode_ns = perf_counter_ns() - received_ns
+                    del payload
                 except EOFError:
                     return
                 if request is None:
                     return
                 timings = PhaseTimings(enabled=request.profile)
                 timings.begin_day(request.day)
-                task_ids = tuple(task.gateway.agent_id for task in request.tasks)
-                if session_day != request.day:
-                    if request.initialization is None or (
-                        session_day is not None
-                        and (request.day <= session_day or request.tick != 0)
-                    ):
-                        raise ValueError("Invalid decision session transition")
-                    with timings.measure("decision.worker_session_refresh"):
-                        specs: tuple[DecisionReplica, ...] = cloudpickle.loads(
-                            request.initialization
-                        )
-                        identities = tuple(spec.identity.agent_id for spec in specs)
-                        if (
-                            identities != task_ids
-                            or len(set(identities)) != len(identities)
-                            or (session_day is not None and identities != membership)
+                if request.profile:
+                    timings.add_sample(
+                        stage="decision.worker_request_decode",
+                        elapsed_ns=decode_ns,
+                        cpu_ns=decode_cpu_ns,
+                    )
+                compute_started_ns = perf_counter_ns() if request.profile else 0
+                with timings.measure("decision.worker_compute"):
+                    task_ids = tuple(task.gateway.agent_id for task in request.tasks)
+                    if session_day != request.day:
+                        if request.initialization is None or (
+                            session_day is not None
+                            and (request.day <= session_day or request.tick != 0)
                         ):
-                            raise ValueError("Invalid decision session membership")
-                        # Capture after coordinator SoD/preparation, exactly as with
-                        # session-local spawning. Never carry stale strategy state
-                        # or observation references across an EoD boundary.
-                        actors = {spec.identity.agent_id: spec.build() for spec in specs}
-                        fields = {spec.identity.agent_id: spec.state_fields for spec in specs}
-                        previous = {
-                            identity: DecisionReplica.state_groups(
-                                actor=actor, fields=fields[identity]
+                            raise ValueError("Invalid decision session transition")
+                        with timings.measure("decision.worker_session_refresh"):
+                            specs: tuple[DecisionReplica, ...] = cloudpickle.loads(
+                                request.initialization
                             )
-                            for identity, actor in actors.items()
-                        }
-                        public_transport = PublicObservationTransport()
-                        private_transports = {
-                            identity: PrivateObservationTransport(agent_id=identity)
-                            for identity in actors
-                        }
-                        membership = identities
-                        session_day = request.day
-                        del specs
-                elif request.initialization is not None or task_ids != membership:
-                    raise ValueError(
-                        "Decision shard membership or initialization changed within a session"
-                    )
-                with timings.measure("decision.worker_decode_public"):
-                    views = MappingProxyType(
-                        public_transport.decode(
-                            payload=request.public, day=request.day, tick=request.tick
+                            identities = tuple(spec.identity.agent_id for spec in specs)
+                            if (
+                                identities != task_ids
+                                or len(set(identities)) != len(identities)
+                                or (session_day is not None and identities != membership)
+                            ):
+                                raise ValueError("Invalid decision session membership")
+                            # Capture after coordinator SoD/preparation, exactly as with
+                            # session-local spawning. Never carry stale strategy state
+                            # or observation references across an EoD boundary.
+                            actors = {spec.identity.agent_id: spec.build() for spec in specs}
+                            fields = {spec.identity.agent_id: spec.state_fields for spec in specs}
+                            previous = {
+                                identity: DecisionReplica.state_groups(
+                                    actor=actor, fields=fields[identity]
+                                )
+                                for identity, actor in actors.items()
+                            }
+                            public_transport = PublicObservationTransport()
+                            private_transports = {
+                                identity: PrivateObservationTransport(agent_id=identity)
+                                for identity in actors
+                            }
+                            membership = identities
+                            session_day = request.day
+                            del specs
+                    elif request.initialization is not None or task_ids != membership:
+                        raise ValueError(
+                            "Decision shard membership or initialization changed within a session"
+                        )
+                    with timings.measure("decision.worker_decode_public"):
+                        views = MappingProxyType(
+                            public_transport.decode(
+                                payload=request.public, day=request.day, tick=request.tick
+                            )
+                        )
+                    results = []
+                    for task in request.tasks:
+                        identity = task.gateway.agent_id
+                        with timings.measure(f"decision.worker_agent.{identity}"):
+                            actor = actors[identity]
+                            vars(actor).update(task.feedback)
+                            actor.portfolio = replace(
+                                actor.portfolio, current_time=task.current_time
+                            )
+                            if (task.gateway.day, task.gateway.tick) != (request.day, request.tick):
+                                raise ValueError("Worker task disagrees with request clock")
+                            with timings.measure("decision.worker_decode_private"):
+                                participant = private_transports[identity].decode(
+                                    frame=task.participant, day=request.day, tick=request.tick
+                                )
+                            with (
+                                TickContext.worker_decision(
+                                    day=request.day, tick=request.tick, agent_id=identity
+                                ),
+                                logical_tick(day=request.day, tick=request.tick),
+                                localcontext(request.decimal),
+                            ):
+                                messages = PreparedDecision(
+                                    actor, views, participant, task.gateway
+                                ).run_strategy(timings=timings)
+                            with timings.measure("decision.worker_state_encode"):
+                                state = DecisionReplica.state_groups(
+                                    actor=actor, fields=fields[identity]
+                                )
+                                if not set(previous[identity]).issubset(state):
+                                    raise RuntimeError("Strategy deleted declared worker state")
+                                delta = tuple(
+                                    value
+                                    for name, value in state.items()
+                                    if value != previous[identity].get(name)
+                                )
+                                previous[identity] = state
+                            results.append(
+                                DecisionResult(
+                                    identity, messages, delta, tuple(actor.logger.entries)
+                                )
+                            )
+                            actor.logger.entries.clear()
+                response = DecisionResponse(request.day, request.tick, tuple(results), timings)
+                if request.profile:
+                    compute_finished_ns = perf_counter_ns()
+                    # Use the same serializer as Connection.send, then measure
+                    # the actual data frame transmission separately. Send a
+                    # small scalar-only timing trailer immediately afterwards.
+                    encode_started_ns = perf_counter_ns()
+                    encode_cpu_started = process_time_ns()
+                    payload = ForkingPickler.dumps(response)
+                    encode_cpu_ns = process_time_ns() - encode_cpu_started
+                    encoded_ns = perf_counter_ns()
+                    send_started_ns = perf_counter_ns()
+                    send_cpu_started = process_time_ns()
+                    connection.send_bytes(payload)
+                    send_cpu_ns = process_time_ns() - send_cpu_started
+                    sent_ns = perf_counter_ns()
+                    connection.send(
+                        WorkerReplyTiming(
+                            day=request.day,
+                            tick=request.tick,
+                            pid=os.getpid(),
+                            request_received_ns=received_ns,
+                            compute_started_ns=compute_started_ns,
+                            compute_finished_ns=compute_finished_ns,
+                            encoded_ns=encoded_ns,
+                            sent_ns=sent_ns,
+                            encode_elapsed_ns=encoded_ns - encode_started_ns,
+                            encode_cpu_ns=encode_cpu_ns,
+                            send_elapsed_ns=sent_ns - send_started_ns,
+                            send_cpu_ns=send_cpu_ns,
+                            response_bytes=len(payload),
                         )
                     )
-                results = []
-                for task in request.tasks:
-                    identity = task.gateway.agent_id
-                    actor = actors[identity]
-                    vars(actor).update(task.feedback)
-                    actor.portfolio = replace(actor.portfolio, current_time=task.current_time)
-                    if (task.gateway.day, task.gateway.tick) != (request.day, request.tick):
-                        raise ValueError("Worker task disagrees with request clock")
-                    with timings.measure("decision.worker_decode_private"):
-                        participant = private_transports[identity].decode(
-                            frame=task.participant, day=request.day, tick=request.tick
-                        )
-                    with (
-                        TickContext.worker_decision(
-                            day=request.day, tick=request.tick, agent_id=identity
-                        ),
-                        logical_tick(day=request.day, tick=request.tick),
-                        localcontext(request.decimal),
-                    ):
-                        messages = PreparedDecision(
-                            actor, views, participant, task.gateway
-                        ).run_strategy(timings=timings)
-                    state = DecisionReplica.state_groups(actor=actor, fields=fields[identity])
-                    if not set(previous[identity]).issubset(state):
-                        raise RuntimeError("Strategy deleted declared worker state")
-                    delta = tuple(
-                        value
-                        for name, value in state.items()
-                        if value != previous[identity].get(name)
-                    )
-                    previous[identity] = state
-                    results.append(
-                        DecisionResult(identity, messages, delta, tuple(actor.logger.entries))
-                    )
-                    actor.logger.entries.clear()
-                connection.send(
-                    DecisionResponse(request.day, request.tick, tuple(results), timings)
-                )
+                else:
+                    connection.send(response)
         except BaseException as exc:
             try:
                 payload = cloudpickle.dumps(exc)
@@ -268,6 +330,10 @@ class AgentDecisionExecutor:
         decisions = [decision for _, decision in jobs]
         by_id = {decision.gateway.agent_id: decision for decision in decisions}
         day, tick = decisions[0].gateway.day, decisions[0].gateway.tick
+        profile = timings.enabled
+        batch_started_ns = perf_counter_ns() if profile else 0
+        dispatches: dict[tuple[int, ...], WorkerDispatchTiming] = {}
+        diagnostics: dict[tuple[int, ...], WorkerTickDiagnostics] = {}
         with timings.measure("decision.parallel_workers"):
             try:
                 if not self._processes:
@@ -306,6 +372,7 @@ class AgentDecisionExecutor:
                             public=dict(decisions[0].market_views), day=day, tick=tick
                         )
                     for connection, shard in zip(self._connections, self._shards, strict=True):
+                        dispatch_started_ns = perf_counter_ns() if profile else 0
                         with timings.measure("decision.worker_send.private_delta"):
                             tasks = tuple(
                                 DecisionTask(
@@ -318,6 +385,7 @@ class AgentDecisionExecutor:
                                 )
                                 for identity in shard
                             )
+                        encode_started_ns = perf_counter_ns() if profile else 0
                         with timings.measure("decision.worker_send.request_encode"):
                             payload = pickle.dumps(
                                 DecisionRequest(
@@ -331,6 +399,7 @@ class AgentDecisionExecutor:
                                 ),
                                 protocol=5,
                             )
+                        send_started_ns = perf_counter_ns() if profile else 0
                         with timings.measure("decision.worker_send.transport"):
                             try:
                                 connection.send_bytes(payload)
@@ -338,6 +407,14 @@ class AgentDecisionExecutor:
                                 raise RuntimeError(
                                     f"Decision worker exited for shard {shard}"
                                 ) from exc
+                        if profile:
+                            dispatches[shard] = WorkerDispatchTiming(
+                                started_ns=dispatch_started_ns,
+                                encode_started_ns=encode_started_ns,
+                                send_started_ns=send_started_ns,
+                                sent_ns=perf_counter_ns(),
+                                request_bytes=len(payload),
+                            )
                 responses = {}
                 pending = dict(zip(self._connections, self._shards, strict=True))
                 with timings.measure("decision.worker_receive"):
@@ -345,7 +422,15 @@ class AgentDecisionExecutor:
                         for connection in wait(list(pending)):
                             shard = pending.pop(connection)
                             try:
-                                response = connection.recv()
+                                if profile:
+                                    receive_started_ns = perf_counter_ns()
+                                    payload = connection.recv_bytes()
+                                    received_ns = perf_counter_ns()
+                                    response = pickle.loads(payload)
+                                    decoded_ns = perf_counter_ns()
+                                    response_bytes = len(payload)
+                                else:
+                                    response = connection.recv()
                             except (EOFError, OSError) as exc:
                                 raise RuntimeError(
                                     f"Decision worker exited for shard {shard}"
@@ -360,7 +445,52 @@ class AgentDecisionExecutor:
                                 or tuple(r.agent_id for r in response.results) != shard
                             ):
                                 raise ValueError("Invalid decision response identity or clock")
+                            if profile:
+                                try:
+                                    reply_timing = connection.recv()
+                                except (EOFError, OSError) as exc:
+                                    raise RuntimeError(
+                                        f"Decision worker exited for shard {shard}"
+                                    ) from exc
+                                diagnostics_received_ns = perf_counter_ns()
+                                if isinstance(reply_timing, WorkerFailure):
+                                    error = cloudpickle.loads(reply_timing.exception)
+                                    error.add_note(reply_timing.traceback)
+                                    raise error
+                                if (
+                                    type(reply_timing) is not WorkerReplyTiming
+                                    or (reply_timing.day, reply_timing.tick) != (day, tick)
+                                    or reply_timing.response_bytes != response_bytes
+                                ):
+                                    raise ValueError("Invalid worker timing response")
+                                diagnostics[shard] = WorkerTickDiagnostics(
+                                    dispatch=dispatches[shard],
+                                    reply=reply_timing,
+                                    receipt=WorkerReceiptTiming(
+                                        started_ns=receive_started_ns,
+                                        received_ns=received_ns,
+                                        decoded_ns=decoded_ns,
+                                        diagnostics_received_ns=diagnostics_received_ns,
+                                    ),
+                                )
                             responses[shard] = response
+                barrier_end_ns = perf_counter_ns() if profile else 0
+                if profile:
+                    with timings.measure("decision.worker_diagnostics"):
+                        for worker_id, shard in enumerate(self._shards):
+                            if diagnostics[shard].reply.pid != self._processes[worker_id].pid:
+                                raise ValueError("Invalid worker timing process identity")
+                            diagnostics[shard].record(
+                                timings=timings,
+                                worker=responses[shard].timings,
+                                worker_id=worker_id,
+                                members=tuple(
+                                    (identity, type(by_id[identity].agent).__name__)
+                                    for identity in shard
+                                ),
+                                batch_started_ns=batch_started_ns,
+                                barrier_end_ns=barrier_end_ns,
+                            )
                 # Validate all state before applying ANY worker result. Then
                 # synchronize in original registration order, not response order.
                 with timings.measure("decision.worker_state"):

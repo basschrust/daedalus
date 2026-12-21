@@ -31,6 +31,7 @@ from marketsim.settlement.daily import ExpiryBatch, VariationMarginBatch
 from marketsim.settlement.engine import SettlementEngine
 from marketsim.settlement.execution import ExecutionLeg, SettlementTerms
 from marketsim.utils.id_generator import id_generator
+from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.session_phases import SessionContext, SessionPhase
 
 if TYPE_CHECKING:
@@ -622,70 +623,83 @@ class Agent(ABC):
     def show_summary(self) -> None:
         agent_output_file = f"{self.output_dir}/agents_multimarket/{self.agent_id}_{str(self)}.png"
 
-        positions_df = self.repository.get_eod_positions(agent_id=self.agent_id)
+        with PhaseTimings.report_measure("db.positions"):
+            positions_df = self.repository.get_eod_positions(agent_id=self.agent_id)
         positions_df.rename(columns={"day": "time_step"}, inplace=True)
 
-        futures_positions_df = self.repository.get_eod_futures_positions(agent_id=self.agent_id)
+        with PhaseTimings.report_measure("db.futures_positions"):
+            futures_positions_df = self.repository.get_eod_futures_positions(agent_id=self.agent_id)
         futures_positions_df.rename(columns={"day": "time_step"}, inplace=True)
 
-        positions_df = (
-            pd.concat([futures_positions_df, positions_df], ignore_index=True)
-            .drop_duplicates(subset=["time_step", "asset_id"], keep="first")
-            .sort_values(["time_step", "asset_id"])
-            .reset_index(drop=True)
-        )
+        with PhaseTimings.report_measure("prepare.positions"):
+            positions_df = (
+                pd.concat([futures_positions_df, positions_df], ignore_index=True)
+                .drop_duplicates(subset=["time_step", "asset_id"], keep="first")
+                .sort_values(["time_step", "asset_id"])
+                .reset_index(drop=True)
+            )
 
         self.logger.info(f"Plotting eod positions for {self.agent_id} ...")
-        eod_cash_df = self.repository.get_eod_cash(agent_id=self.agent_id)
+        with PhaseTimings.report_measure("db.cash"):
+            eod_cash_df = self.repository.get_eod_cash(agent_id=self.agent_id)
         eod_cash_df.rename(columns={"day": "time_step"}, inplace=True)
 
-        eod_portfolio_values_df = self.repository.get_eod_portfolio_values(agent_id=self.agent_id)
+        with PhaseTimings.report_measure("db.portfolio_values"):
+            eod_portfolio_values_df = self.repository.get_eod_portfolio_values(
+                agent_id=self.agent_id
+            )
         eod_portfolio_values_df.rename(columns={"day": "time_step"}, inplace=True)
 
-        labels_map = {asset_id: security.short_name for asset_id, security in self.markets.items()}
-        for m_id, market in self.abandoned_markets.items():
-            labels_map[m_id] = market.short_name
+        with PhaseTimings.report_measure("prepare.market_metadata"):
+            labels_map = {
+                asset_id: security.short_name for asset_id, security in self.markets.items()
+            }
+            for m_id, market in self.abandoned_markets.items():
+                labels_map[m_id] = market.short_name
 
-        market_map = dict(self.markets)
-        market_map.update(self.abandoned_markets)
-        # Reporting reads EOD series from our repository, not a live venue.
-        market_map = {
-            asset_id: SimpleNamespace(
-                asset_id=asset_id,
-                instrument_class=market.instrument_class,
-                short_name=market.short_name,
-                currency=market.currency,
-                multiplier=getattr(market, "multiplier", 1),
-                repository=self.repository,
+            market_map = dict(self.markets)
+            market_map.update(self.abandoned_markets)
+            # Reporting reads EOD series from our repository, not a live venue.
+            market_map = {
+                asset_id: SimpleNamespace(
+                    asset_id=asset_id,
+                    instrument_class=market.instrument_class,
+                    short_name=market.short_name,
+                    currency=market.currency,
+                    multiplier=getattr(market, "multiplier", 1),
+                    repository=self.repository,
+                )
+                if isinstance(market, InstrumentLifecycleView)
+                else market
+                for asset_id, market in market_map.items()
+            }
+        with PhaseTimings.report_measure("db.trade_activity"):
+            trade_activity = load_agent_daily_trade_value(
+                repository=self.repository, agent_id=self.agent_id
             )
-            if isinstance(market, InstrumentLifecycleView)
-            else market
-            for asset_id, market in market_map.items()
-        }
-        trade_activity = load_agent_daily_trade_value(
-            repository=self.repository, agent_id=self.agent_id
-        )
-        n_steps = 0
-        if not eod_portfolio_values_df.empty:
-            n_steps = int(eod_portfolio_values_df["time_step"].nunique())
-        elif not positions_df.empty:
-            n_steps = int(positions_df["time_step"].nunique())
-        calendar_dates = self._infer_calendar_dates(n_steps=n_steps)
+        with PhaseTimings.report_measure("prepare.calendar"):
+            n_steps = 0
+            if not eod_portfolio_values_df.empty:
+                n_steps = int(eod_portfolio_values_df["time_step"].nunique())
+            elif not positions_df.empty:
+                n_steps = int(positions_df["time_step"].nunique())
+            calendar_dates = self._infer_calendar_dates(n_steps=n_steps)
 
-        plot_agent_history_multicurrency(
-            position_history=positions_df,
-            cash_history=eod_cash_df,
-            value_history=eod_portfolio_values_df,
-            output_file=agent_output_file,
-            title=f"Agent {self.agent_id} {str(self)} summary",
-            labels_map=labels_map,
-            time_label="Simulation day",
-            markets_map=market_map,
-            calendar_dates=calendar_dates,
-            trade_activity=trade_activity,
-            reporting_currency=self.base_currency,
-            fx_rate_provider=self.fx_rate_provider,
-        )
+        with PhaseTimings.report_measure("plot"):
+            plot_agent_history_multicurrency(
+                position_history=positions_df,
+                cash_history=eod_cash_df,
+                value_history=eod_portfolio_values_df,
+                output_file=agent_output_file,
+                title=f"Agent {self.agent_id} {str(self)} summary",
+                labels_map=labels_map,
+                time_label="Simulation day",
+                markets_map=market_map,
+                calendar_dates=calendar_dates,
+                trade_activity=trade_activity,
+                reporting_currency=self.base_currency,
+                fx_rate_provider=self.fx_rate_provider,
+            )
 
     def __str__(self) -> str:
         return f"{self.agent_id}_{self.group}"
