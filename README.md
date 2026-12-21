@@ -255,8 +255,9 @@ python -m run.simulation_main --dataset wig20
 ```
 
 Or set `DAEDALUS_AGENT_WORKERS=4` in the local `.env`. Set it back to `1`
-for sequential decisions. Observations, order routing, matching and accounting
-remain coordinator-owned; every decision completes before routing begins.
+for sequential decisions. Observations, order routing and accounting remain
+coordinator-owned; every decision completes before routing begins. Matching
+can independently be assigned to market workers (see below).
 The existing ensemble `--workers` option continues to control independent
 simulation processes, not the in-simulation decision pool.
 
@@ -265,6 +266,36 @@ processes that remain alive across trading sessions. Each session refreshes
 detached strategy replicas and observation caches from authoritative state.
 Profile before enabling multiple workers in production. See
 [the decision concurrency design](docs/parallel_agent_decisions.md).
+
+## Concurrent market matching (within a simulation)
+
+The default remains the sequential Python matching path. Independently of the
+agent setting, choose a positive number of market workers in the local `.env`:
+
+```dotenv
+DAEDALUS_AGENT_WORKERS=4
+DAEDALUS_MARKET_WORKERS=4
+DAEDALUS_PROFILE_PHASES=true
+```
+
+On Windows PowerShell, the equivalent temporary setting is:
+
+```powershell
+$env:DAEDALUS_MARKET_WORKERS = "4"
+python -m run.simulation_main --dataset wig20
+```
+
+With more than one tradable market, persistent spawned processes own distinct
+market books, run expiry before observations and match sealed batches after
+decisions. The coordinator applies results in the original market traversal
+order, publishes all traded prices and dependent marks, then settles and
+values portfolios. Non-tradable indices remain in the coordinator. Worker
+counts do not enter economic identity, order priority or RNG generation.
+
+Set `DAEDALUS_MARKET_WORKERS=1` for the original sequential path. The market
+pool, decision pool and ensemble pool are separate; consider the combined
+CPU and memory budget. Profile before expecting a speedup. See
+[the market concurrency design](docs/parallel_market_execution.md).
 
 ## Parallel ensembles (independent processes)
 

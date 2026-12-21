@@ -651,7 +651,7 @@ class Security(ABC):
         else:
             self.event_queue.schedule_command(command, _from_market=True)
 
-    def prepare_tick(self, current_time: int) -> None:
+    def prepare_tick(self, current_time: int, *, expire_orders: bool = True) -> None:
         """Complete venue-driven expiry before any agent can observe the book."""
         context = TickContext.require(
             TickPhase.PREPARATION, asset_id=self.asset_id, tick=current_time
@@ -662,7 +662,7 @@ class Security(ABC):
         self._audit.day = self.current_day
         self._audit.tick = current_time
         self._resting_observation_cache = None
-        if self.status == "active" and self.order_book is not None:
+        if expire_orders and self.status == "active" and self.order_book is not None:
             self.cancel_outdated_orders(current_time=current_time)
 
     def cancel_outdated_orders(self, current_time: int | None = None):

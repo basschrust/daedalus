@@ -72,8 +72,11 @@ def scenario(*, output_dir: Path) -> Simulator:
     )
 
 
-def run_dependencies(*, root: Path, reverse: bool, monkeypatch: pytest.MonkeyPatch) -> dict:
+def run_dependencies(
+    *, root: Path, reverse: bool, monkeypatch: pytest.MonkeyPatch, workers: int = 1
+) -> dict:
     monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "1")
+    monkeypatch.setenv("DAEDALUS_MARKET_WORKERS", str(workers))
     monkeypatch.setenv("RECONCILE_ACCOUNTING", "true")
     sim = scenario(output_dir=root)
     market = {name: sim.markets[identity] for name, identity in sim.market_map.items()}
@@ -219,7 +222,7 @@ def run_dependencies(*, root: Path, reverse: bool, monkeypatch: pytest.MonkeyPat
             ).fetchall(),
         }
     finally:
-        sim._close_agent_decisions()
+        sim._close_workers()
         sim.repository.connection.close()
 
 
@@ -229,6 +232,34 @@ def test_dependency_publication_independent_of_market_execution_order(
     assert run_dependencies(
         root=tmp_path / "forward", reverse=False, monkeypatch=monkeypatch
     ) == run_dependencies(root=tmp_path / "reverse", reverse=True, monkeypatch=monkeypatch)
+
+
+def test_parallel_publication_preserves_dependency_marks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert run_dependencies(
+        root=tmp_path / "serial", reverse=False, monkeypatch=monkeypatch
+    ) == run_dependencies(
+        root=tmp_path / "parallel", reverse=True, workers=3, monkeypatch=monkeypatch
+    )
+
+
+def test_execution_input_does_not_count_as_completed_matching() -> None:
+    controller = TickController(day=0, tick=0, asset_ids=(1, 2))
+    for phase in (TickPhase.PREPARATION, TickPhase.DECISION, TickPhase.SEAL):
+        with controller.phase(phase):
+            pass
+    for identity in (1, 2):
+        with controller.execution_input(asset_id=identity):
+            assert TickContext.current().asset_id == identity
+    with pytest.raises(RuntimeError, match="every sealed market"):
+        with controller.phase(TickPhase.PUBLICATION):
+            pass
+    for identity in (1, 2):
+        with controller.phase(TickPhase.EXECUTION, asset_id=identity):
+            pass
+    with controller.phase(TickPhase.PUBLICATION):
+        pass
 
 
 def test_publication_requires_all_sealed_markets_and_cannot_reenter_execution() -> None:

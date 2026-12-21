@@ -51,6 +51,7 @@ from marketsim.settlement.engine import SettlementEngine
 from marketsim.settlement.execution import SettlementBatch
 from marketsim.settlement.reconciliation import AccountingReconciliation, AccountingReports
 from marketsim.simulator.decision_executor import AgentDecisionExecutor
+from marketsim.simulator.market_executor import MarketExecutor
 from marketsim.utils.distributed_ids import (
     agent_group_keys,
     plan_from_scenario,
@@ -858,6 +859,34 @@ class Simulator:
             executor.close()
             self._agent_decision_executor = None
 
+    def _close_market_execution(self) -> None:
+        executor = getattr(self, "_market_execution_executor", None)
+        if executor is not None:
+            executor.close()
+            self._market_execution_executor = None
+
+    def _close_workers(self) -> None:
+        try:
+            self._close_agent_decisions()
+        finally:
+            self._close_market_execution()
+
+    def _market_executor(self, *, markets: list[Security]) -> MarketExecutor | None:
+        """Only managed trading sessions may transfer their book ownership."""
+        if getattr(self, "_session_state", None) != "ready":
+            return None
+        executor = getattr(self, "_market_execution_executor", None)
+        if not markets:
+            self._close_market_execution()
+            return None
+        if executor is None:
+            workers = min(MarketExecutor.configured_workers(), len(markets))
+            if workers <= 1:
+                return None
+            executor = MarketExecutor(workers=workers)
+            self._market_execution_executor = executor
+        return executor
+
     def _dispatch_decisions(
         self,
         *,
@@ -924,14 +953,14 @@ class Simulator:
         try:
             self._step()
         except BaseException:
-            self._close_agent_decisions()
+            self._close_workers()
             if state is not None:
                 self._session_state = "failed"
             raise
         if self.current_time == self.sim_time and self.day + 1 >= getattr(
             self, "days", self.day + 1
         ):
-            self._close_agent_decisions()
+            self._close_workers()
 
     def _step(self) -> None:
         timings = PhaseTimings.for_simulator(self)
@@ -954,12 +983,26 @@ class Simulator:
                 day=self.day, tick=tick, asset_ids=(market.asset_id for market in active_markets)
             )
 
+            # Index/other non-tradable instruments retain their coordinator
+            # lifecycle. All matching jobs use the same backend as serial mode.
+            tradable = (
+                [market for market in active_markets if market.is_tradable]
+                if getattr(self, "_session_state", None) == "ready"
+                else []
+            )
+            market_executor = self._market_executor(markets=tradable)
+
             # PREPARATION: every venue expires old orders before anyone observes it.
             with timings.measure("preparation"), controller.phase(TickPhase.PREPARATION):
                 with logical_tick(day=self.day, tick=tick):
                     with timings.measure("preparation.venue_state"):
+                        if market_executor is not None:
+                            market_executor.prepare(
+                                markets=tradable, day=self.day, tick=tick, timings=timings
+                            )
                         for market in active_markets:
-                            market.prepare_tick(current_time=tick)
+                            if market_executor is None or not market.is_tradable:
+                                market.prepare_tick(current_time=tick)
                             StrategyInputsPublisher.prepare_market_sentiment(
                                 market=market,
                                 participants=tuple(self.agents[i] for i in market.agents),
@@ -999,15 +1042,49 @@ class Simulator:
             batches: dict[int, SettlementBatch] = {}
             matched = {}
             with timings.measure("execution"):
-                for market in active_markets:
-                    with controller.phase(TickPhase.EXECUTION, asset_id=market.asset_id):
-                        if tick > 0 and tick % self.lob_plot_interval == 0 and market.is_tradable:
-                            with timings.measure("execution.lob_plot"):
-                                market.plot_lob(tick)
-                        with timings.measure("execution.market_step"):
-                            matched[market.asset_id] = market.step(
+                replies = {}
+                if market_executor is not None:
+                    sealed_batches = {}
+                    for market in tradable:
+                        with controller.execution_input(asset_id=market.asset_id):
+                            if tick > 0 and tick % self.lob_plot_interval == 0:
+                                with timings.measure("execution.lob_plot"):
+                                    market.plot_lob(tick)
+                            sealed_batches[market.asset_id] = market.prepare_matching_batch(
                                 current_time=tick, timings=timings
                             )
+                    replies = market_executor.match(
+                        markets=tradable,
+                        batches=sealed_batches,
+                        day=self.day,
+                        tick=tick,
+                        timings=timings,
+                    )
+                for market in active_markets:
+                    with controller.phase(TickPhase.EXECUTION, asset_id=market.asset_id):
+                        if market_executor is not None and market.is_tradable:
+                            with timings.measure("execution.market_step"):
+                                result = market_executor.apply(
+                                    market=market,
+                                    reply=replies[market.asset_id],
+                                    tick=tick,
+                                    timings=timings,
+                                )
+                                matched[market.asset_id] = market.apply_matching_result(
+                                    result=result, current_time=tick, timings=timings
+                                )
+                        else:
+                            if (
+                                tick > 0
+                                and tick % self.lob_plot_interval == 0
+                                and market.is_tradable
+                            ):
+                                with timings.measure("execution.lob_plot"):
+                                    market.plot_lob(tick)
+                            with timings.measure("execution.market_step"):
+                                matched[market.asset_id] = market.step(
+                                    current_time=tick, timings=timings
+                                )
 
                 with controller.phase(TickPhase.PUBLICATION):
                     # Traded prices first, in the original canonical venue order.
@@ -1103,7 +1180,7 @@ class Simulator:
     @simulation_ids
     def end_sim(self) -> None:
         """End the simulation and print summary"""
-        self._close_agent_decisions()
+        self._close_workers()
         timings = PhaseTimings.for_simulator(self, refresh=True)
         timings.begin_day(-1)
         with timings.measure("finalization.base"):
@@ -1299,7 +1376,7 @@ class Simulator:
         finally:
             self._session_state = "ready" if controller.completed else "failed"
             if not controller.completed:
-                self._close_agent_decisions()
+                self._close_workers()
 
     @simulation_ids
     def eod(self, day: int) -> None:
@@ -1469,11 +1546,11 @@ class Simulator:
         finally:
             self._session_state = "closed" if controller.completed else "failed"
             if not controller.completed:
-                self._close_agent_decisions()
+                self._close_workers()
         try:
             timings.persist(self)
         except BaseException:
-            self._close_agent_decisions()
+            self._close_workers()
             raise
 
     def calculate_eod_risk(self, *, day: int) -> None:
@@ -1510,7 +1587,7 @@ class Simulator:
                     self.market_realism_report.collect_day(self, day)
 
         finally:
-            self._close_agent_decisions()
+            self._close_workers()
 
         terminal.write("\nSimulation complete.")
         terminal.write("\nPreparing summary...\n")

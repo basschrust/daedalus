@@ -1,0 +1,456 @@
+"""Persistent, run-local process shards for independent exchange matching.
+
+The coordinator owns submissions, sealed priority, publication and accounts.
+Each worker owns the matching book and child allocator for its session shard.
+"""
+
+from __future__ import annotations
+
+import os
+import traceback
+from dataclasses import dataclass
+from decimal import Context, Decimal, getcontext, localcontext
+from multiprocessing import get_context
+from multiprocessing.connection import Connection, wait
+from multiprocessing.process import BaseProcess
+from typing import TYPE_CHECKING, Literal
+
+from marketsim.market.execution.audit import ExchangeAudit
+from marketsim.market.execution.audit_transport import AuditDelta
+from marketsim.market.execution.matching import MarketBatch, MatchingBackend, MatchResult
+from marketsim.market.execution.remote_book import RemoteBook, RestingBookFrame
+from marketsim.market.fourheap.exchange_events import COMMAND_TYPES
+from marketsim.utils.distributed_ids import MarketChildIds
+from marketsim.utils.phase_timings import PhaseTimings
+from marketsim.utils.tick_phases import TickContext
+
+if TYPE_CHECKING:
+    from marketsim.market.instruments.security import Security
+
+
+Operation = Literal["prepare", "match"]
+
+
+@dataclass(frozen=True, slots=True)
+class MarketSeed:
+    asset_id: int
+    backend: MatchingBackend
+    child_ids: dict[str, int]
+
+
+@dataclass(frozen=True, slots=True)
+class MarketTask:
+    asset_id: int
+    batch: MarketBatch | None = None
+    submissions: tuple[dict, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class MarketRequest:
+    day: int
+    tick: int
+    operation: Operation
+    tasks: tuple[MarketTask, ...]
+    decimal: Context
+    profile: bool
+    initialization: tuple[MarketSeed, ...] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MarketReply:
+    asset_id: int
+    audit: AuditDelta
+    book: RestingBookFrame | None
+    child_ids: dict[str, int]
+    match: MatchResult | None = None
+    midprice: Decimal | float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MarketResponse:
+    day: int
+    tick: int
+    operation: Operation
+    replies: tuple[MarketReply, ...]
+    timings: PhaseTimings
+
+
+@dataclass(frozen=True, slots=True)
+class MarketWorkerFailure:
+    message: str
+    traceback: str
+
+
+class MarketWorkerState:
+    """One local market; no instrument, participant, DB or cross-market references."""
+
+    def __init__(self, *, seed: MarketSeed, day: int) -> None:
+        self.asset_id = seed.asset_id
+        self.backend = seed.backend
+        self.child_ids = MarketChildIds.restore(seed.child_ids)
+        self.audit = ExchangeAudit(asset_id=seed.asset_id, day=day)
+        self.book = self.backend.create_book(
+            asset_id=seed.asset_id, child_ids=self.child_ids, audit=self.audit
+        )
+        self.next_tick = 0
+        self.prepared = False
+
+    def prepare(self, *, day: int, tick: int) -> MarketReply:
+        if self.prepared or (day, tick) != (self.audit.day, self.next_tick):
+            raise ValueError("Unexpected market preparation clock")
+        self.audit.tick = tick
+        with TickContext.worker_preparation(day=day, tick=tick, asset_id=self.asset_id):
+            self.book.cancel_outdated_orders(current_time=tick)
+            frame = (
+                RestingBookFrame.capture(book=self.book)
+                if self.audit.cancellations or tick == 0
+                else None
+            )
+        self.prepared = True
+        return MarketReply(
+            asset_id=self.asset_id,
+            audit=AuditDelta.drain(audit=self.audit),
+            book=frame,
+            child_ids=self.child_ids.snapshot(),
+        )
+
+    def match(self, *, task: MarketTask, timings: PhaseTimings) -> MarketReply:
+        batch = task.batch
+        if (
+            batch is None
+            or not self.prepared
+            or (batch.asset_id, batch.day, batch.tick)
+            != (self.asset_id, self.audit.day, self.next_tick)
+        ):
+            raise ValueError("Unexpected sealed market batch")
+        for record in task.submissions:
+            identity = record["order_id"]
+            if identity in self.audit.submitted_records:
+                raise ValueError("Duplicate market submission transfer")
+            self.audit.submitted_records[identity] = record
+        with (
+            TickContext.worker_execution(day=batch.day, tick=batch.tick, asset_id=self.asset_id),
+            timings.measure("execution.market_worker.matching"),
+        ):
+            result = self.backend.match(
+                batch=batch, book=self.book, audit=self.audit, timings=timings
+            )
+        # The backend assigns queue positions even to zero-sized arrivals.
+        positions = tuple(
+            (event.order_id, self.audit.submitted_records[event.order_id]["seq_num"])
+            for event in batch.events
+            if not isinstance(event, COMMAND_TYPES)
+            and event.order_id in self.audit.submitted_records
+        )
+        with timings.measure("execution.market_worker.snapshot"):
+            frame = RestingBookFrame.capture(book=self.book)
+            delta = AuditDelta.drain(audit=self.audit, positions=positions)
+        self.next_tick += 1
+        self.prepared = False
+        return MarketReply(
+            asset_id=self.asset_id,
+            audit=delta,
+            book=frame,
+            child_ids=self.child_ids.snapshot(),
+            match=result,
+            midprice=self.book.midprices.get(batch.tick),
+        )
+
+
+class MarketWorker:
+    @staticmethod
+    def serve(*, connection: Connection, worker_id: int) -> None:
+        states: dict[int, MarketWorkerState] = {}
+        session: int | None = None
+        try:
+            while True:
+                request: MarketRequest | None = connection.recv()
+                if request is None:
+                    return
+                timings = PhaseTimings(enabled=request.profile)
+                timings.begin_day(request.day)
+                with localcontext(request.decimal):
+                    if request.initialization is not None:
+                        if request.operation != "prepare" or request.tick != 0:
+                            raise ValueError("Market initialization requires the first preparation")
+                        with timings.measure("preparation.market_worker.session_refresh"):
+                            states = {
+                                seed.asset_id: MarketWorkerState(seed=seed, day=request.day)
+                                for seed in request.initialization
+                            }
+                            session = request.day
+                    if session != request.day or tuple(states) != tuple(
+                        task.asset_id for task in request.tasks
+                    ):
+                        raise ValueError("Market worker session or membership disagrees")
+                    replies = []
+                    prefix = "preparation" if request.operation == "prepare" else "execution"
+                    with timings.measure(f"{prefix}.market_worker.shard.{worker_id}"):
+                        for task in request.tasks:
+                            state = states[task.asset_id]
+                            if request.operation == "prepare":
+                                replies.append(state.prepare(day=request.day, tick=request.tick))
+                            elif request.operation == "match":
+                                replies.append(state.match(task=task, timings=timings))
+                            else:
+                                raise ValueError("Unknown market worker operation")
+                connection.send(
+                    MarketResponse(
+                        request.day, request.tick, request.operation, tuple(replies), timings
+                    )
+                )
+        except EOFError:
+            return
+        except BaseException as exc:
+            try:
+                connection.send(MarketWorkerFailure(str(exc), traceback.format_exc()))
+            except (OSError, EOFError):
+                pass
+        finally:
+            connection.close()
+
+
+class MarketExecutor:
+    """Stable process pool; membership refreshed only at session boundaries."""
+
+    ENV_VAR = "DAEDALUS_MARKET_WORKERS"
+
+    def __init__(self, *, workers: int) -> None:
+        if workers < 2:
+            raise ValueError("A market process executor requires at least two workers")
+        self.workers = workers
+        self._context = get_context("spawn")
+        self._processes: list[BaseProcess] = []
+        self._connections: list[Connection] = []
+        self._shards: tuple[tuple[int, ...], ...] = ()
+        self._submitted: dict[int, int] = {}
+        self._session_day: int | None = None
+        self._closed = False
+
+    @staticmethod
+    def configured_workers() -> int:
+        try:
+            workers = int(os.environ.get(MarketExecutor.ENV_VAR, "1"))
+        except ValueError as exc:
+            raise ValueError("DAEDALUS_MARKET_WORKERS must be a positive integer") from exc
+        if workers < 1:
+            raise ValueError("DAEDALUS_MARKET_WORKERS must be a positive integer")
+        return workers
+
+    @property
+    def worker_pids(self) -> tuple[int, ...]:
+        return tuple(process.pid for process in self._processes if process.pid is not None)
+
+    def _start(self) -> None:
+        for index in range(self.workers):
+            parent, child = self._context.Pipe()
+            process = self._context.Process(
+                target=MarketWorker.serve,
+                kwargs={"connection": child, "worker_id": index},
+                name=f"daedalus-market-{index}",
+                daemon=True,
+            )
+            try:
+                process.start()
+            except BaseException:
+                parent.close()
+                raise
+            finally:
+                child.close()
+            self._processes.append(process)
+            self._connections.append(parent)
+
+    def _request(
+        self,
+        *,
+        day: int,
+        tick: int,
+        operation: Operation,
+        tasks: dict[int, MarketTask],
+        timings: PhaseTimings,
+        seeds: dict[int, MarketSeed] | None = None,
+    ) -> dict[int, MarketReply]:
+        if self._closed:
+            raise RuntimeError("Market executor is closed")
+        prefix = "preparation" if operation == "prepare" else "execution"
+        responses: dict[int, MarketReply] = {}
+        try:
+            with timings.measure(f"{prefix}.market_workers"):
+                if not self._connections:
+                    with timings.measure("preparation.market_worker.startup"):
+                        self._start()
+                pending = dict(zip(self._connections, self._shards, strict=True))
+                with timings.measure(f"{prefix}.market_worker.dispatch"):
+                    for connection, shard in pending.items():
+                        connection.send(
+                            MarketRequest(
+                                day=day,
+                                tick=tick,
+                                operation=operation,
+                                tasks=tuple(tasks[identity] for identity in shard),
+                                decimal=getcontext().copy(),
+                                profile=timings.enabled,
+                                initialization=(
+                                    tuple(seeds[identity] for identity in shard)
+                                    if seeds is not None
+                                    else None
+                                ),
+                            )
+                        )
+                with timings.measure(f"{prefix}.market_worker.receive"):
+                    while pending:
+                        for connection in wait(list(pending)):
+                            shard = pending.pop(connection)
+                            try:
+                                response = connection.recv()
+                            except (EOFError, OSError) as exc:
+                                raise RuntimeError(
+                                    f"Market worker exited for shard {shard}"
+                                ) from exc
+                            if isinstance(response, MarketWorkerFailure):
+                                raise RuntimeError(
+                                    f"Market worker failed for shard {shard}: {response.message}\n"
+                                    f"{response.traceback}"
+                                )
+                            if (
+                                type(response) is not MarketResponse
+                                or (response.day, response.tick, response.operation)
+                                != (day, tick, operation)
+                                or tuple(reply.asset_id for reply in response.replies) != shard
+                            ):
+                                raise ValueError("Invalid market worker response clock or identity")
+                            for reply in response.replies:
+                                match = reply.match
+                                if (
+                                    (operation == "prepare" and match is not None)
+                                    or (
+                                        operation == "match"
+                                        and (
+                                            match is None
+                                            or reply.book is None
+                                            or (match.asset_id, match.day, match.tick)
+                                            != (reply.asset_id, day, tick)
+                                        )
+                                    )
+                                    or reply.child_ids["market_id"] != reply.asset_id
+                                ):
+                                    raise ValueError("Invalid market worker result")
+                                responses[reply.asset_id] = reply
+                            timings.merge_worker(worker=response.timings)
+            return responses
+        except BaseException:
+            self.close(abort=True)
+            raise
+
+    def prepare(
+        self, *, markets: list[Security], day: int, tick: int, timings: PhaseTimings
+    ) -> None:
+        """Finish all expiries before capturing any observation."""
+        by_id = {market.asset_id: market for market in markets}
+        for market in markets:
+            market.prepare_tick(current_time=tick, expire_orders=False)
+        seeds = None
+        if self._session_day != day:
+            if tick != 0:
+                raise RuntimeError("Market workers must initialize at session start")
+            seeds = {}
+            for identity, market in by_id.items():
+                if any(market.order_book.resting_orders()):
+                    raise RuntimeError("Market workers require a fresh session book")
+                seeds[identity] = MarketSeed(identity, market._backend, market.child_ids.snapshot())
+            # Stable logical IDs, independent of registration and completion order.
+            identities = sorted(by_id)
+            self._shards = tuple(
+                tuple(identities[index :: self.workers]) for index in range(self.workers)
+            )
+            self._submitted = dict.fromkeys(by_id, 0)
+        elif set(by_id) != set(self._submitted):
+            raise RuntimeError("Market worker membership changed inside a session")
+        replies = self._request(
+            day=day,
+            tick=tick,
+            operation="prepare",
+            tasks={identity: MarketTask(identity) for identity in by_id},
+            timings=timings,
+            seeds=seeds,
+        )
+        with timings.measure("preparation.market_worker.apply"):
+            for market in markets:
+                if seeds is not None:
+                    market.order_book = RemoteBook(market_id=market.asset_id)
+                self._apply(market=market, reply=replies[market.asset_id], tick=tick)
+        self._session_day = day
+
+    def match(
+        self,
+        *,
+        markets: list[Security],
+        batches: dict[int, MarketBatch],
+        day: int,
+        tick: int,
+        timings: PhaseTimings,
+    ) -> dict[int, MarketReply]:
+        """Run all sealed jobs; no coordinator instrument changes on receipt."""
+        if self._session_day != day or set(batches) != set(self._submitted):
+            raise RuntimeError("Market matching roster or session disagrees")
+        with timings.measure("execution.market_worker.requests"):
+            tasks = {
+                market.asset_id: MarketTask(
+                    asset_id=market.asset_id,
+                    batch=batches[market.asset_id],
+                    submissions=tuple(
+                        market._audit.submitted_orders[self._submitted[market.asset_id] :]
+                    ),
+                )
+                for market in markets
+            }
+        return self._request(day=day, tick=tick, operation="match", tasks=tasks, timings=timings)
+
+    def _apply(self, *, market: Security, reply: MarketReply, tick: int) -> None:
+        if not isinstance(market.order_book, RemoteBook):
+            raise RuntimeError("Market has no coordinator book replica")
+        snapshot = market.child_ids.snapshot()
+        if (
+            reply.asset_id != market.asset_id
+            or snapshot["market_id"] != reply.child_ids["market_id"]
+            or snapshot["next_sequence"] > reply.child_ids["next_sequence"]
+        ):
+            raise ValueError("Market worker child allocator disagrees")
+        # Update the existing allocator object, preserving its alias in the
+        # run-local IdGenerator and consequently in checkpoints.
+        market.child_ids.advance_to(snapshot=reply.child_ids)
+        reply.audit.apply(audit=market._audit)
+        market.order_book.publish(frame=reply.book, tick=tick, midprice=reply.midprice)
+
+    def apply(
+        self, *, market: Security, reply: MarketReply, tick: int, timings: PhaseTimings
+    ) -> MatchResult:
+        """Apply a validated barrier result in original coordinator order."""
+        if reply.match is None:
+            raise ValueError("Missing sealed matching result")
+        with timings.measure("execution.market_worker.apply"):
+            self._apply(market=market, reply=reply, tick=tick)
+            self._submitted[market.asset_id] = len(market._audit.submitted_orders)
+        return reply.match
+
+    def close(self, *, abort: bool = False) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for connection, process in zip(self._connections, self._processes, strict=True):
+            if not abort and process.is_alive():
+                try:
+                    connection.send(None)
+                except (OSError, EOFError):
+                    pass
+            connection.close()
+        for process in self._processes:
+            if abort and process.is_alive():
+                process.terminate()
+            process.join(timeout=5)
+            if process.is_alive():
+                process.kill()
+                process.join()
+            process.close()
+        self._connections.clear()
+        self._processes.clear()

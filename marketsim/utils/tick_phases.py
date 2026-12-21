@@ -55,6 +55,18 @@ class TickContext:
 
     @classmethod
     @contextmanager
+    def worker_preparation(cls, *, day: int, tick: int, asset_id: int) -> Iterator[None]:
+        """Authenticate worker-local expiry before the global observation barrier."""
+        if cls.current() is not None:
+            raise RuntimeError("Cannot nest a worker preparation context")
+        token = cls._current.set(cls(day, tick, TickPhase.PREPARATION, asset_id=asset_id))
+        try:
+            yield
+        finally:
+            cls._current.reset(token)
+
+    @classmethod
+    @contextmanager
     def worker_execution(cls, *, day: int, tick: int, asset_id: int) -> Iterator[None]:
         """Authenticate one detached, already sealed market execution job."""
         if cls.current() is not None:
@@ -116,9 +128,38 @@ class TickController:
         self.day = day
         self.tick = tick
         self._previous: TickPhase | None = None
+        self._prepared: set[int] = set()
         self._executed: list[int] = []
         self._settled = 0
         self._failed = False
+
+    @contextmanager
+    def execution_input(self, *, asset_id: int) -> Iterator[None]:
+        """Drain one sealed batch, but do not count it as completed execution.
+
+        The subsequent execution phase records successful application of its
+        worker result, so publication cannot pass an input-only barrier.
+        """
+        if (
+            TickContext.current() is not None
+            or self._failed
+            or self._previous is not TickPhase.SEAL
+            or asset_id in self._prepared
+            or (self._expected is not None and asset_id not in self._expected)
+        ):
+            raise RuntimeError("Cannot prepare an unsealed or already prepared market batch")
+        token = TickContext._current.set(
+            TickContext(self.day, self.tick, TickPhase.EXECUTION, asset_id=asset_id)
+        )
+        try:
+            yield
+        except BaseException:
+            self._failed = True
+            raise
+        else:
+            self._prepared.add(asset_id)
+        finally:
+            TickContext._current.reset(token)
 
     @contextmanager
     def phase(self, phase: TickPhase, *, asset_id: int | None = None) -> Iterator[None]:

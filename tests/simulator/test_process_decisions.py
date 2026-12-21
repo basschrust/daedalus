@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 
 from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
-from marketsim.simulator.checkpoint import _serialize_state
+from marketsim.simulator.checkpoint import _serialize_state, load_checkpoint, save_checkpoint
 from marketsim.simulator.decision_replica import DecisionReplica
 from marketsim.simulator.decision_workload import DecisionWorkloadPlanner, DecisionWorkloadSchedule
 from marketsim.simulator.simulator import Simulator
@@ -210,8 +210,11 @@ def experiment(
     monkeypatch: pytest.MonkeyPatch,
     profile: bool = True,
     force_rebalance: bool = False,
+    market_workers: int = 1,
+    resume_market_workers: int | None = None,
 ) -> tuple:
     monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", str(workers))
+    monkeypatch.setenv("DAEDALUS_MARKET_WORKERS", str(market_workers))
     monkeypatch.setenv("DAEDALUS_PROFILE_PHASES", str(profile).lower())
     sim = mixed_simulator(output_dir=root)
     try:
@@ -225,12 +228,34 @@ def experiment(
             assert all(type(member) is RegisteredParticipant for member in market.agents.values())
         pids = ()
         executor = None
+        market_executor = None
+        market_pids = ()
         schedules: dict[int, DecisionWorkloadSchedule] = {}
         next_schedule: DecisionWorkloadSchedule | None = None
         for day in range(2):
             sim.sod(day=day)
             for tick in range(10):
                 sim.step()
+                if market_workers > 1 and tick == 0:
+                    current_market = sim._market_execution_executor
+                    if day == 0 or resume_market_workers is not None:
+                        market_executor = current_market
+                        market_pids = current_market.worker_pids
+                        expected_count = market_workers if day == 0 else resume_market_workers
+                        assert len(market_pids) == min(
+                            expected_count,
+                            sum(
+                                m.is_tradable and m.status == "active" for m in sim.markets.values()
+                            ),
+                        )
+                    else:
+                        assert current_market is market_executor
+                        assert current_market.worker_pids == market_pids
+                    assert {identity for shard in current_market._shards for identity in shard} == {
+                        m.asset_id
+                        for m in sim.markets.values()
+                        if m.status == "active" and m.is_tradable
+                    }
                 if workers > 1 and tick == 0:
                     current = sim._agent_decision_executor
                     if day == 0:
@@ -278,7 +303,23 @@ def experiment(
                 assert state["simulator"]._agent_decision_executor is None
                 assert sim._agent_decision_executor is executor
                 assert executor.worker_pids == pids
+            if day == 0 and market_workers > 1:
+                checkpoint = cloudpickle.loads(_serialize_state(sim, next_day=1))
+                assert checkpoint["simulator"]._market_execution_executor is None
+                assert sim._market_execution_executor is market_executor
+                assert market_executor.worker_pids == market_pids
+                if resume_market_workers is not None:
+                    save_checkpoint(simulator=sim, next_day=1)
+                    sim._close_workers()
+                    assert market_executor.worker_pids == ()
+                    monkeypatch.setenv("DAEDALUS_MARKET_WORKERS", str(resume_market_workers))
+                    sim, next_day = load_checkpoint(run_dir=root)
+                    assert next_day == 1
+                    assert sim._market_execution_executor is None
             if day == 1:
+                if market_workers > 1:
+                    assert sim._market_execution_executor is None
+                    assert market_executor.worker_pids == ()
                 assert sim._agent_decision_executor is None
                 if workers > 1:
                     assert executor.worker_pids == ()
@@ -381,9 +422,10 @@ def experiment(
             )
             for identity, agent in sim.agents.items()
         }
-        return data, state, (root / "accounting_reconciliation.csv").read_bytes()
+        market_ids = {m.asset_id: m.child_ids.snapshot() for m in sim.markets.values()}
+        return data, state, (root / "accounting_reconciliation.csv").read_bytes(), market_ids
     finally:
-        sim._close_agent_decisions()
+        sim._close_workers()
         sim.repository.connection.close()
 
 
@@ -403,6 +445,31 @@ def test_spawn_all_builtin_strategies_match_sequential(
         profile=False,
     )
     assert unprofiled == sequential
+
+
+def test_spawn_market_workers_match_sequential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RECONCILE_ACCOUNTING", "true")
+    sequential = experiment(root=tmp_path / "serial", workers=1, monkeypatch=monkeypatch)
+    for count, agents in ((2, 1), (3, 2), (9, 1)):
+        parallel = experiment(
+            root=tmp_path / f"markets_{count}_agents_{agents}",
+            workers=agents,
+            market_workers=count,
+            monkeypatch=monkeypatch,
+            profile=agents > 1,
+        )
+        assert parallel == sequential
+    restored = experiment(
+        root=tmp_path / "restored",
+        workers=1,
+        market_workers=3,
+        resume_market_workers=2,
+        monkeypatch=monkeypatch,
+        profile=False,
+    )
+    assert restored == sequential
 
 
 def test_failed_sod_closes_idle_workers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

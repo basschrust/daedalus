@@ -430,6 +430,17 @@ class MarketChildIds:
         with self._lock:
             return {"market_id": self.market_id, "next_sequence": self._next_sequence}
 
+    def advance_to(self, *, snapshot: dict[str, int]) -> None:
+        """Synchronize a worker's counter without replacing the shared allocator."""
+        restored = self.restore(snapshot)
+        with self._lock:
+            if (
+                restored.market_id != self.market_id
+                or restored._next_sequence < self._next_sequence
+            ):
+                raise ValueError("Invalid market child-order allocator advancement")
+            self._next_sequence = restored._next_sequence
+
     @classmethod
     def restore(cls, snapshot: dict[str, int]) -> MarketChildIds:
         if set(snapshot) != {"market_id", "next_sequence"}:

@@ -175,6 +175,7 @@ def _serialize_state(simulator: DailyCalibratedSimulator, next_day: int) -> byte
         # Idle workers are runtime-only; restore the live executor after
         # serializing so periodic checkpoints need not restart the pool.
         detach(simulator, "_agent_decision_executor")
+        detach(simulator, "_market_execution_executor")
         detach(simulator, "repository")
         detach(simulator, "logger")
         calibration = getattr(simulator, "daily_risk_calibration", None)
@@ -577,7 +578,7 @@ def run_days(
         terminal.write("\nSummary complete.\n")
         return True
     finally:
-        simulator._close_agent_decisions()
+        simulator._close_workers()
 
 
 def resume_run(
