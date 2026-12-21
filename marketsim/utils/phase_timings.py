@@ -63,6 +63,21 @@ class PhaseTimings:
         "cpu_max_ms",
     )
 
+    MARKET_IPC_FILENAME = "market_ipc_timings.csv"
+    MARKET_IPC_COLUMNS = (
+        "day",
+        "stage",
+        "barriers",
+        "requests",
+        "request_bytes",
+        "responses",
+        "response_bytes",
+        "market_replies",
+        "full_order_records",
+        "upsert_records",
+        "removed_ids",
+        "unchanged_replies",
+    )
     WORKER_FILENAME = "worker_timings.csv"
     WORKER_TICK_FILENAME = "worker_tick_timings.csv"
     WORKER_COLUMNS = (
@@ -120,6 +135,7 @@ class PhaseTimings:
         self._children: list[tuple[int, int]] = []
         self._worker_stats: dict[int, tuple[int, tuple[tuple[int, str], ...], PhaseTimings]] = {}
         self._worker_ticks: list[dict[str, int | float]] = []
+        self._market_traffic: dict[str, dict[str, int]] = {}
 
     def __getstate__(self) -> dict:
         state = vars(self).copy()
@@ -127,6 +143,7 @@ class PhaseTimings:
         # into checkpoint snapshots or response packets.
         state["_worker_stats"] = {}
         state["_worker_ticks"] = []
+        state["_market_traffic"] = {}
         return state
 
     def __setstate__(self, state: dict) -> None:
@@ -134,6 +151,7 @@ class PhaseTimings:
         # Checkpoints from before 4.f.5b lack these diagnostic-only fields.
         self.__dict__.setdefault("_worker_stats", {})
         self.__dict__.setdefault("_worker_ticks", [])
+        self.__dict__.setdefault("_market_traffic", {})
 
     @classmethod
     def for_simulator(cls, simulator, *, refresh: bool = False) -> PhaseTimings:
@@ -153,6 +171,7 @@ class PhaseTimings:
         self._stats.clear()
         self._worker_stats = {}
         self._worker_ticks = []
+        self._market_traffic = {}
 
     @contextmanager
     def reporting(self, prefix: str) -> Iterator[None]:
@@ -230,6 +249,48 @@ class PhaseTimings:
         aggregate.merge_worker(worker=worker)
         self._worker_ticks.append(tick_row)
 
+    def record_market_traffic(
+        self,
+        *,
+        stage: str,
+        requests: int,
+        request_bytes: int,
+        responses: int,
+        response_bytes: int,
+        market_replies: int,
+        full_order_records: int,
+        upsert_records: int,
+        removed_ids: int,
+        unchanged_replies: int,
+    ) -> None:
+        """Daily scalar counters; no order payloads or per-tick logs retained."""
+        if not self.enabled:
+            return
+        if self.day is None:
+            raise RuntimeError("Market traffic requires a current day")
+        counts = self._market_traffic.setdefault(
+            stage, dict.fromkeys(self.MARKET_IPC_COLUMNS[2:], 0)
+        )
+        for name, value in (
+            ("barriers", 1),
+            ("requests", requests),
+            ("request_bytes", request_bytes),
+            ("responses", responses),
+            ("response_bytes", response_bytes),
+            ("market_replies", market_replies),
+            ("full_order_records", full_order_records),
+            ("upsert_records", upsert_records),
+            ("removed_ids", removed_ids),
+            ("unchanged_replies", unchanged_replies),
+        ):
+            counts[name] += value
+
+    def market_traffic_rows(self) -> list[dict]:
+        return [
+            {"day": self.day, "stage": stage} | counts
+            for stage, counts in sorted(self._market_traffic.items())
+        ]
+
     def worker_rows(self) -> list[dict]:
         rows = []
         for worker_id, (pid, members, aggregate) in sorted(self._worker_stats.items()):
@@ -304,6 +365,13 @@ class PhaseTimings:
         if self.day != -1:
             files.extend(
                 (
+                    (
+                        self.MARKET_IPC_FILENAME,
+                        self.market_traffic_rows(),
+                        self.MARKET_IPC_COLUMNS,
+                        ("stage",),
+                        None,
+                    ),
                     (
                         self.WORKER_FILENAME,
                         self.worker_rows(),

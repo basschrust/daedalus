@@ -289,14 +289,19 @@ With more than one tradable market, persistent spawned processes own distinct
 market books, run expiry before observations, then order and match sealed
 batches after decisions. Only the closed tick's unordered arrivals and its
 logical priority seed are transferred; future instructions remain in the
-coordinator's EventQueue. The coordinator applies results in the original market traversal
-order, publishes all traded prices and dependent marks, then settles and
-values portfolios. Non-tradable indices remain in the coordinator. Worker
+coordinator's EventQueue. The worker sends only net resting-order additions,
+updates and removals, plus exact quotes and its incremental audit; the master
+maintains a persistent read-only replica in the original book traversal order.
+The coordinator validates every market delta before applying results in the
+original market traversal order, publishes all traded prices and dependent
+marks, then settles and values portfolios. Non-tradable indices remain in the coordinator. Worker
 counts do not enter economic identity, order priority or RNG generation.
 
 Set `DAEDALUS_MARKET_WORKERS=1` for the original sequential path. The market
 pool, decision pool and ensemble pool are separate; consider the combined
-CPU and memory budget. Profile before expecting a speedup. See
+CPU and memory budget. Profiling also writes `market_ipc_timings.csv` with
+daily request/response payload volumes and full-equivalent versus incremental
+resting-order counts. Profile before expecting a speedup. See
 [the market concurrency design](docs/parallel_market_execution.md).
 
 ## Parallel ensembles (independent processes)

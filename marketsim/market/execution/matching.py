@@ -8,6 +8,7 @@ from decimal import Decimal
 from typing import Protocol
 
 from marketsim.market.execution.audit import ExchangeAudit
+from marketsim.market.execution.book_updates import RestingOrderChanges
 from marketsim.market.fourheap.event_queue import EventQueue, QueueOrdering, SealedArrivals
 from marketsim.market.fourheap.exchange_events import (
     COMMAND_TYPES,
@@ -90,6 +91,12 @@ class MatchingBook(CommandBook, Protocol):
     market_id: int | None
     current_arrival_seq: int | None
     midprices: Mapping[int, Decimal | float]
+
+    def start_resting_replication(self) -> None: ...
+
+    def drain_resting_changes(self) -> RestingOrderChanges: ...
+
+    def resting_order_count(self) -> int: ...
 
     def cancel_outdated_orders(self, current_time: int) -> None: ...
 

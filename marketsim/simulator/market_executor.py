@@ -13,12 +13,14 @@ from decimal import Context, Decimal, getcontext, localcontext
 from multiprocessing import get_context
 from multiprocessing.connection import Connection, wait
 from multiprocessing.process import BaseProcess
-from typing import TYPE_CHECKING, Literal
+from multiprocessing.reduction import ForkingPickler
+from typing import TYPE_CHECKING
 
 from marketsim.market.execution.audit import ExchangeAudit
 from marketsim.market.execution.audit_transport import AuditDelta
+from marketsim.market.execution.book_updates import BookPhase, RestingBookDelta
 from marketsim.market.execution.matching import MatchingBackend, MatchResult, SealedMarketBatch
-from marketsim.market.execution.remote_book import RemoteBook, RestingBookFrame
+from marketsim.market.execution.remote_book import RemoteBook
 from marketsim.market.fourheap.event_queue import QueueOrdering
 from marketsim.market.fourheap.exchange_events import COMMAND_TYPES
 from marketsim.utils.distributed_ids import MarketChildIds
@@ -29,7 +31,7 @@ if TYPE_CHECKING:
     from marketsim.market.instruments.security import Security
 
 
-Operation = Literal["prepare", "match"]
+Operation = BookPhase
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +63,7 @@ class MarketRequest:
 class MarketReply:
     asset_id: int
     audit: AuditDelta
-    book: RestingBookFrame | None
+    book: RestingBookDelta
     child_ids: dict[str, int]
     match: MatchResult | None = None
     midprice: Decimal | float | None = None
@@ -94,25 +96,35 @@ class MarketWorkerState:
         self.book = self.backend.create_book(
             asset_id=seed.asset_id, child_ids=self.child_ids, audit=self.audit
         )
+        self.book.start_resting_replication()
         self.next_tick = 0
         self.prepared = False
 
-    def prepare(self, *, day: int, tick: int) -> MarketReply:
+    def _book_delta(self, *, tick: int, phase: BookPhase) -> RestingBookDelta:
+        return RestingBookDelta(
+            asset_id=self.asset_id,
+            day=self.audit.day,
+            tick=tick,
+            phase=phase,
+            changes=self.book.drain_resting_changes(),
+            order_count=self.book.resting_order_count(),
+            best_bid=self.book.get_best_bid(),
+            best_ask=self.book.get_best_ask(),
+        )
+
+    def prepare(self, *, day: int, tick: int, timings: PhaseTimings) -> MarketReply:
         if self.prepared or (day, tick) != (self.audit.day, self.next_tick):
             raise ValueError("Unexpected market preparation clock")
         self.audit.tick = tick
         with TickContext.worker_preparation(day=day, tick=tick, asset_id=self.asset_id):
             self.book.cancel_outdated_orders(current_time=tick)
-            frame = (
-                RestingBookFrame.capture(book=self.book)
-                if self.audit.cancellations or tick == 0
-                else None
-            )
+            with timings.measure("preparation.market_worker.book_delta"):
+                book_delta = self._book_delta(tick=tick, phase="prepare")
         self.prepared = True
         return MarketReply(
             asset_id=self.asset_id,
             audit=AuditDelta.drain(audit=self.audit),
-            book=frame,
+            book=book_delta,
             child_ids=self.child_ids.snapshot(),
         )
 
@@ -144,15 +156,16 @@ class MarketWorkerState:
             if not isinstance(event, COMMAND_TYPES)
             and event.order_id in self.audit.submitted_records
         )
-        with timings.measure("execution.market_worker.snapshot"):
-            frame = RestingBookFrame.capture(book=self.book)
+        with timings.measure("execution.market_worker.book_delta"):
+            book_delta = self._book_delta(tick=batch.tick, phase="match")
+        with timings.measure("execution.market_worker.audit_delta"):
             delta = AuditDelta.drain(audit=self.audit, positions=positions)
         self.next_tick += 1
         self.prepared = False
         return MarketReply(
             asset_id=self.asset_id,
             audit=delta,
-            book=frame,
+            book=book_delta,
             child_ids=self.child_ids.snapshot(),
             match=result,
             midprice=self.book.midprices.get(batch.tick),
@@ -192,7 +205,11 @@ class MarketWorker:
                         for task in request.tasks:
                             state = states[task.asset_id]
                             if request.operation == "prepare":
-                                replies.append(state.prepare(day=request.day, tick=request.tick))
+                                replies.append(
+                                    state.prepare(
+                                        day=request.day, tick=request.tick, timings=timings
+                                    )
+                                )
                             elif request.operation == "match":
                                 replies.append(state.match(task=task, timings=timings))
                             else:
@@ -277,6 +294,7 @@ class MarketExecutor:
             raise RuntimeError("Market executor is closed")
         prefix = "preparation" if operation == "prepare" else "execution"
         responses: dict[int, MarketReply] = {}
+        request_bytes = response_bytes = 0
         try:
             with timings.measure(f"{prefix}.market_workers"):
                 if not self._connections:
@@ -285,65 +303,103 @@ class MarketExecutor:
                 pending = dict(zip(self._connections, self._shards, strict=True))
                 with timings.measure(f"{prefix}.market_worker.dispatch"):
                     for connection, shard in pending.items():
-                        connection.send(
-                            MarketRequest(
-                                day=day,
-                                tick=tick,
-                                operation=operation,
-                                tasks=tuple(tasks[identity] for identity in shard),
-                                decimal=getcontext().copy(),
-                                profile=timings.enabled,
-                                initialization=(
-                                    tuple(seeds[identity] for identity in shard)
-                                    if seeds is not None
-                                    else None
-                                ),
+                        with timings.measure(f"{prefix}.market_worker.request_encode"):
+                            payload = ForkingPickler.dumps(
+                                MarketRequest(
+                                    day=day,
+                                    tick=tick,
+                                    operation=operation,
+                                    tasks=tuple(tasks[identity] for identity in shard),
+                                    decimal=getcontext().copy(),
+                                    profile=timings.enabled,
+                                    initialization=(
+                                        tuple(seeds[identity] for identity in shard)
+                                        if seeds is not None
+                                        else None
+                                    ),
+                                )
                             )
-                        )
+                        with timings.measure(f"{prefix}.market_worker.request_transport"):
+                            connection.send_bytes(payload)
+                        request_bytes += len(payload)
                 with timings.measure(f"{prefix}.market_worker.receive"):
                     while pending:
-                        for connection in wait(list(pending)):
+                        with timings.measure(f"{prefix}.market_worker.wait"):
+                            ready = wait(list(pending))
+                        for connection in ready:
                             shard = pending.pop(connection)
                             try:
-                                response = connection.recv()
+                                with timings.measure(f"{prefix}.market_worker.response_transport"):
+                                    payload = connection.recv_bytes()
+                                response_bytes += len(payload)
+                                with timings.measure(f"{prefix}.market_worker.response_decode"):
+                                    response = ForkingPickler.loads(payload)
                             except (EOFError, OSError) as exc:
                                 raise RuntimeError(
                                     f"Market worker exited for shard {shard}"
                                 ) from exc
-                            if isinstance(response, MarketWorkerFailure):
-                                raise RuntimeError(
-                                    f"Market worker failed for shard {shard}: {response.message}\n"
-                                    f"{response.traceback}"
-                                )
-                            if (
-                                type(response) is not MarketResponse
-                                or (response.day, response.tick, response.operation)
-                                != (day, tick, operation)
-                                or tuple(reply.asset_id for reply in response.replies) != shard
-                            ):
-                                raise ValueError("Invalid market worker response clock or identity")
-                            for reply in response.replies:
-                                match = reply.match
+                            with timings.measure(f"{prefix}.market_worker.response_validate"):
+                                if isinstance(response, MarketWorkerFailure):
+                                    raise RuntimeError(
+                                        f"Market worker failed for shard {shard}: {response.message}\n"
+                                        f"{response.traceback}"
+                                    )
                                 if (
-                                    (
-                                        operation == "prepare"
-                                        and (match is not None or reply.ordering is not None)
-                                    )
-                                    or (
-                                        operation == "match"
-                                        and (
-                                            match is None
-                                            or type(reply.ordering) is not QueueOrdering
-                                            or reply.book is None
-                                            or (match.asset_id, match.day, match.tick)
-                                            != (reply.asset_id, day, tick)
-                                        )
-                                    )
-                                    or reply.child_ids["market_id"] != reply.asset_id
+                                    type(response) is not MarketResponse
+                                    or (response.day, response.tick, response.operation)
+                                    != (day, tick, operation)
+                                    or tuple(reply.asset_id for reply in response.replies) != shard
                                 ):
-                                    raise ValueError("Invalid market worker result")
-                                responses[reply.asset_id] = reply
-                            timings.merge_worker(worker=response.timings)
+                                    raise ValueError(
+                                        "Invalid market worker response clock or identity"
+                                    )
+                                for reply in response.replies:
+                                    match = reply.match
+                                    if (
+                                        (
+                                            operation == "prepare"
+                                            and (match is not None or reply.ordering is not None)
+                                        )
+                                        or (
+                                            operation == "match"
+                                            and (
+                                                match is None
+                                                or type(reply.ordering) is not QueueOrdering
+                                                or (match.asset_id, match.day, match.tick)
+                                                != (reply.asset_id, day, tick)
+                                            )
+                                        )
+                                        or type(reply.book) is not RestingBookDelta
+                                        or (
+                                            reply.book.asset_id,
+                                            reply.book.day,
+                                            reply.book.tick,
+                                            reply.book.phase,
+                                        )
+                                        != (reply.asset_id, day, tick, operation)
+                                        or reply.child_ids["market_id"] != reply.asset_id
+                                    ):
+                                        raise ValueError("Invalid market worker result")
+                                    responses[reply.asset_id] = reply
+                            with timings.measure(f"{prefix}.market_worker.merge_timings"):
+                                timings.merge_worker(worker=response.timings)
+                if timings.enabled:
+                    books = tuple(reply.book for reply in responses.values())
+                    timings.record_market_traffic(
+                        stage=prefix,
+                        requests=len(self._connections),
+                        responses=len(self._connections),
+                        request_bytes=request_bytes,
+                        response_bytes=response_bytes,
+                        market_replies=len(books),
+                        full_order_records=sum(book.order_count for book in books),
+                        upsert_records=sum(len(book.changes.upserts) for book in books),
+                        removed_ids=sum(len(book.changes.removed_ids) for book in books),
+                        unchanged_replies=sum(
+                            not book.changes.upserts and not book.changes.removed_ids
+                            for book in books
+                        ),
+                    )
             return responses
         except BaseException:
             self.close(abort=True)
@@ -381,11 +437,29 @@ class MarketExecutor:
             timings=timings,
             seeds=seeds,
         )
-        with timings.measure("preparation.market_worker.apply"):
-            for market in markets:
-                if seeds is not None:
-                    market.order_book = RemoteBook(market_id=market.asset_id)
-                self._apply(market=market, reply=replies[market.asset_id], tick=tick)
+        try:
+            # Even at session start, validate every replica before exposing
+            # any state to the decision phase.
+            with timings.measure("preparation.market_worker.replica_validate"):
+                replicas = {}
+                for market in markets:
+                    replica = (
+                        RemoteBook(market_id=market.asset_id, day=day)
+                        if seeds is not None
+                        else market.order_book
+                    )
+                    if not isinstance(replica, RemoteBook):
+                        raise RuntimeError("Market has no coordinator book replica")
+                    replica.validate(delta=replies[market.asset_id].book)
+                    replicas[market.asset_id] = replica
+            with timings.measure("preparation.market_worker.apply"):
+                for market in markets:
+                    if seeds is not None:
+                        market.order_book = replicas[market.asset_id]
+                    self._apply(market=market, reply=replies[market.asset_id], timings=timings)
+        except BaseException:
+            self.close(abort=True)
+            raise
         self._session_day = day
 
     def match(
@@ -415,6 +489,11 @@ class MarketExecutor:
         # Validate all ordering receipts before any instrument result is applied.
         # This is linear identity checking, not another priority sort.
         try:
+            with timings.measure("execution.market_worker.replica_validate"):
+                for market in markets:
+                    if not isinstance(market.order_book, RemoteBook):
+                        raise RuntimeError("Market has no coordinator book replica")
+                    market.order_book.validate(delta=replies[market.asset_id].book)
             with timings.measure("execution.market_worker.ordering_receipts"):
                 for identity, batch in batches.items():
                     receipt = replies[identity].ordering
@@ -450,7 +529,7 @@ class MarketExecutor:
             raise
         return replies
 
-    def _apply(self, *, market: Security, reply: MarketReply, tick: int) -> None:
+    def _apply(self, *, market: Security, reply: MarketReply, timings: PhaseTimings) -> None:
         if not isinstance(market.order_book, RemoteBook):
             raise RuntimeError("Market has no coordinator book replica")
         snapshot = market.child_ids.snapshot()
@@ -464,17 +543,19 @@ class MarketExecutor:
         # run-local IdGenerator and consequently in checkpoints.
         market.child_ids.advance_to(snapshot=reply.child_ids)
         reply.audit.apply(audit=market._audit)
-        market.order_book.publish(frame=reply.book, tick=tick, midprice=reply.midprice)
+        prefix = "preparation" if reply.book.phase == "prepare" else "execution"
+        with timings.measure(f"{prefix}.market_worker.replica_apply"):
+            market.order_book.publish(delta=reply.book, midprice=reply.midprice)
 
     def apply(
         self, *, market: Security, reply: MarketReply, tick: int, timings: PhaseTimings
     ) -> MatchResult:
         """Apply a validated barrier result in original coordinator order."""
-        if reply.match is None or reply.ordering is None:
-            raise ValueError("Missing sealed matching result or ordering receipt")
+        if reply.match is None or reply.ordering is None or reply.book.tick != tick:
+            raise ValueError("Missing sealed matching result or incorrect tick")
         with timings.measure("execution.market_worker.apply"):
             market.event_queue.record_ordering(receipt=reply.ordering)
-            self._apply(market=market, reply=reply, tick=tick)
+            self._apply(market=market, reply=reply, timings=timings)
             self._submitted[market.asset_id] = len(market._audit.submitted_orders)
         return reply.match
 

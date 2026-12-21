@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from loguru import logger
 
+from marketsim.market.execution.book_updates import RestingOrderChanges
 from marketsim.market.fourheap import constants
 from marketsim.market.fourheap.order_queue import OrderQueue
 from marketsim.market.price import Price
@@ -339,6 +340,22 @@ class FourHeap:
             return matched_orders
         else:
             raise ValueError(f"Invalid phase: {trading_phase}")
+
+    def start_resting_replication(self) -> None:
+        """Track live changes only for the two unmatched queues."""
+        self.buy_unmatched.start_resting_replication()
+        self.sell_unmatched.start_resting_replication()
+
+    def drain_resting_changes(self) -> RestingOrderChanges:
+        buys = self.buy_unmatched.drain_resting_changes()
+        sells = self.sell_unmatched.drain_resting_changes()
+        return RestingOrderChanges(
+            removed_ids=buys.removed_ids + sells.removed_ids,
+            upserts=buys.upserts + sells.upserts,
+        )
+
+    def resting_order_count(self) -> int:
+        return len(self.buy_unmatched.order_dict) + len(self.sell_unmatched.order_dict)
 
     def resting_orders(self, *, side: int | None = None) -> Iterator[Order]:
         """Trusted exchange-side traversal of live entries, not raw heap slots.

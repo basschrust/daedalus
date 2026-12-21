@@ -1,6 +1,7 @@
 """Worker-owned expiry, replacement, split lineage, and failure barriers."""
 
-from dataclasses import asdict
+import csv
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -12,10 +13,17 @@ from marketsim.market.execution.matching import (
     MatchResult,
     PythonMatchingBackend,
 )
+from marketsim.market.execution.remote_book import RemoteBook
 from marketsim.market.fourheap import Order
 from marketsim.market.fourheap.exchange_events import CancelOrder, ModifyOrder
 from marketsim.market.price import Price
-from marketsim.simulator.market_executor import MarketExecutor
+from marketsim.simulator.market_executor import (
+    MarketExecutor,
+    MarketReply,
+    MarketSeed,
+    MarketTask,
+    Operation,
+)
 from marketsim.simulator.simulator import Simulator
 from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.tick_phases import TickContext, TickController
@@ -150,9 +158,25 @@ def command_scenario(*, root: Path, workers: int, monkeypatch: pytest.MonkeyPatc
 def test_expiry_delayed_arrival_partial_fill_and_modify_match_every_tick(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("DAEDALUS_PROFILE_PHASES", "true")
     assert command_scenario(root=tmp_path / "serial", workers=1, monkeypatch=monkeypatch) == (
         command_scenario(root=tmp_path / "parallel", workers=2, monkeypatch=monkeypatch)
     )
+    assert not (tmp_path / "serial" / PhaseTimings.MARKET_IPC_FILENAME).exists()
+    with (tmp_path / "parallel" / PhaseTimings.MARKET_IPC_FILENAME).open(
+        newline="", encoding="utf-8"
+    ) as stream:
+        rows = {row["stage"]: row for row in csv.DictReader(stream)}
+    assert set(rows) == {"preparation", "execution"}
+    for row in rows.values():
+        assert int(row["barriers"]) == 4
+        assert int(row["requests"]) == int(row["responses"]) == 8
+        assert int(row["market_replies"]) == 8
+        assert int(row["request_bytes"]) > 0 and int(row["response_bytes"]) > 0
+        assert int(row["upsert_records"]) <= int(row["full_order_records"])
+    assert int(rows["execution"]["upsert_records"]) > 0
+    assert int(rows["execution"]["removed_ids"]) > 0
+    assert int(rows["preparation"]["unchanged_replies"]) > 0
 
 
 class FailingBackend(PythonMatchingBackend):
@@ -193,3 +217,61 @@ def test_worker_count_requires_positive_integer(
     monkeypatch.setenv("DAEDALUS_MARKET_WORKERS", value)
     with pytest.raises(ValueError, match="positive integer"):
         MarketExecutor.configured_workers()
+
+
+@pytest.mark.parametrize("operation", ["prepare", "match"])
+def test_invalid_replica_delta_rejects_whole_market_barrier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: Operation
+) -> None:
+    monkeypatch.setenv("DAEDALUS_MARKET_WORKERS", "2")
+    monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "1")
+    original = MarketExecutor._request
+
+    def corrupt(
+        executor: MarketExecutor,
+        *,
+        day: int,
+        tick: int,
+        operation: Operation,
+        tasks: dict[int, MarketTask],
+        timings: PhaseTimings,
+        seeds: dict[int, MarketSeed] | None = None,
+    ) -> dict[int, MarketReply]:
+        result = original(
+            executor,
+            day=day,
+            tick=tick,
+            operation=operation,
+            tasks=tasks,
+            timings=timings,
+            seeds=seeds,
+        )
+        if operation == bad_operation:
+            identity = max(result)
+            reply = result[identity]
+            result[identity] = replace(
+                reply, book=replace(reply.book, order_count=reply.book.order_count + 1)
+            )
+        return result
+
+    bad_operation = operation
+    monkeypatch.setattr(MarketExecutor, "_request", corrupt)
+    sim = scenario(root=tmp_path)
+    try:
+        sim.sod(day=0)
+        with pytest.raises(ValueError, match="count"):
+            sim.step()
+        assert sim._session_state == "failed"
+        assert sim._market_execution_executor is None
+        assert sim.current_time == 0
+        assert all(m._published_mark_clock != (0, 0) for m in sim.markets.values())
+        for market in sim.markets.values():
+            if operation == "prepare":
+                assert not isinstance(market.order_book, RemoteBook)
+            else:
+                assert isinstance(market.order_book, RemoteBook)
+                assert market.order_book._next_phase == "match"
+                assert not list(market.order_book.resting_orders())
+    finally:
+        sim._close_workers()
+        sim.repository.connection.close()

@@ -2,14 +2,51 @@ from __future__ import annotations
 
 import heapq
 import math
+from copy import copy
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
+from marketsim.market.execution.book_updates import RestingOrderChanges
 from marketsim.market.fourheap.order import MatchedOrder
 
 if TYPE_CHECKING:
     from marketsim.market.fourheap.order import Order
     from marketsim.market.price import Price
+
+
+class _RestingOrderJournal:
+    """Enabled only on worker-owned unmatched queues.
+
+    Track net mutations, not full order snapshots. Published membership
+    distinguishes a real deletion from an arrival filled in the same phase.
+    The insertion-ordered dirty map reproduces remove/reinsert ordering.
+    """
+
+    def __init__(self, *, orders: dict[int, Order]) -> None:
+        self._published: set[int] = set()
+        self._removed: dict[int, None] = {}
+        self._dirty: dict[int, None] = dict.fromkeys(orders)
+
+    def upsert(self, *, order_id: int) -> None:
+        self._dirty[order_id] = None
+
+    def remove(self, *, order_id: int) -> None:
+        self._dirty.pop(order_id, None)
+        if order_id in self._published:
+            self._published.remove(order_id)
+            self._removed[order_id] = None
+
+    def drain(self, *, orders: dict[int, Order]) -> RestingOrderChanges:
+        changes = RestingOrderChanges(
+            removed_ids=tuple(self._removed),
+            # Only changed live entries are copied. The resulting order values
+            # must not alias later book mutations, even for an in-process caller.
+            upserts=tuple(copy(orders[identity]) for identity in self._dirty),
+        )
+        self._published.update(self._dirty)
+        self._removed.clear()
+        self._dirty.clear()
+        return changes
 
 
 class OrderQueue:
@@ -21,6 +58,17 @@ class OrderQueue:
         self.heap = []
         self.order_dict = {}
         self.deleted_ids = set()
+        self._resting_journal: _RestingOrderJournal | None = None
+
+    def start_resting_replication(self) -> None:
+        if self.is_matched or self._resting_journal is not None:
+            raise RuntimeError("Resting replication requires an untracked unmatched queue")
+        self._resting_journal = _RestingOrderJournal(orders=self.order_dict)
+
+    def drain_resting_changes(self) -> RestingOrderChanges:
+        if self._resting_journal is None:
+            raise RuntimeError("Resting replication has not started")
+        return self._resting_journal.drain(orders=self.order_dict)
 
     def add_order(
         self,
@@ -56,6 +104,8 @@ class OrderQueue:
                 order.executed_mode = executed_mode
                 order.matched_with = matched_with
         self.size += order.quantity
+        if self._resting_journal is not None:
+            self._resting_journal.upsert(order_id=order_id)
 
     def peek(self) -> Price | float:
         # float is only because of +/- math.inf  Price type covers all finite values
@@ -103,6 +153,9 @@ class OrderQueue:
             return None
 
     def clear(self) -> None:
+        if self._resting_journal is not None:
+            for order_id in self.order_dict:
+                self._resting_journal.remove(order_id=order_id)
         self.heap = []
         self.order_dict = {}
         self.deleted_ids = set()
@@ -163,6 +216,8 @@ class OrderQueue:
 
             # Remove from order dict
             del self.order_dict[order_id]
+            if self._resting_journal is not None:
+                self._resting_journal.remove(order_id=order_id)
 
     def contains(self, order_id: int) -> bool:
         return order_id in self.order_dict
@@ -178,6 +233,8 @@ class OrderQueue:
                 order = self.order_dict[order_id]
                 self.size -= order.quantity
                 del self.order_dict[order.order_id]
+                if self._resting_journal is not None:
+                    self._resting_journal.remove(order_id=order_id)
 
                 # Make sure the new top of heap is not a removed order
                 try:
