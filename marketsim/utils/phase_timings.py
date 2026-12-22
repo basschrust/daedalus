@@ -78,6 +78,19 @@ class PhaseTimings:
         "removed_ids",
         "unchanged_replies",
     )
+    DECISION_IPC_FILENAME = "decision_ipc_timings.csv"
+    DECISION_IPC_COLUMNS = (
+        "day",
+        "transport",
+        "barriers",
+        "requests",
+        "public_payload_bytes",
+        "pipe_public_payload_bytes",
+        "shared_public_payload_bytes",
+        "avoided_pipe_public_payload_bytes",
+        "request_bytes",
+        "shared_capacity_peak_bytes",
+    )
     WORKER_FILENAME = "worker_timings.csv"
     WORKER_TICK_FILENAME = "worker_tick_timings.csv"
     WORKER_COLUMNS = (
@@ -136,6 +149,7 @@ class PhaseTimings:
         self._worker_stats: dict[int, tuple[int, tuple[tuple[int, str], ...], PhaseTimings]] = {}
         self._worker_ticks: list[dict[str, int | float]] = []
         self._market_traffic: dict[str, dict[str, int]] = {}
+        self._decision_traffic: dict[str, dict[str, int]] = {}
 
     def __getstate__(self) -> dict:
         state = vars(self).copy()
@@ -144,6 +158,7 @@ class PhaseTimings:
         state["_worker_stats"] = {}
         state["_worker_ticks"] = []
         state["_market_traffic"] = {}
+        state["_decision_traffic"] = {}
         return state
 
     def __setstate__(self, state: dict) -> None:
@@ -152,6 +167,7 @@ class PhaseTimings:
         self.__dict__.setdefault("_worker_stats", {})
         self.__dict__.setdefault("_worker_ticks", [])
         self.__dict__.setdefault("_market_traffic", {})
+        self.__dict__.setdefault("_decision_traffic", {})
 
     @classmethod
     def for_simulator(cls, simulator, *, refresh: bool = False) -> PhaseTimings:
@@ -172,6 +188,7 @@ class PhaseTimings:
         self._worker_stats = {}
         self._worker_ticks = []
         self._market_traffic = {}
+        self._decision_traffic = {}
 
     @contextmanager
     def reporting(self, prefix: str) -> Iterator[None]:
@@ -285,6 +302,47 @@ class PhaseTimings:
         ):
             counts[name] += value
 
+    def record_decision_traffic(
+        self,
+        *,
+        transport: str,
+        requests: int,
+        public_payload_bytes: int,
+        request_bytes: int,
+        shared_capacity_bytes: int,
+    ) -> None:
+        """Count actual pipe request bytes separately from public payload copies."""
+        if not self.enabled:
+            return
+        if self.day is None:
+            raise RuntimeError("Decision traffic requires a current day")
+        if transport not in ("pipe", "shared"):
+            raise ValueError("Unknown decision observation transport")
+        counts = self._decision_traffic.setdefault(
+            transport, dict.fromkeys(self.DECISION_IPC_COLUMNS[2:], 0)
+        )
+        repeated = public_payload_bytes * requests
+        shared = transport == "shared"
+        for name, value in (
+            ("barriers", 1),
+            ("requests", requests),
+            ("public_payload_bytes", public_payload_bytes),
+            ("pipe_public_payload_bytes", 0 if shared else repeated),
+            ("shared_public_payload_bytes", public_payload_bytes if shared else 0),
+            ("avoided_pipe_public_payload_bytes", repeated if shared else 0),
+            ("request_bytes", request_bytes),
+        ):
+            counts[name] += value
+        counts["shared_capacity_peak_bytes"] = max(
+            counts["shared_capacity_peak_bytes"], shared_capacity_bytes
+        )
+
+    def decision_traffic_rows(self) -> list[dict]:
+        return [
+            {"day": self.day, "transport": transport} | counts
+            for transport, counts in sorted(self._decision_traffic.items())
+        ]
+
     def market_traffic_rows(self) -> list[dict]:
         return [
             {"day": self.day, "stage": stage} | counts
@@ -366,6 +424,13 @@ class PhaseTimings:
             files.extend(
                 (
                     (
+                        self.DECISION_IPC_FILENAME,
+                        self.decision_traffic_rows(),
+                        self.DECISION_IPC_COLUMNS,
+                        ("transport",),
+                        None,
+                    ),
+                    (
                         self.MARKET_IPC_FILENAME,
                         self.market_traffic_rows(),
                         self.MARKET_IPC_COLUMNS,
@@ -430,7 +495,7 @@ class PhaseTimings:
                 int(row["day"]) == -1,
                 int(row["day"]),
                 *(
-                    str(row[field]) if field == "stage" else int(row[field])
+                    str(row[field]) if field in ("stage", "transport") else int(row[field])
                     for field in sort_fields
                 ),
             )

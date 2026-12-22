@@ -211,3 +211,47 @@ def test_market_traffic_aggregates_replaces_replayed_days_and_excludes_checkpoin
     profiler.flush(tmp_path)
     with path.open(newline="", encoding="utf-8") as file:
         assert [row["day"] for row in csv.DictReader(file)] == ["1"]
+
+
+def test_decision_traffic_counts_transport_and_replaces_replayed_days(tmp_path: Path) -> None:
+    profiler = PhaseTimings(enabled=True)
+    for day, transport in ((0, "pipe"), (1, "shared"), (0, "shared")):
+        profiler.begin_day(day)
+        with profiler.measure("decision"):
+            for size, capacity in ((100, 65536), (250, 131072)):
+                profiler.record_decision_traffic(
+                    transport=transport,
+                    requests=4,
+                    public_payload_bytes=size,
+                    request_bytes=4000,
+                    shared_capacity_bytes=capacity if transport == "shared" else 0,
+                )
+        profiler.flush(tmp_path)
+    path = tmp_path / profiler.DECISION_IPC_FILENAME
+    with path.open(newline="", encoding="utf-8") as file:
+        rows = list(csv.DictReader(file))
+    assert [(r["day"], r["transport"]) for r in rows] == [("0", "shared"), ("1", "shared")]
+    assert rows[0] == {
+        "day": "0",
+        "transport": "shared",
+        "barriers": "2",
+        "requests": "8",
+        "public_payload_bytes": "350",
+        "pipe_public_payload_bytes": "0",
+        "shared_public_payload_bytes": "350",
+        "avoided_pipe_public_payload_bytes": "1400",
+        "request_bytes": "8000",
+        "shared_capacity_peak_bytes": "131072",
+    }
+    restored = pickle.loads(pickle.dumps(profiler))
+    assert restored.decision_traffic_rows() == []
+    profiler.begin_day(0)
+    with profiler.measure("decision"):
+        pass
+    profiler.flush(tmp_path)
+    profiler.begin_day(-1)
+    with profiler.measure("finalization.base"):
+        pass
+    profiler.flush(tmp_path)
+    with path.open(newline="", encoding="utf-8") as file:
+        assert [row["day"] for row in csv.DictReader(file)] == ["1"]

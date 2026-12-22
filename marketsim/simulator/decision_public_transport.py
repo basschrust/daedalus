@@ -112,7 +112,7 @@ class PublicObservationTransport:
         retained = old[-delta.retained :] if delta.retained else ()
         return retained + delta.appended
 
-    def decode(self, *, payload: bytes, day: int, tick: int) -> dict[int, MarketView]:
+    def decode(self, *, payload: bytes | memoryview, day: int, tick: int) -> dict[int, MarketView]:
         self._check_clock(day=day, tick=tick)
         frame = pickle.loads(payload)
         if (

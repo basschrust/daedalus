@@ -428,6 +428,11 @@ class WorkerBenchmark:
             ],
             "checkpoint_after_day": days // 2 if self.cases[-1].resumed else None,
             "profile": True,
+            "public_observation_transport": self.environment.get(
+                "DAEDALUS_PUBLIC_OBSERVATION_TRANSPORT", "auto"
+            )
+            .strip()
+            .lower(),
             "reconcile_accounting": True,
         }
         manifest_path = self.output_dir / "benchmark_manifest.json"

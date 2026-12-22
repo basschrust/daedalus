@@ -276,6 +276,20 @@ detached strategy replicas and observation caches from authoritative state.
 Profile before enabling multiple workers in production. See
 [Stage 5.a agent execution backends](docs/stage5a_agent_backends.md).
 
+## Shared public observations (Stage 5.c)
+
+Spawned agent workers can receive the same immutable incremental public frame
+through a reusable, coordinator-owned shared-memory slot, instead of embedding
+the entire public payload in every request. Private participant observations,
+strategy state, and outboxes continue to use addressed pipes. Set
+`DAEDALUS_PUBLIC_OBSERVATION_TRANSPORT=auto` (default: shared for multiple
+effective subprocess workers; pipe for one), `shared`, or `pipe` (the Stage 5.b
+transport). Serial decisions do not need IPC. With phase profiling enabled,
+`decision_ipc_timings.csv` records public payload copies, actual pipe request
+bytes, and peak shared allocation by session. See
+[Stage 5.c shared public observations](docs/stage5c_shared_public_observations.md)
+for lifecycle, limitations and the frozen-input A/B acceptance procedure.
+
 ## Concurrent market matching (within a simulation)
 
 The default remains the sequential Python matching path. The market execution
