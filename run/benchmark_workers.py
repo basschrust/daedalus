@@ -188,6 +188,7 @@ class WorkerBenchmark:
             **self.environment,
             "DAEDALUS_AGENT_BACKEND": "auto",
             "DAEDALUS_AGENT_WORKERS": str(workers.agents),
+            "DAEDALUS_MARKET_BACKEND": "auto",
             "DAEDALUS_MARKET_WORKERS": str(workers.markets),
         }
         command = [sys.executable, "-m", "run.simulation_main", *args]

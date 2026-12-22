@@ -278,40 +278,48 @@ Profile before enabling multiple workers in production. See
 
 ## Concurrent market matching (within a simulation)
 
-The default remains the sequential Python matching path. Independently of the
-agent setting, choose a positive number of market workers in the local `.env`:
+The default remains the sequential Python matching path. The market execution
+backend and worker count are independent of the agent backend and worker count:
 
 ```dotenv
+DAEDALUS_AGENT_BACKEND=auto
 DAEDALUS_AGENT_WORKERS=4
+DAEDALUS_MARKET_BACKEND=auto
 DAEDALUS_MARKET_WORKERS=4
 DAEDALUS_PROFILE_PHASES=true
 ```
 
-On Windows PowerShell, the equivalent temporary setting is:
+On Windows PowerShell, the equivalent temporary market setting is:
 
 ```powershell
+$env:DAEDALUS_MARKET_BACKEND = "auto"
 $env:DAEDALUS_MARKET_WORKERS = "4"
 python -m run.simulation_main --dataset wig20
 ```
 
-With more than one tradable market, persistent spawned processes own distinct
-market books, run expiry before observations, then order and match sealed
-batches after decisions. Only the closed tick's unordered arrivals and its
-logical priority seed are transferred; future instructions remain in the
-coordinator's EventQueue. The worker sends only net resting-order additions,
-updates and removals, plus exact quotes and its incremental audit; the master
-maintains a persistent read-only replica in the original book traversal order.
-The coordinator validates every market delta before applying results in the
-original market traversal order, publishes all traded prices and dependent
-marks, then settles and values portfolios. Non-tradable indices remain in the coordinator. Worker
-counts do not enter economic identity, order priority or RNG generation.
+| Market execution backend | Behaviour |
+| --- | --- |
+| `auto` (default) | One effective worker: in-process; more than one: spawned process pool |
+| `serial` | Always in-process; positive configured worker count is validated but ignored |
+| `process` | Always spawned for nonempty tradable rosters, including one worker |
 
-Set `DAEDALUS_MARKET_WORKERS=1` for the original sequential path. The market
-pool, decision pool and ensemble pool are separate; consider the combined
-CPU and memory budget. Profiling also writes `market_ipc_timings.csv` with
-daily request/response payload volumes and full-equivalent versus incremental
-resting-order counts. Profile before expecting a speedup. See
-[the market concurrency design](docs/parallel_market_execution.md).
+Process workers are capped by the number of active tradable markets at pool
+creation and persist across sessions. Non-tradable indices retain their local
+instrument lifecycle. Expiry finishes before observations; decisions finish
+before the global seal; matching finishes before the coordinator publishes
+traded prices and dependent marks, settles and values portfolios. Only the
+closed tick's unordered arrivals and its logical priority seed are transferred;
+future instructions remain in the coordinator's EventQueue. Workers send net
+resting-order changes, exact quotes and incremental audit receipts to the
+coordinator's read-only book replicas. Worker counts do not enter economic
+identity, order priority or RNG generation.
+
+The market pool, agent decision pool and ensemble pool remain separate. The
+existing single-market `MatchingBackend` is a distinct interface from the
+execution scheduler; both execution backends continue to use
+`PythonMatchingBackend`. See [Stage 5.b market execution backends](docs/stage5b_market_backends.md)
+for configuration, barriers, the Rust integration boundary and acceptance.
+Profiling still writes `market_ipc_timings.csv`; profile before expecting a speedup.
 
 ## Stage 4.g worker-scaling acceptance
 

@@ -6,7 +6,6 @@ Each worker owns the matching book and child allocator for its session shard.
 
 from __future__ import annotations
 
-import os
 import traceback
 from dataclasses import dataclass
 from decimal import Context, Decimal, getcontext, localcontext
@@ -23,9 +22,10 @@ from marketsim.market.execution.matching import MatchingBackend, MatchResult, Se
 from marketsim.market.execution.remote_book import RemoteBook
 from marketsim.market.fourheap.event_queue import QueueOrdering
 from marketsim.market.fourheap.exchange_events import COMMAND_TYPES
+from marketsim.market.fourheap.order import MatchedOrder
 from marketsim.utils.distributed_ids import MarketChildIds
 from marketsim.utils.phase_timings import PhaseTimings
-from marketsim.utils.tick_phases import TickContext
+from marketsim.utils.tick_phases import TickContext, TickController, TickPhase
 
 if TYPE_CHECKING:
     from marketsim.market.instruments.security import Security
@@ -230,14 +230,12 @@ class MarketWorker:
             connection.close()
 
 
-class MarketExecutor:
+class ProcessMarketExecutionBackend:
     """Stable process pool; membership refreshed only at session boundaries."""
 
-    ENV_VAR = "DAEDALUS_MARKET_WORKERS"
-
     def __init__(self, *, workers: int) -> None:
-        if workers < 2:
-            raise ValueError("A market process executor requires at least two workers")
+        if type(workers) is not int or workers < 1:
+            raise ValueError("DAEDALUS_MARKET_WORKERS must be a positive integer")
         self.workers = workers
         self._context = get_context("spawn")
         self._processes: list[BaseProcess] = []
@@ -246,16 +244,6 @@ class MarketExecutor:
         self._submitted: dict[int, int] = {}
         self._session_day: int | None = None
         self._closed = False
-
-    @staticmethod
-    def configured_workers() -> int:
-        try:
-            workers = int(os.environ.get(MarketExecutor.ENV_VAR, "1"))
-        except ValueError as exc:
-            raise ValueError("DAEDALUS_MARKET_WORKERS must be a positive integer") from exc
-        if workers < 1:
-            raise ValueError("DAEDALUS_MARKET_WORKERS must be a positive integer")
-        return workers
 
     @property
     def worker_pids(self) -> tuple[int, ...]:
@@ -408,7 +396,26 @@ class MarketExecutor:
     def prepare(
         self, *, markets: list[Security], day: int, tick: int, timings: PhaseTimings
     ) -> None:
-        """Finish all expiries before capturing any observation."""
+        """Finish all expiries, keeping non-tradable instruments local."""
+        if self._closed:
+            raise RuntimeError("Market executor is closed")
+        tradable = [market for market in markets if market.is_tradable]
+        try:
+            if tradable:
+                self._prepare_tradable(markets=tradable, day=day, tick=tick, timings=timings)
+            elif self._processes:
+                raise RuntimeError("Market worker roster is empty; close the pool first")
+            for market in markets:
+                if not market.is_tradable:
+                    market.prepare_tick(current_time=tick)
+        except BaseException:
+            self.close(abort=True)
+            raise
+
+    def _prepare_tradable(
+        self, *, markets: list[Security], day: int, tick: int, timings: PhaseTimings
+    ) -> None:
+        """Finish all remote expiries before capturing any observation."""
         by_id = {market.asset_id: market for market in markets}
         for market in markets:
             market.prepare_tick(current_time=tick, expire_orders=False)
@@ -462,7 +469,7 @@ class MarketExecutor:
             raise
         self._session_day = day
 
-    def match(
+    def _match(
         self,
         *,
         markets: list[Security],
@@ -547,7 +554,7 @@ class MarketExecutor:
         with timings.measure(f"{prefix}.market_worker.replica_apply"):
             market.order_book.publish(delta=reply.book, midprice=reply.midprice)
 
-    def apply(
+    def _apply_matching(
         self, *, market: Security, reply: MarketReply, tick: int, timings: PhaseTimings
     ) -> MatchResult:
         """Apply a validated barrier result in original coordinator order."""
@@ -558,6 +565,67 @@ class MarketExecutor:
             self._apply(market=market, reply=reply, timings=timings)
             self._submitted[market.asset_id] = len(market._audit.submitted_orders)
         return reply.match
+
+    def execute_markets(
+        self,
+        *,
+        markets: list[Security],
+        controller: TickController,
+        timings: PhaseTimings,
+        lob_plot_interval: int | None,
+    ) -> dict[int, list[MatchedOrder]]:
+        """Run the entire matching barrier, then attach results in venue order."""
+        if self._closed:
+            raise RuntimeError("Market executor is closed")
+        day, tick = controller.day, controller.tick
+        tradable = [market for market in markets if market.is_tradable]
+        matched: dict[int, list[MatchedOrder]] = {}
+        try:
+            replies: dict[int, MarketReply] = {}
+            if tradable:
+                sealed_batches: dict[int, SealedMarketBatch] = {}
+                for market in tradable:
+                    with controller.execution_input(asset_id=market.asset_id):
+                        if (
+                            lob_plot_interval is not None
+                            and tick > 0
+                            and tick % lob_plot_interval == 0
+                        ):
+                            with timings.measure("execution.lob_plot"):
+                                market.plot_lob(tick)
+                        sealed_batches[market.asset_id] = market.prepare_sealed_matching_batch(
+                            current_time=tick, timings=timings
+                        )
+                replies = self._match(
+                    markets=tradable,
+                    batches=sealed_batches,
+                    day=day,
+                    tick=tick,
+                    timings=timings,
+                )
+            elif self._processes:
+                raise RuntimeError("Market worker roster is empty; close the pool first")
+            for market in markets:
+                with controller.phase(TickPhase.EXECUTION, asset_id=market.asset_id):
+                    with timings.measure("execution.market_step"):
+                        if market.is_tradable:
+                            result = self._apply_matching(
+                                market=market,
+                                reply=replies[market.asset_id],
+                                tick=tick,
+                                timings=timings,
+                            )
+                            matched[market.asset_id] = market.apply_matching_result(
+                                result=result, current_time=tick, timings=timings
+                            )
+                        else:
+                            matched[market.asset_id] = market.step(
+                                current_time=tick, timings=timings
+                            )
+            return matched
+        except BaseException:
+            self.close(abort=True)
+            raise
 
     def close(self, *, abort: bool = False) -> None:
         if self._closed:

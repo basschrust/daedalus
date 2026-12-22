@@ -15,6 +15,8 @@ from marketsim.simulator.decision_backend import SerialDecisionBackend
 from marketsim.simulator.decision_executor import ProcessDecisionBackend
 from marketsim.simulator.decision_replica import DecisionReplica
 from marketsim.simulator.decision_workload import DecisionWorkloadPlanner, DecisionWorkloadSchedule
+from marketsim.simulator.market_backend import SerialMarketExecutionBackend
+from marketsim.simulator.market_executor import ProcessMarketExecutionBackend
 from marketsim.simulator.simulator import Simulator
 
 
@@ -214,12 +216,17 @@ def experiment(
     backend: str = "auto",
     force_rebalance: bool = False,
     market_workers: int = 1,
+    market_backend: str = "auto",
     resume_market_workers: int | None = None,
 ) -> tuple:
     monkeypatch.setenv("DAEDALUS_AGENT_BACKEND", backend)
     monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", str(workers))
     spawned = backend == "process" or (backend == "auto" and workers > 1)
+    monkeypatch.setenv("DAEDALUS_MARKET_BACKEND", market_backend)
     monkeypatch.setenv("DAEDALUS_MARKET_WORKERS", str(market_workers))
+    market_spawned = market_backend == "process" or (
+        market_backend == "auto" and market_workers > 1
+    )
     monkeypatch.setenv("DAEDALUS_PROFILE_PHASES", str(profile).lower())
     sim = mixed_simulator(output_dir=root)
     try:
@@ -241,8 +248,12 @@ def experiment(
             sim.sod(day=day)
             for tick in range(10):
                 sim.step()
-                if market_workers > 1 and tick == 0:
+                if tick == 0 and not market_spawned:
+                    assert isinstance(sim._market_execution_executor, SerialMarketExecutionBackend)
+                    assert sim._market_execution_executor.worker_pids == ()
+                if market_spawned and tick == 0:
                     current_market = sim._market_execution_executor
+                    assert isinstance(current_market, ProcessMarketExecutionBackend)
                     if day == 0 or resume_market_workers is not None:
                         market_executor = current_market
                         market_pids = current_market.worker_pids
@@ -312,7 +323,7 @@ def experiment(
                 assert state["simulator"]._agent_decision_executor is None
                 assert sim._agent_decision_executor is executor
                 assert executor.worker_pids == pids
-            if day == 0 and market_workers > 1:
+            if day == 0 and market_spawned:
                 checkpoint = cloudpickle.loads(_serialize_state(sim, next_day=1))
                 assert checkpoint["simulator"]._market_execution_executor is None
                 assert sim._market_execution_executor is market_executor
@@ -326,7 +337,7 @@ def experiment(
                     assert next_day == 1
                     assert sim._market_execution_executor is None
             if day == 1:
-                if market_workers > 1:
+                if market_spawned:
                     assert sim._market_execution_executor is None
                     assert market_executor.worker_pids == ()
                 assert sim._agent_decision_executor is None
@@ -492,6 +503,27 @@ def test_spawn_market_workers_match_sequential(
         profile=False,
     )
     assert restored == sequential
+
+
+def test_explicit_market_backends_match_all_builtin_strategies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RECONCILE_ACCOUNTING", "true")
+    serial = experiment(
+        root=tmp_path / "serial_markets",
+        workers=1,
+        market_workers=4,
+        market_backend="serial",
+        monkeypatch=monkeypatch,
+    )
+    spawned = experiment(
+        root=tmp_path / "process_markets",
+        workers=1,
+        market_workers=1,
+        market_backend="process",
+        monkeypatch=monkeypatch,
+    )
+    assert spawned == serial
 
 
 def test_failed_sod_closes_idle_workers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

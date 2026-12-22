@@ -78,9 +78,12 @@ def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
         market_workers: int = 1,
         backend: str = "auto",
         resume_backend: str = "auto",
+        market_backend: str = "auto",
+        resume_market_backend: str = "auto",
     ) -> tuple[Path, tuple]:
         monkeypatch.setenv("DAEDALUS_AGENT_BACKEND", backend)
         monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", str(workers))
+        monkeypatch.setenv("DAEDALUS_MARKET_BACKEND", market_backend)
         monkeypatch.setenv("DAEDALUS_MARKET_WORKERS", str(market_workers))
         directory = tmp_path / name
         directory.mkdir()
@@ -126,6 +129,7 @@ def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
             assert getattr(sim, "_market_execution_executor", None) is None
             monkeypatch.setenv("DAEDALUS_AGENT_BACKEND", resume_backend)
             monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "2")
+            monkeypatch.setenv("DAEDALUS_MARKET_BACKEND", resume_market_backend)
             monkeypatch.setenv("DAEDALUS_MARKET_WORKERS", "1")
             assert resume_run(run_dir=directory)
         else:
@@ -151,6 +155,8 @@ def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
             market_workers=2,
             backend="process",
             resume_backend="serial",
+            market_backend="process",
+            resume_market_backend="serial",
         )
         inverse_replay, inputs_inverse = run(
             "inverse_replay",
@@ -159,6 +165,8 @@ def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
             workers=1,
             backend="serial",
             resume_backend="process",
+            market_backend="serial",
+            resume_market_backend="process",
         )
         # Positive control: an ordinary active agent is enough to demonstrate
         # that the validation workflow is sensitive to real order flow.

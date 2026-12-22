@@ -51,7 +51,11 @@ from marketsim.settlement.engine import SettlementEngine
 from marketsim.settlement.execution import SettlementBatch
 from marketsim.settlement.reconciliation import AccountingReconciliation, AccountingReports
 from marketsim.simulator.decision_backend import AgentDecisionBackend, AgentDecisionBackendFactory
-from marketsim.simulator.market_executor import MarketExecutor
+from marketsim.simulator.market_backend import (
+    MarketExecutionBackend,
+    MarketExecutionBackendFactory,
+    SerialMarketExecutionBackend,
+)
 from marketsim.utils.distributed_ids import (
     agent_group_keys,
     plan_from_scenario,
@@ -126,6 +130,7 @@ class Simulator:
         self.markets = {}  # [] # each market serves single security, keys are asset_ids
         self._session_state = "not_started"
         self._agent_decision_executor: AgentDecisionBackend | None = None
+        self._market_execution_executor: MarketExecutionBackend | None = None
         self._market_views: dict[int, MarketView] = {}
         self._gateway_final_reports: dict[int, ParticipantReports] = {}
         self.market_map = {}  # { yaml_id: asset_id }
@@ -861,7 +866,7 @@ class Simulator:
             self._agent_decision_executor = None
 
     def _close_market_execution(self) -> None:
-        executor = getattr(self, "_market_execution_executor", None)
+        executor: MarketExecutionBackend | None = getattr(self, "_market_execution_executor", None)
         if executor is not None:
             executor.close()
             self._market_execution_executor = None
@@ -872,19 +877,19 @@ class Simulator:
         finally:
             self._close_market_execution()
 
-    def _market_executor(self, *, markets: list[Security]) -> MarketExecutor | None:
-        """Only managed trading sessions may transfer their book ownership."""
+    def _market_executor(self, *, markets: list[Security]) -> MarketExecutionBackend:
+        """Select a run-local backend for managed, nonempty tradable rosters."""
         if getattr(self, "_session_state", None) != "ready":
-            return None
-        executor = getattr(self, "_market_execution_executor", None)
+            # Standalone/unmanaged fixtures cannot transfer book ownership.
+            return SerialMarketExecutionBackend()
+        executor: MarketExecutionBackend | None = getattr(self, "_market_execution_executor", None)
         if not markets:
             self._close_market_execution()
-            return None
+            # There are no matching jobs to dispatch, but local non-tradable
+            # instrument lifecycle still runs under the same phase contract.
+            return SerialMarketExecutionBackend()
         if executor is None:
-            workers = min(MarketExecutor.configured_workers(), len(markets))
-            if workers <= 1:
-                return None
-            executor = MarketExecutor(workers=workers)
+            executor = MarketExecutionBackendFactory.create(tradable_count=len(markets))
             self._market_execution_executor = executor
         return executor
 
@@ -998,13 +1003,10 @@ class Simulator:
             with timings.measure("preparation"), controller.phase(TickPhase.PREPARATION):
                 with logical_tick(day=self.day, tick=tick):
                     with timings.measure("preparation.venue_state"):
-                        if market_executor is not None:
-                            market_executor.prepare(
-                                markets=tradable, day=self.day, tick=tick, timings=timings
-                            )
+                        market_executor.prepare(
+                            markets=active_markets, day=self.day, tick=tick, timings=timings
+                        )
                         for market in active_markets:
-                            if market_executor is None or not market.is_tradable:
-                                market.prepare_tick(current_time=tick)
                             StrategyInputsPublisher.prepare_market_sentiment(
                                 market=market,
                                 participants=tuple(self.agents[i] for i in market.agents),
@@ -1042,51 +1044,17 @@ class Simulator:
             # Match every sealed venue before publishing any tick-t prices.
             # Worker completion order must never become information order.
             batches: dict[int, SettlementBatch] = {}
-            matched = {}
             with timings.measure("execution"):
-                replies = {}
-                if market_executor is not None:
-                    sealed_batches = {}
-                    for market in tradable:
-                        with controller.execution_input(asset_id=market.asset_id):
-                            if tick > 0 and tick % self.lob_plot_interval == 0:
-                                with timings.measure("execution.lob_plot"):
-                                    market.plot_lob(tick)
-                            sealed_batches[market.asset_id] = market.prepare_sealed_matching_batch(
-                                current_time=tick, timings=timings
-                            )
-                    replies = market_executor.match(
-                        markets=tradable,
-                        batches=sealed_batches,
-                        day=self.day,
-                        tick=tick,
-                        timings=timings,
+                matched = market_executor.execute_markets(
+                    markets=active_markets,
+                    controller=controller,
+                    timings=timings,
+                    lob_plot_interval=self.lob_plot_interval if active_markets else None,
+                )
+                if tuple(matched) != tuple(market.asset_id for market in active_markets):
+                    raise ValueError(
+                        "Market execution backend returned an incomplete or unordered batch"
                     )
-                for market in active_markets:
-                    with controller.phase(TickPhase.EXECUTION, asset_id=market.asset_id):
-                        if market_executor is not None and market.is_tradable:
-                            with timings.measure("execution.market_step"):
-                                result = market_executor.apply(
-                                    market=market,
-                                    reply=replies[market.asset_id],
-                                    tick=tick,
-                                    timings=timings,
-                                )
-                                matched[market.asset_id] = market.apply_matching_result(
-                                    result=result, current_time=tick, timings=timings
-                                )
-                        else:
-                            if (
-                                tick > 0
-                                and tick % self.lob_plot_interval == 0
-                                and market.is_tradable
-                            ):
-                                with timings.measure("execution.lob_plot"):
-                                    market.plot_lob(tick)
-                            with timings.measure("execution.market_step"):
-                                matched[market.asset_id] = market.step(
-                                    current_time=tick, timings=timings
-                                )
 
                 with controller.phase(TickPhase.PUBLICATION):
                     # Traded prices first, in the original canonical venue order.
