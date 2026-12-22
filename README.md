@@ -254,18 +254,27 @@ $env:DAEDALUS_AGENT_WORKERS = "4"
 python -m run.simulation_main --dataset wig20
 ```
 
-Or set `DAEDALUS_AGENT_WORKERS=4` in the local `.env`. Set it back to `1`
-for sequential decisions. Observations, order routing and accounting remain
-coordinator-owned; every decision completes before routing begins. Matching
-can independently be assigned to market workers (see below).
-The existing ensemble `--workers` option continues to control independent
-simulation processes, not the in-simulation decision pool.
+Or set `DAEDALUS_AGENT_WORKERS=4` in the local `.env`. The stage 5.a
+`DAEDALUS_AGENT_BACKEND` setting optionally selects the implementation:
 
-With more than one agent worker, CPU-bound decisions use independent spawned
-processes that remain alive across trading sessions. Each session refreshes
+| Backend | Behaviour |
+| --- | --- |
+| `auto` (default) | One effective worker: in-process; more than one: spawned process pool |
+| `serial` | Always in-process, even when the configured worker count exceeds one |
+| `process` | Always spawned; a count of one starts one subprocess for nonempty batches |
+
+Worker counts must be positive integers and process workers are capped by the
+number of registered actors. The backend is selected once per run/restore.
+Observations, order routing and accounting remain coordinator-owned; every
+decision completes before routing begins. Matching can independently be
+assigned to market workers (see below). The existing ensemble `--workers`
+option continues to control independent simulation processes, not the
+in-simulation decision pool.
+
+Spawned processes remain alive across trading sessions. Each session refreshes
 detached strategy replicas and observation caches from authoritative state.
 Profile before enabling multiple workers in production. See
-[the decision concurrency design](docs/parallel_agent_decisions.md).
+[Stage 5.a agent execution backends](docs/stage5a_agent_backends.md).
 
 ## Concurrent market matching (within a simulation)
 

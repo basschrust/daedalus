@@ -186,6 +186,7 @@ class WorkerBenchmark:
     ) -> float:
         environment = {
             **self.environment,
+            "DAEDALUS_AGENT_BACKEND": "auto",
             "DAEDALUS_AGENT_WORKERS": str(workers.agents),
             "DAEDALUS_MARKET_WORKERS": str(workers.markets),
         }

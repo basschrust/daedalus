@@ -50,7 +50,7 @@ from marketsim.risk.eod_greeks import write_eod_greeks
 from marketsim.settlement.engine import SettlementEngine
 from marketsim.settlement.execution import SettlementBatch
 from marketsim.settlement.reconciliation import AccountingReconciliation, AccountingReports
-from marketsim.simulator.decision_executor import AgentDecisionExecutor
+from marketsim.simulator.decision_backend import AgentDecisionBackend, AgentDecisionBackendFactory
 from marketsim.simulator.market_executor import MarketExecutor
 from marketsim.utils.distributed_ids import (
     agent_group_keys,
@@ -125,6 +125,7 @@ class Simulator:
         self.current_time = 0  # TODO: needed in Market, here probably not?
         self.markets = {}  # [] # each market serves single security, keys are asset_ids
         self._session_state = "not_started"
+        self._agent_decision_executor: AgentDecisionBackend | None = None
         self._market_views: dict[int, MarketView] = {}
         self._gateway_final_reports: dict[int, ParticipantReports] = {}
         self.market_map = {}  # { yaml_id: asset_id }
@@ -854,7 +855,7 @@ class Simulator:
         return MappingProxyType(getattr(self, "_market_views", {}))
 
     def _close_agent_decisions(self) -> None:
-        executor = getattr(self, "_agent_decision_executor", None)
+        executor: AgentDecisionBackend | None = getattr(self, "_agent_decision_executor", None)
         if executor is not None:
             executor.close()
             self._agent_decision_executor = None
@@ -896,10 +897,9 @@ class Simulator:
         public_views: Mapping[int, MarketView],
     ) -> None:
         # Coordinator alone captures all observations and owns the venue registry.
-        executor = getattr(self, "_agent_decision_executor", None)
+        executor: AgentDecisionBackend | None = getattr(self, "_agent_decision_executor", None)
         if executor is None:
-            workers = AgentDecisionExecutor.configured_workers()
-            executor = AgentDecisionExecutor(workers=min(workers, max(1, len(self.agents))))
+            executor = AgentDecisionBackendFactory.create(participant_count=len(self.agents))
             self._agent_decision_executor = executor
         jobs: list[tuple[Context, PreparedDecision]] = []
         getcontext()  # Initialize the caller's Decimal context before copying it.
@@ -924,6 +924,8 @@ class Simulator:
                     )
                     jobs.append((copy_context(), decision))
             outboxes = executor.decide(jobs=jobs, timings=timings)
+            if len(outboxes) != len(jobs):
+                raise ValueError("Decision backend returned an incomplete or oversized batch")
         except BaseException:
             for _, decision in jobs:
                 decision.gateway._close()

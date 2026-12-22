@@ -256,12 +256,12 @@ class DecisionWorker:
             connection.close()
 
 
-class AgentDecisionExecutor:
-    ENV_VAR = "DAEDALUS_AGENT_WORKERS"
+class ProcessDecisionBackend:
+    """Persistent spawned decision workers; deliberately no serial fallback."""
 
     def __init__(self, *, workers: int) -> None:
         if type(workers) is not int or workers < 1:
-            raise ValueError(f"{self.ENV_VAR} must be a positive integer")
+            raise ValueError("DAEDALUS_AGENT_WORKERS must be a positive integer")
         self.workers = workers
         # Always exercise Windows-compatible spawn, even on Linux.
         self._context = get_context("spawn")
@@ -273,23 +273,6 @@ class AgentDecisionExecutor:
         self._session_day: int | None = None
         self._public_transport = PublicObservationTransport()
         self._private_transports: dict[int, PrivateObservationTransport] = {}
-
-    @staticmethod
-    def configured_workers() -> int:
-        try:
-            workers = int(os.environ.get(AgentDecisionExecutor.ENV_VAR, "1"))
-        except ValueError as exc:
-            raise ValueError("DAEDALUS_AGENT_WORKERS must be a positive integer") from exc
-        if workers < 1:
-            raise ValueError("DAEDALUS_AGENT_WORKERS must be a positive integer")
-        return workers
-
-    @staticmethod
-    def _execute(
-        *, decision: PreparedDecision, timings: PhaseTimings | None = None
-    ) -> tuple[Instruction, ...]:
-        with localcontext():
-            return decision.run_strategy(timings=timings)
 
     @property
     def worker_pids(self) -> tuple[int, ...]:
@@ -322,14 +305,11 @@ class AgentDecisionExecutor:
     ) -> list[tuple[Instruction, ...]]:
         if self._closed:
             raise RuntimeError("Decision executor is closed")
-        if self._processes and len(jobs) <= 1:
-            self.close(abort=True)
-            raise ValueError("Decision membership changed within a run")
-        if self.workers == 1 or len(jobs) <= 1:
-            return [
-                context.run(self._execute, decision=decision, timings=timings)
-                for context, decision in jobs
-            ]
+        if not jobs:
+            if self._processes:
+                self.close(abort=True)
+                raise ValueError("Decision membership changed within a run")
+            return []
         decisions = [decision for _, decision in jobs]
         by_id = {decision.gateway.agent_id: decision for decision in decisions}
         day, tick = decisions[0].gateway.day, decisions[0].gateway.tick

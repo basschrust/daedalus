@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 from copy import deepcopy
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -67,7 +68,18 @@ def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
 
     monkeypatch.setenv("DAEDALUS_CHECKPOINT_EVERY", "1")
 
-    def run(name, *, added=None, pause=False, perturbation=0, workers=1, market_workers=1):
+    def run(
+        name: str,
+        *,
+        added: dict | None = None,
+        pause: bool = False,
+        perturbation: int = 0,
+        workers: int = 1,
+        market_workers: int = 1,
+        backend: str = "auto",
+        resume_backend: str = "auto",
+    ) -> tuple[Path, tuple]:
+        monkeypatch.setenv("DAEDALUS_AGENT_BACKEND", backend)
         monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", str(workers))
         monkeypatch.setenv("DAEDALUS_MARKET_WORKERS", str(market_workers))
         directory = tmp_path / name
@@ -111,7 +123,8 @@ def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
             random.seed(999)
             np.random.seed(888)
             assert sim._agent_decision_executor is None
-            assert sim._market_execution_executor is None
+            assert getattr(sim, "_market_execution_executor", None) is None
+            monkeypatch.setenv("DAEDALUS_AGENT_BACKEND", resume_backend)
             monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "2")
             monkeypatch.setenv("DAEDALUS_MARKET_WORKERS", "1")
             assert resume_run(run_dir=directory)
@@ -131,7 +144,21 @@ def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
             market_workers=2,
         )
         replay, inputs_replay = run(
-            "replay", pause=True, perturbation=37, workers=3, market_workers=2
+            "replay",
+            pause=True,
+            perturbation=37,
+            workers=3,
+            market_workers=2,
+            backend="process",
+            resume_backend="serial",
+        )
+        inverse_replay, inputs_inverse = run(
+            "inverse_replay",
+            pause=True,
+            perturbation=37,
+            workers=1,
+            backend="serial",
+            resume_backend="process",
         )
         # Positive control: an ordinary active agent is enough to demonstrate
         # that the validation workflow is sensitive to real order flow.
@@ -143,12 +170,13 @@ def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
             "config": {**noise["config"], "min_noise_agents_per_stock": 1},
         }
         active, inputs_c = run("active", added=active_group, perturbation=51, market_workers=2)
-        assert inputs_a == inputs_b == inputs_replay == inputs_c
+        assert inputs_a == inputs_b == inputs_replay == inputs_inverse == inputs_c
         control, intervention = validate_counterfactual(baseline, passive, active)
         assert control.passed and control.matches == (True, True, True)
         assert control.added_agents == 1 and control.added_orders == 0
         assert control.baseline_hashes[1].rows > 0
         assert compare_runs(baseline, replay, mode="replay").passed
+        assert compare_runs(baseline, inverse_replay, mode="replay").passed
         assert intervention.added_orders > 0 and not intervention.matches[2]
         assert intervention.status in {
             "EXECUTION_OR_PRICE_EFFECT_OBSERVED",

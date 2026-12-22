@@ -66,6 +66,7 @@ def test_worker_matrix_real_commands_and_checkpoint(
     source = source_snapshot(tmp_path / "source")
     source_bytes = (source / "market_structure.yaml").read_bytes()
     target = tmp_path / "matrix"
+    monkeypatch.setenv("DAEDALUS_AGENT_BACKEND", "serial")
     monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "999")
     monkeypatch.setenv("DAEDALUS_MARKET_WORKERS", "999")
     monkeypatch.setenv("DAEDALUS_PROFILE_PHASES", "false")
