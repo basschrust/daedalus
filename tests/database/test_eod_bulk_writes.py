@@ -1,6 +1,7 @@
 """DuckDB EoD bulk writes preserve legacy replace/append and failure semantics."""
 
 from pathlib import Path
+from unittest.mock import Mock
 
 import duckdb
 import pytest
@@ -42,20 +43,43 @@ def test_greek_replace_is_key_local_and_idempotent(
         repo.connection.close()
 
 
-def test_bulk_replace_rolls_back_on_insert_error(tmp_path: Path) -> None:
+@pytest.mark.parametrize("cleanup_uses_sql", [False, True])
+def test_bulk_replace_rolls_back_on_insert_error(tmp_path: Path, cleanup_uses_sql: bool) -> None:
     with duckdb.connect(str(tmp_path / "test.duckdb")) as connection:
         connection.execute("CREATE TABLE sample (id BIGINT PRIMARY KEY, amount INTEGER)")
         connection.execute("INSERT INTO sample VALUES (9007199254740993, 7)")
-        with pytest.raises(duckdb.ConversionException):
-            with DuckDBBatch.transaction(connection=connection):
+        bulk_connection = connection
+        if cleanup_uses_sql:
+            # Some DuckDB builds fail unregister() inside an aborted transaction.
+            # Exercise that behavior on every platform using an actual DuckDB
+            # catalog statement, rather than fabricating a conversion error.
+            bulk_connection = Mock(wraps=connection)
+            bulk_connection.unregister.side_effect = lambda name: connection.execute(
+                f'DROP VIEW "{name}"'
+            )
+        with pytest.raises(duckdb.ConversionException, match="invalid") as exc:
+            with DuckDBBatch.transaction(connection=bulk_connection):
                 DuckDBBatch.insert_rows(
-                    connection=connection,
+                    connection=bulk_connection,
                     table="sample",
                     columns=("id", "amount"),
                     rows=[(9007199254740993, "invalid")],
                     replace_keys=("id",),
                 )
+        if cleanup_uses_sql:
+            assert any("unregister" in note for note in exc.value.__notes__)
         assert connection.execute("SELECT * FROM sample").fetchall() == [(9007199254740993, 7)]
+        assert "_eod_bulk_rows" not in {r[0] for r in connection.execute("SHOW TABLES").fetchall()}
+        # The rollback must also leave the connection and staging name reusable.
+        with DuckDBBatch.transaction(connection=connection):
+            DuckDBBatch.insert_rows(
+                connection=connection,
+                table="sample",
+                columns=("id", "amount"),
+                rows=[(9007199254740993, 8)],
+                replace_keys=("id",),
+            )
+        assert connection.execute("SELECT * FROM sample").fetchall() == [(9007199254740993, 8)]
         assert "_eod_bulk_rows" not in {r[0] for r in connection.execute("SHOW TABLES").fetchall()}
 
 

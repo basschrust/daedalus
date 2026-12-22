@@ -63,5 +63,16 @@ class DuckDBBatch:
                     f'DELETE FROM "{table}" AS t USING {name} AS b WHERE {predicate}'
                 )
             connection.execute(f'INSERT INTO "{table}" ({fields}) SELECT {fields} FROM {name}')
-        finally:
+        except BaseException as error:
+            # After a failed INSERT/DELETE, some DuckDB builds reject catalog
+            # operations (including unregister) until the caller rolls back.
+            # Attempt cleanup, but preserve the original database error. The
+            # caller's rollback also removes a transactional registration.
+            try:
+                connection.unregister(name)
+            except Exception as cleanup_error:
+                error.add_note(f"DuckDB unregister failed: {cleanup_error}")
+            raise
+        else:
+            # On the success path, a cleanup failure must still propagate.
             connection.unregister(name)
