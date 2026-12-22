@@ -508,9 +508,12 @@ def run_simulation(
                 report = realism_report.generate(simulator, output_dir)
                 print(f"Market realism report: {report['symbol'].nunique()} instruments analyzed")
     finally:
-        close = getattr(simulator.repository, "close", None)
-        if callable(close):
-            close()
+        try:
+            simulator.close_loggers()
+        finally:
+            close = getattr(simulator.repository, "close", None)
+            if callable(close):
+                close()
 
     if not completed:
         print(

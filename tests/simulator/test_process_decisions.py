@@ -336,6 +336,7 @@ def experiment(
                 if resume_market_workers is not None:
                     save_checkpoint(simulator=sim, next_day=1)
                     sim._close_workers()
+                    sim.close_loggers()
                     assert market_executor.worker_pids == ()
                     monkeypatch.setenv("DAEDALUS_MARKET_WORKERS", str(resume_market_workers))
                     sim, next_day = load_checkpoint(run_dir=root)
@@ -474,6 +475,7 @@ def experiment(
         return data, state, (root / "accounting_reconciliation.csv").read_bytes(), market_ids
     finally:
         sim._close_workers()
+        sim.close_loggers()
         sim.repository.connection.close()
 
 
@@ -602,6 +604,7 @@ def test_failed_sod_closes_idle_workers(tmp_path: Path, monkeypatch: pytest.Monk
         assert executor.worker_pids == ()
     finally:
         sim._close_agent_decisions()
+        sim.close_loggers()
         sim.repository.connection.close()
 
 
@@ -640,6 +643,7 @@ def test_worker_exit_between_sessions_aborts_next_decision(
         )
     finally:
         sim._close_agent_decisions()
+        sim.close_loggers()
         sim.repository.connection.close()
 
 
@@ -674,4 +678,5 @@ def test_invalid_shared_frame_aborts_before_market_routing(
             SharedMemory(name=names[0])
     finally:
         sim._close_workers()
+        sim.close_loggers()
         sim.repository.connection.close()

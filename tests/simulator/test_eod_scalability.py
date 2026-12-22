@@ -71,6 +71,7 @@ def run_mixed(
             if day == 0 and resume:
                 save_checkpoint(simulator=sim, next_day=1)
                 sim._close_workers()
+                sim.close_loggers()
                 # Operational EoD mode and the worker count may both change at a checkpoint.
                 monkeypatch.setenv("DAEDALUS_EOD_MODE", "optimized")
                 monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "1")
@@ -107,6 +108,7 @@ def run_mixed(
         return data, ids, (root / "accounting_reconciliation.csv").read_bytes()
     finally:
         sim._close_workers()
+        sim.close_loggers()
         sim.repository.connection.close()
 
 
@@ -186,6 +188,7 @@ def test_participant_phase_rolls_back_on_failure(
             assert conn.execute("SELECT 1").fetchone() == (1,)
     finally:
         sim._close_workers()
+        sim.close_loggers()
         sim.repository.connection.close()
 
 
@@ -216,4 +219,5 @@ def test_market_phase_rolls_back_on_failure(
         assert conn.execute("SELECT COUNT(*) FROM eod_agent_portfolio_value").fetchone()[0] == 0
     finally:
         sim._close_workers()
+        sim.close_loggers()
         sim.repository.connection.close()

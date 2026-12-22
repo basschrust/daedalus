@@ -34,7 +34,7 @@ from marketsim.database.connectors.duckdb_batch import DuckDBBatch
 from marketsim.database.connectors.duckdb_storage import Repository as DuckDBRepository
 from marketsim.database.market_fingerprint import market_outcome_fingerprints
 from marketsim.database.repositories.factory import create_repository
-from marketsim.loggers.basic import terminal
+from marketsim.loggers.basic import SubjectLogger, terminal
 from marketsim.market import Future, FXRateProvider, Index, Option, Price, Security, Stock
 from marketsim.market.gateway.router import MarketMessageRouter, PreparedDecision
 from marketsim.market.knowledge import HistoricalMarketData, MarketKnowledge
@@ -875,6 +875,13 @@ class Simulator:
             executor.close()
             self._market_execution_executor = None
 
+    def close_loggers(self) -> None:
+        """Release actor-local diagnostic sinks, not worker or economic state."""
+        for actor in self.agents.values():
+            SubjectLogger.close_actor(actor=actor)
+        for market in self.markets.values():
+            SubjectLogger.close_actor(actor=market)
+
     def _close_workers(self) -> None:
         try:
             self._close_agent_decisions()
@@ -1577,13 +1584,16 @@ class Simulator:
                 if self.market_realism_report is not None:
                     self.market_realism_report.collect_day(self, day)
 
-        finally:
             self._close_workers()
-
-        terminal.write("\nSimulation complete.")
-        terminal.write("\nPreparing summary...\n")
-        self.end_sim()
-        terminal.write("\nSummary complete.")
+            terminal.write("\nSimulation complete.")
+            terminal.write("\nPreparing summary...\n")
+            self.end_sim()
+            terminal.write("\nSummary complete.")
+        finally:
+            try:
+                self._close_workers()
+            finally:
+                self.close_loggers()
 
     def assign_noise_stocks(
         self,

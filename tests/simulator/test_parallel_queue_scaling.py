@@ -135,6 +135,7 @@ class ScriptedArrivalScenario:
             return snapshots
         finally:
             self.sim._close_workers()
+            self.sim.close_loggers()
             self.sim.repository.connection.close()
 
 

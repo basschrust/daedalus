@@ -162,6 +162,7 @@ def command_scenario(
         return snapshots
     finally:
         sim._close_workers()
+        sim.close_loggers()
         sim.repository.connection.close()
 
 
@@ -242,6 +243,7 @@ def test_worker_failure_prevents_publication_and_closes_processes(
             sim.step()
     finally:
         sim._close_workers()
+        sim.close_loggers()
         sim.repository.connection.close()
 
 
@@ -309,6 +311,7 @@ def test_invalid_replica_delta_rejects_whole_market_barrier(
                 assert not list(market.order_book.resting_orders())
     finally:
         sim._close_workers()
+        sim.close_loggers()
         sim.repository.connection.close()
 
 
@@ -409,6 +412,7 @@ def test_one_market_process_backend_keeps_ownership_until_shutdown(
         sim.eod(day=0)
     finally:
         sim._close_workers()
+        sim.close_loggers()
         sim.repository.connection.close()
 
 
@@ -455,4 +459,5 @@ def test_invalid_backend_batch_never_publishes(
         assert all(m._published_mark_clock != (0, 0) for m in sim.markets.values())
     finally:
         sim._close_workers()
+        sim.close_loggers()
         sim.repository.connection.close()
