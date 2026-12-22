@@ -433,6 +433,7 @@ class WorkerBenchmark:
             )
             .strip()
             .lower(),
+            "eod_mode": self.environment.get("DAEDALUS_EOD_MODE", "optimized").strip().lower(),
             "reconcile_accounting": True,
         }
         manifest_path = self.output_dir / "benchmark_manifest.json"

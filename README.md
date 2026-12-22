@@ -290,6 +290,17 @@ bytes, and peak shared allocation by session. See
 [Stage 5.c shared public observations](docs/stage5c_shared_public_observations.md)
 for lifecycle, limitations and the frozen-input A/B acceptance procedure.
 
+## Scalable end-of-day processing (Stage 5.d)
+
+`DAEDALUS_EOD_MODE=optimized` (default) groups managed DuckDB market and
+participant persistence into single-writer transactions, uses bulk inserts for
+risk results, and reuses daily VaR scenario revaluations across portfolios.
+Detailed order-flow audit retains its independently committed market path.
+The economic phases, portfolio arithmetic, calibration and random streams are
+unchanged. Set `DAEDALUS_EOD_MODE=legacy` for frozen-input comparisons.
+See [Stage 5.d EoD scalability](docs/stage5d_eod_scalability.md) for boundaries,
+timing instrumentation and acceptance tests.
+
 ## Concurrent market matching (within a simulation)
 
 The default remains the sequential Python matching path. The market execution

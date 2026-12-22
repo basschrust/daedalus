@@ -12,6 +12,9 @@ from collections.abc import Mapping, Sequence
 from datetime import date
 from typing import Any
 
+from marketsim.database.connectors.duckdb_batch import DuckDBBatch
+from marketsim.utils.eod_mode import EodMode
+
 
 def _connection(repository: Any) -> Any:
     return repository.connection
@@ -369,6 +372,39 @@ def persist_eod_greek_results(
         "theta_equivalent",
         "rho_equivalent",
     )
+    if not _snowflake(repository) and EodMode.optimized():
+        # The old per-row replacement was last-row-wins for duplicate keys.
+        # Retain that path for unusual inputs rather than changing semantics.
+        option_keys = {(row[0], row[1], row[-1]) for row in options}
+        agent_keys = {(row[0], row[1], row[2], row[8]) for row in agents}
+        if (
+            len(option_keys) == len(options)
+            and len(agent_keys) == len(agents)
+            and DuckDBBatch.supports_rows(rows=options)
+            and DuckDBBatch.supports_rows(rows=agents)
+            and all(row[0] == day and row[-1] == calibration_id for row in options)
+            and all(row[0] == day and row[8] == calibration_id for row in agents)
+        ):
+            cur = _connection(repository).cursor()
+            try:
+                with DuckDBBatch.transaction(connection=cur):
+                    DuckDBBatch.insert_rows(
+                        connection=cur,
+                        table="eod_option_greeks",
+                        columns=option_columns,
+                        rows=options,
+                        replace_keys=("day", "asset_id", "calibration_id"),
+                    )
+                    DuckDBBatch.insert_rows(
+                        connection=cur,
+                        table="eod_agent_option_greeks",
+                        columns=agent_columns,
+                        rows=agents,
+                        replace_keys=("day", "agent_id", "asset_id", "calibration_id"),
+                    )
+            finally:
+                cur.close()
+            return
     cur = _connection(repository).cursor()
     try:
         for row in options:

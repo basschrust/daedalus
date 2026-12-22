@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from contextlib import nullcontext
 from contextvars import Context, copy_context
 from datetime import date
 from decimal import getcontext
@@ -29,6 +30,8 @@ from marketsim.agent import (
 from marketsim.agent.helpers.rng import logical_tick
 from marketsim.agent.regime_trader import RegimeTraderAgent
 from marketsim.analysis.report import MarketRealismReport
+from marketsim.database.connectors.duckdb_batch import DuckDBBatch
+from marketsim.database.connectors.duckdb_storage import Repository as DuckDBRepository
 from marketsim.database.market_fingerprint import market_outcome_fingerprints
 from marketsim.database.repositories.factory import create_repository
 from marketsim.loggers.basic import terminal
@@ -61,6 +64,7 @@ from marketsim.utils.distributed_ids import (
     plan_from_scenario,
     scenario_market_keys,
 )
+from marketsim.utils.eod_mode import EodMode
 from marketsim.utils.id_generator import (
     initialize_simulation_ids,
     simulation_ids,
@@ -1365,6 +1369,15 @@ class Simulator:
             timings.begin_day(day)
         controller = SessionController(day=day, opening=False)
         accounting = getattr(self, "_accounting_audit", None)
+        batch_persistence = EodMode.optimized() and isinstance(
+            getattr(self, "repository", None), DuckDBRepository
+        )
+        # Detailed order-flow checks independently verify committed execution
+        # records and persist failing facts on their own cursor. Keep this
+        # diagnostic path unchanged, even when other EoD optimizations are on.
+        batch_markets = batch_persistence and not any(
+            getattr(market, "reconcile_order_flow", False) for market in self.markets.values()
+        )
         self._session_state = "closing"
         try:
             with timings.measure("end_of_day.total"):
@@ -1441,6 +1454,9 @@ class Simulator:
                 with (
                     timings.measure("eod.market_persistence"),
                     controller.phase(SessionPhase.MARKET_PERSISTENCE),
+                    DuckDBBatch.transaction(connection=self.repository.connection)
+                    if batch_markets
+                    else nullcontext(),
                 ):
                     for asset_id in market_order:
                         market = self.markets[asset_id]
@@ -1476,6 +1492,9 @@ class Simulator:
                 with (
                     timings.measure("eod.participant_persistence"),
                     controller.phase(SessionPhase.PARTICIPANT_PERSISTENCE),
+                    DuckDBBatch.transaction(connection=self.repository.connection)
+                    if batch_persistence
+                    else nullcontext(),
                 ):
                     for agent in self.agents.values():
                         agent.persist_eod()

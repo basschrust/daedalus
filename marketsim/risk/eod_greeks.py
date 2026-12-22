@@ -15,6 +15,7 @@ from marketsim.database.risk.scenario_greeks_queries import (
 )
 from marketsim.market.valuation_libs.BlackScholes import BSCall, BSPut
 from marketsim.risk.spot_shock_greeks import calculate_spot_shock_greeks
+from marketsim.utils.phase_timings import PhaseTimings
 
 
 def _valid(name: str, value: object, *, positive: bool = False) -> float:
@@ -53,6 +54,7 @@ def write_eod_greeks(simulator: Any, day: int, config: dict) -> None:
     if not options:
         return
     repository = simulator.repository
+    timings = PhaseTimings.for_simulator(simulator)
     symbols = {_symbol(m.underlying) for m in options}
     if not all(symbols):
         raise ValueError("Every option underlying must have a symbol/short_name")
@@ -78,8 +80,9 @@ def write_eod_greeks(simulator: Any, day: int, config: dict) -> None:
             "consistently; use explicit zero until model is corrected"
         )
 
-    repository.ensure_greek_tables()
-    repository.save_greek_inputs(calibration_id, rates, dividends, sigmas)
+    with timings.measure("end_of_day.greeks.inputs"):
+        repository.ensure_greek_tables()
+        repository.save_greek_inputs(calibration_id, rates, dividends, sigmas)
     option_rows: list[tuple] = []
     agent_rows: list[tuple] = []
     scenario_option_rows: list[tuple] = []
@@ -196,18 +199,19 @@ def write_eod_greeks(simulator: Any, day: int, config: dict) -> None:
                         scaled * scenario.delta_hedged_pnl,
                     )
                 )
-    repository.save_eod_greek_results(day, calibration_id, option_rows, agent_rows)
-    # The normal simulation repository exposes a DuckDB or Snowflake connection.
-    # Pure test doubles from older Greeks tests do not: keep those mock contracts
-    # valid without suppressing failures for real supported databases.
-    connection = getattr(repository, "connection", None)
-    module = type(connection).__module__.lower()
-    if "duckdb" in module or "snowflake" in module:
-        ensure_scenario_greek_tables(repository=repository)
-        persist_scenario_greek_results(
-            repository=repository,
-            day=day,
-            calibration_id=calibration_id,
-            option_rows=scenario_option_rows,
-            agent_rows=scenario_agent_rows,
-        )
+    with timings.measure("end_of_day.greeks.persist"):
+        repository.save_eod_greek_results(day, calibration_id, option_rows, agent_rows)
+        # The normal simulation repository exposes a DuckDB or Snowflake connection.
+        # Pure test doubles from older Greeks tests do not: keep those mock contracts
+        # valid without suppressing failures for real supported databases.
+        connection = getattr(repository, "connection", None)
+        module = type(connection).__module__.lower()
+        if "duckdb" in module or "snowflake" in module:
+            ensure_scenario_greek_tables(repository=repository)
+            persist_scenario_greek_results(
+                repository=repository,
+                day=day,
+                calibration_id=calibration_id,
+                option_rows=scenario_option_rows,
+                agent_rows=scenario_agent_rows,
+            )
