@@ -17,6 +17,7 @@ from marketsim.utils.session_phases import (
     SessionPhase,
 )
 from marketsim.utils.tick_phases import TickController, TickPhase
+from tests.market_test_session import MarketTestSession
 
 
 def test_controller_requires_order_and_releases_context():
@@ -107,7 +108,7 @@ def test_full_daily_lifecycle_settles_expiry_and_margin_before_valuation(tmp_pat
         for _ in range(2)
     ]
     for market in (stock, option, future, expiring):
-        market.add_agents(agents)
+        MarketTestSession.register(market=market, agents=agents)
     sim = object.__new__(Simulator)
     sim.seed = 67
     sim.day = 0

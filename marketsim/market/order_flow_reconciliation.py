@@ -199,9 +199,8 @@ def reconcile_order_flow(
         if oid in by_id:
             outstanding_by_root[int(by_id[oid]["root_order_id"])] += int(order.quantity)
 
-    for heap in (market.order_book.buy_unmatched, market.order_book.sell_unmatched):
-        for order in heap.order_dict.values():
-            account(order)
+    for order in market.order_book.resting_orders():
+        account(order)
     for scheduled in market.event_queue.scheduled_activities.values():
         for order in scheduled:
             account(order)

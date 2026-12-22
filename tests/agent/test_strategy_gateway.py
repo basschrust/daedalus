@@ -17,7 +17,9 @@ from marketsim.market.fourheap.event_queue import EventQueue
 from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.router import MarketMessageRouter
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
 from marketsim.market.market_data.publisher import MarketViewPublisher
+from marketsim.market.market_data.strategy_inputs_publisher import StrategyInputsPublisher
 from marketsim.market.price import Price
 from marketsim.portfolio.account import Portfolio
 from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds
@@ -50,11 +52,7 @@ def market(asset_id=7):
     venue.last_traded_price = Price(100)
     venue.market_type = "continuous"
     venue.logger = Mock()
-    venue.agents = {
-        3: SimpleNamespace(
-            agent_id=3, group="peer", portfolio=Mock(agent_id=3), on_execution=Mock()
-        )
-    }
+    venue.agents = {3: RegisteredParticipant(agent_id=3, group="peer")}
     venue.agent_groups = {"peer", "test"}
     venue.orders_by_agent_type = {key: defaultdict(int) for key in venue.agent_groups}
     venue.trade_stats = {}
@@ -140,7 +138,9 @@ def actor(cls, markets, **config):
         peer = SimpleNamespace(position=dict.fromkeys(markets, 20))
         result.wt_pool = WashTradingPool(buy_pool=[peer], sell_pool=[result])
     for venue in markets.values():
-        venue.agents[result.agent_id] = result
+        venue.agents[result.agent_id] = RegisteredParticipant(
+            agent_id=result.agent_id, group=result.group
+        )
     return result
 
 
@@ -173,13 +173,18 @@ def rest(venue):
     venue.step(0)
 
 
-def prepare(markets, tick):
+def prepare(markets, tick, *, agent):
     controller = TickController(day=0, tick=tick)
     with controller.phase(TickPhase.PREPARATION), logical_tick(day=0, tick=tick):
         for venue in markets.values():
             if venue.status == "active":
                 venue.prepare_tick(tick)
-                RegimeTraderAgent.prepare_market_sentiment(venue, current_time=tick)
+                StrategyInputsPublisher.prepare_market_sentiment(
+                    market=venue,
+                    participants=(agent,) if agent.agent_id in venue.agents else (),
+                    day=0,
+                    tick=tick,
+                )
         views = MappingProxyType(
             {
                 key: MarketViewPublisher.capture(venue, day=0, tick=tick)
@@ -190,7 +195,7 @@ def prepare(markets, tick):
 
 
 def dispatch(agent, markets, tick):
-    controller, views = prepare(markets, tick)
+    controller, views = prepare(markets, tick, agent=agent)
     with (
         controller.phase(TickPhase.DECISION),
         controller.actor(agent.agent_id),
@@ -293,7 +298,7 @@ def test_legacy_and_gateway_parity(cls, tick):
 def test_managed_legacy_action_rejected(cls):
     markets = {7: market()}
     agent = actor(cls, markets)
-    controller, _ = prepare(markets, 1)
+    controller, _ = prepare(markets, 1, agent=agent)
     with controller.phase(TickPhase.DECISION), controller.actor(agent.agent_id):
         with pytest.raises(RuntimeError, match="must use MarketGateway"):
             StandaloneActions.run(agent, 1)
@@ -359,7 +364,9 @@ def test_simulator_dispatch_and_real_matching():
     isolate(agent, seen, ("_market_regime", "_fundamental_signal", "get_order_mean_volume"))
     simulator = object.__new__(Simulator)
     simulator.markets = markets
-    simulator.agents = {agent.agent_id: agent}
+    simulator.agents = StandaloneActions.coordinator_agents(
+        markets=markets, actors={agent.agent_id: agent}
+    )
     simulator.day = 0
     simulator.current_time = 1
     simulator.sim_time = 40

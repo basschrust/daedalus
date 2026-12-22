@@ -4,7 +4,7 @@ import pickle
 from collections import defaultdict
 from dataclasses import FrozenInstanceError, replace
 from decimal import Decimal
-from types import MappingProxyType, SimpleNamespace
+from types import MappingProxyType
 from unittest.mock import Mock
 
 import pandas as pd
@@ -18,6 +18,7 @@ from marketsim.market.fourheap.exchange_events import CancelAllOrders
 from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.router import MarketMessageRouter
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
 from marketsim.market.market_data.option_maker_publisher import OptionMakerInputsPublisher
 from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.price import Price
@@ -62,11 +63,7 @@ def venue(
     market.reference_price = market.last_traded_price = Price(price)
     market.market_type = "continuous"
     market.logger = Mock()
-    market.agents = {
-        3: SimpleNamespace(
-            agent_id=3, group="peer", portfolio=Mock(agent_id=3), on_execution=Mock()
-        )
-    }
+    market.agents = {3: RegisteredParticipant(agent_id=3, group="peer")}
     market.agent_groups = {"peer", "maker"}
     market.orders_by_agent_type = {group: defaultdict(int) for group in market.agent_groups}
     market.trade_stats = {}
@@ -129,7 +126,7 @@ def maker(markets, monkeypatch, **config):
     agent.sim_time = 40
     agent.record_valuation = Mock()
     for market in agent.markets.values():
-        market.agents[17] = agent
+        market.agents[17] = RegisteredParticipant(agent_id=agent.agent_id, group=agent.group)
     return agent
 
 
@@ -188,17 +185,21 @@ def decide(agent, markets, tick, *, day=0):
     return controller
 
 
-def execute(controller, markets):
+def execute(controller, markets, agent):
+    actors = StandaloneActions.coordinator_agents(markets=markets, actors={agent.agent_id: agent})
     tick = controller.tick
     tradable = [m for m in markets.values() if m.status == "active" and m.is_tradable]
     with controller.phase(TickPhase.SEAL):
         for market in tradable:
             market.event_queue.seal_tick(tick)
     batches = {}
+    matched = {}
     for market in tradable:
         with controller.phase(TickPhase.EXECUTION, asset_id=market.asset_id):
-            fills = market.step(tick)
-            if fills:
+            matched[market.asset_id] = market.step(tick)
+    with controller.phase(TickPhase.PUBLICATION):
+        for market in tradable:
+            if fills := matched[market.asset_id]:
                 batches[market.asset_id] = market.publish_execution_batch(
                     matched_orders=fills, tick=tick
                 )
@@ -208,10 +209,10 @@ def execute(controller, markets):
             if market.asset_id in batches:
                 batch = batches[market.asset_id]
                 settlement.settle_batch(
-                    batch=batch, portfolios={i: a.portfolio for i, a in market.agents.items()}
+                    batch=batch, portfolios={i: a.portfolio for i, a in actors.items()}
                 )
                 for leg in batch.legs:
-                    market.agents[leg.agent_id].on_execution(execution=leg, terms=batch.terms)
+                    actors[leg.agent_id].on_execution(execution=leg, terms=batch.terms)
     with controller.phase(TickPhase.VALUATION):
         pass
 
@@ -242,7 +243,7 @@ def test_group_refresh_is_once_per_underlying_and_uses_completed_volume(monkeypa
     agent = maker(markets, monkeypatch, rebalance_by="volume", rebalance_volume=70)
     seen = []
     isolate(agent, seen)
-    execute(decide(agent, markets, 0), markets)
+    execute(decide(agent, markets, 0), markets, agent)
     first = {m.asset_id: set(m._submitted_order_records) for m in (a1, a2, b1)}
     bar(a1, 0, 30)
     bar(a2, 0, 45)
@@ -254,7 +255,7 @@ def test_group_refresh_is_once_per_underlying_and_uses_completed_volume(monkeypa
     assert not instructions(b1, 1)
     assert agent._rebalance_by_underlying[1].cumulative_volume == 0
     assert agent._rebalance_by_underlying[2].cumulative_volume == 25
-    execute(controller, markets)
+    execute(controller, markets, agent)
     for market in (a1, a2):
         result = market._exchange_command_results[-1]
         assert set(result.cancelled_order_ids) == first[market.asset_id]
@@ -363,7 +364,7 @@ def test_pending_hedges_top_up_or_cancel_and_wait(monkeypatch, reversal):
         assert cancel.reason == "STRATEGY_REPLACED"
         assert cancel.root_order_ids == (old.order_id,)
         assert not instructions(stock, 1)
-        execute(controller, markets)
+        execute(controller, markets, agent)
         decide(agent, markets, 2)
         assert hedge_records(stock, 2) == [(SELL, 10)]
     else:
@@ -396,7 +397,7 @@ def test_roll_cancels_old_series_before_replacement(monkeypatch):
     controller = decide(agent, markets, 1)
     assert commands(near, 1)[0].root_order_ids == (old.order_id,)
     assert not instructions(far, 1)
-    execute(controller, markets)
+    execute(controller, markets, agent)
     decide(agent, markets, 2)
     desired = round(-(agent.greeks_agg[1]["delta"] - 40) / 10)
     assert hedge_records(far, 2) == [(SELL, abs(desired))]
@@ -476,7 +477,7 @@ def test_option_fill_reconciles_aggregate_hedge_on_next_simulator_tick(monkeypat
     option.record_market_execution = Security.record_market_execution.__get__(option)
     sim = object.__new__(Simulator)
     sim.markets = markets
-    sim.agents = {17: agent}
+    sim.agents = StandaloneActions.coordinator_agents(markets=markets, actors={17: agent})
     sim.day = sim.current_time = 0
     sim.sim_time = 40
     sim.lob_plot_interval = 100

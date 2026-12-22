@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
@@ -16,6 +17,7 @@ from marketsim.market.market_data.order_book_view import OrderBookView, PriceLev
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
+    from marketsim.market.fourheap.order import Order
     from marketsim.market.instruments.security import Security
 
 
@@ -41,8 +43,8 @@ class MarketViewPublisher:
         book = market.order_book if active and instrument.is_tradable else None
         depth = (
             OrderBookView(
-                bids=cls._levels(book.buy_unmatched, reverse=True),
-                asks=cls._levels(book.sell_unmatched, reverse=False),
+                bids=cls._levels(book.resting_orders(side=1), reverse=True),
+                asks=cls._levels(book.resting_orders(side=-1), reverse=False),
             )
             if book is not None
             else OrderBookView()
@@ -57,7 +59,7 @@ class MarketViewPublisher:
             order_book=depth,
             recent_trades=cls._trades(market, day=day, tick=tick) if active else (),
             recent_bars=cls._bars(market, tick=tick) if active else (),
-            theoretical_price=cls._theoretical_price(market)
+            theoretical_price=cls._theoretical_price(market, tick=tick)
             if active and instrument.is_tradable
             else None,
         )
@@ -69,12 +71,22 @@ class MarketViewPublisher:
         return Decimal(value) if isinstance(value, Decimal) else Decimal(str(value))
 
     @classmethod
-    def _theoretical_price(cls, market: Security) -> Decimal | None:
-        """Evaluate the existing derivative model once for all agents in this tick."""
+    def _theoretical_price(cls, market: Security, *, tick: int) -> Decimal | None:
+        """Read the opening or last completed derived mark, not unfinished events."""
+        if market.instrument_class not in ("future", "option", "etf"):
+            return None
+        mark = (market.traded_prices or {}).get(max(0, tick - 1), {}).get("theoretical")
+        if mark is not None:
+            return cls._decimal(mark)
+        # Existing isolated fixtures without full session/publication orchestration.
+        # Production derivatives always publish a mark before the first decision
+        # and after every completed tick.
         if market.instrument_class == "future":
             model = getattr(market, "calculate_theoretical_value", None)
         elif market.instrument_class == "option":
             model = getattr(market, "get_theoretical_price", None)
+        elif market.instrument_class == "etf":
+            model = getattr(market, "calculate_theoretical_price", None)
         else:
             return None
         # Standalone metadata-only market fixtures have no valuation model.
@@ -109,12 +121,11 @@ class MarketViewPublisher:
         )
 
     @classmethod
-    def _levels(cls, queue, *, reverse: bool) -> tuple[PriceLevel, ...]:
+    def _levels(cls, orders: Iterable[Order], *, reverse: bool) -> tuple[PriceLevel, ...]:
         totals: dict[Decimal, tuple[int, int]] = {}
-        # order_dict contains the live remainders. Do not use the heap, which
-        # can retain lazy-deletion entries, or peek(), which mutates the heap.
-        for order_id, order in queue.order_dict.items():
-            if order_id in queue.deleted_ids or order.quantity <= 0:
+        # The backend supplies live resting orders, never lazy heap tombstones.
+        for order in orders:
+            if order.quantity <= 0:
                 continue
             price = cls._decimal(order.price)
             quantity, count = totals.get(price, (0, 0))

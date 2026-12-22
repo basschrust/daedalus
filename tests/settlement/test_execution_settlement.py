@@ -19,6 +19,7 @@ from marketsim.settlement.execution import ExecutionLeg, SettlementBatch, Settle
 from marketsim.simulator.simulator import Simulator
 from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.tick_phases import TickContext, TickController, TickPhase
+from tests.market_test_session import MarketTestSession
 
 
 @pytest.fixture
@@ -149,6 +150,8 @@ def test_execution_and_settlement_are_distinct_phases():
     for asset_id in (7, 8):
         with controller.phase(TickPhase.EXECUTION, asset_id=asset_id):
             pass
+    with controller.phase(TickPhase.PUBLICATION):
+        pass
     with pytest.raises(RuntimeError, match="completed market execution order"):
         with controller.phase(TickPhase.SETTLEMENT, asset_id=8):
             pass
@@ -195,7 +198,7 @@ def test_real_simulator_does_not_mutate_portfolios_during_execution(monkeypatch,
     for actor in actors:
         actor.cash = {"PLN": Decimal(100000)}
     for market in markets:
-        market.add_agents(actors)
+        MarketTestSession.register(market=market, agents=actors)
         market.sod()
         for actor, side in zip(actors, (1, -1)):
             market.add_orders(
@@ -226,11 +229,11 @@ def test_real_simulator_does_not_mutate_portfolios_during_execution(monkeypatch,
     step = markets[1].step
     seen = []
 
-    def later_market(current_time):
+    def later_market(current_time, *, timings=None):
         assert len(markets[0]._executions) == 1
         assert all(not any(actor.position.values()) for actor in actors)
         assert all(actor.cash["PLN"] == 100000 for actor in actors)
-        return step(current_time)
+        return step(current_time, timings=timings)
 
     markets[1].step = later_market
     original_apply = Portfolio.apply_execution

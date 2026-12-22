@@ -15,10 +15,12 @@ from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.messages import OrderInstruction
+from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.observation_requirements import (
     ObservationChannel,
     ObservationRequest,
 )
+from marketsim.market.market_data.strategy_inputs_publisher import StrategyInputsPublisher
 from marketsim.utils.seed import PurposeStreams
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
@@ -48,7 +50,7 @@ class RegimeTraderAgent(Agent):
     def __init__(
         self,
         *,
-        markets: list[Security],
+        markets: list[Security | InstrumentLifecycleView],
         repository,
         configuration: dict | None = None,
         group: str = "Regime",
@@ -117,44 +119,12 @@ class RegimeTraderAgent(Agent):
         return self  # standalone fixtures
 
     def _draw_regime(self, market=None, *, slot: str = "transition") -> int:
-        u = random_value(
-            self._sentiment_owner(market),
-            purpose="sentiment_state",
+        return StrategyInputsPublisher.draw_sentiment(
+            rng_owner=self._sentiment_owner(market),
             asset_id=getattr(market, "asset_id", None),
+            configuration=self.configuration,
             slot=slot,
         )
-        if u < self.configuration["bullish_probability"]:
-            return BUY
-        if (
-            u
-            < self.configuration["bullish_probability"] + self.configuration["bearish_probability"]
-        ):
-            return SELL
-        return 0
-
-    @classmethod
-    def prepare_market_sentiment(cls, market, *, current_time: int) -> None:
-        """Resolve one market-level sentiment process before strategy dispatch."""
-        TickContext.require(TickPhase.PREPARATION, asset_id=market.asset_id, tick=current_time)
-        if market.status != "active" or not market.is_tradable:
-            return
-        users = [
-            agent
-            for agent in market.agents.values()
-            if isinstance(agent, cls) and agent._fundamental_signal(market) is None
-        ]
-        if not users:
-            return
-        # All consumers of one market process must agree on its parameters.
-        # Never let the first dispatched agent silently choose them.
-        keys = ("regime_switch_probability", "bullish_probability", "bearish_probability")
-        owner = min(users, key=lambda agent: agent.agent_id)
-        expected = tuple(owner.configuration[key] for key in keys)
-        if any(tuple(agent.configuration[key] for key in keys) != expected for agent in users):
-            raise ValueError(
-                f"Conflicting shared sentiment parameters for market {market.asset_id}"
-            )
-        owner._advance_market_regime(market, current_time)
 
     def _market_regime(self, market, current_time: int) -> int:
         context = TickContext.current()

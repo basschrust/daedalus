@@ -9,7 +9,10 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import dataclass
 from math import isfinite
+from pathlib import Path
 from struct import pack
+
+import duckdb
 
 from marketsim.database.market_fingerprint import (
     _EXECUTION_QUERY,
@@ -61,6 +64,40 @@ MARKET_TABLES = (
         "market_executions", _EXECUTION_QUERY, ("day", "time_tick", "asset_id", "event_seq")
     ),
     _market_table("market_orders", _ORDER_QUERY, ("day", "time", "asset_id", "order_id")),
+)
+
+
+def _replay_table(name: str, keys: tuple[str, ...], values: tuple[str, ...]) -> _Table:
+    fields = ", ".join((*keys, *values))
+    return _Table(name, f"SELECT {fields} FROM {name} ORDER BY {fields}", keys)
+
+
+# Strict replay adds observations that the public v1 traded-market hashes
+# deliberately omit. Use the same binary64 equality as the other comparisons.
+_OHLC = ("open", "high", "low", "close")
+_OHLCV = (*_OHLC, "volume")
+REPLAY_TABLES = (
+    _replay_table("market_prices", ("day", "time_tick", "asset_id"), (*_OHLCV, "theoretical")),
+    _replay_table("eod_prices", ("day", "asset_id"), (*_OHLCV, "theoretical")),
+    _replay_table("market_index_values", ("day", "time_tick", "index_id"), _OHLC),
+    _replay_table("eod_index_values", ("day", "index_id"), _OHLC),
+    _replay_table(
+        "market_future_rates",
+        ("day", "time_tick", "contract_id"),
+        (*_OHLCV, "lop", "theoretical"),
+    ),
+    _replay_table("eod_future_rates", ("day", "contract_id"), (*_OHLCV, "lop", "theoretical")),
+    _replay_table("market_option_expiration", ("day", "asset_id"), ("exercise_price", "premium")),
+    _replay_table(
+        "risk_l2_instrument_statistics",
+        ("calibration_id", "symbol"),
+        ("mean_daily_return", "daily_sigma"),
+    ),
+    _replay_table(
+        "risk_l2_pair_statistics",
+        ("calibration_id", "symbol_1", "symbol_2"),
+        ("covariance_daily",),
+    ),
 )
 
 
@@ -233,8 +270,22 @@ def validate_recorded_actors(
             raise ValueError("Unknown agent in market_executions")
 
 
-def open_run_database(path):
+def open_run_database(path: Path | str) -> duckdb.DuckDBPyConnection:
     """Open the authoritative terminal checkpoint without modifying it."""
-    import duckdb
-
     return duckdb.connect(str(path), read_only=True)
+
+
+def recorded_worker_rosters(
+    connection: duckdb.DuckDBPyConnection, *, days: int
+) -> tuple[int, list[int]]:
+    """Count registered agents and active tradable venues recorded each session."""
+    with closing(connection.cursor()) as cursor:
+        agents = int(cursor.execute("SELECT COUNT(*) FROM agent_definitions").fetchone()[0])
+        counts = dict(
+            cursor.execute(
+                "SELECT day, COUNT(DISTINCT asset_id) FROM market_prices GROUP BY day"
+            ).fetchall()
+        )
+    if not set(counts).issubset(range(days)):
+        raise ValueError("Out-of-range market roster day")
+    return agents, [int(counts.get(day, 0)) for day in range(days)]

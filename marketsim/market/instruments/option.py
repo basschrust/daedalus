@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
+from decimal import Decimal
 from pathlib import Path
 
 import pandas as pd
@@ -13,10 +15,11 @@ from marketsim.market.price import Price
 from marketsim.market.valuation_libs.BlackScholes import BSCall, BSPut
 from marketsim.market.valuation_libs.historical_volatility import annualized_historical_volatility
 from marketsim.plot.candle import plot_candlestick_derivative
+from marketsim.settlement.daily import ExpiryBatch
+from marketsim.settlement.execution import SettlementTerms
 
 if TYPE_CHECKING:
     from marketsim.database.connectors.duckdb_storage import Repository
-    from marketsim.market.fourheap import MatchedOrder
 
 
 def parse_expiration(value: int | str) -> int:
@@ -176,14 +179,17 @@ class Option(Security):
     def calculate_greeks(self):
         pass
 
-    def get_theoretical_price(self, as_of_day: int | None = None) -> Price:
+    def get_theoretical_price(
+        self, as_of_day: int | None = None, *, spot_override: Decimal | float | None = None
+    ) -> Price | float:
         # TODO: is current_time needed as parameter?
         # as_of_day - day for which the option is valuated, could be current, could be future
         # returns theoretical price of the option, using BS formula
         as_of_day = as_of_day if as_of_day is not None else self.current_day
+        spot = self.underlying.last_traded_price if spot_override is None else spot_override
         if self.option_side == "CALL":
             call_option = BSCall(
-                S=self.underlying.last_traded_price,
+                S=spot,
                 K=self.strike,
                 r=self.r,
                 volatility=self.volatility,
@@ -194,7 +200,7 @@ class Option(Security):
             return call_option["price"]
         elif self.option_side == "PUT":
             put_option = BSPut(
-                S=self.underlying.last_traded_price,
+                S=spot,
                 K=self.strike,
                 r=self.r,
                 volatility=self.volatility,
@@ -204,35 +210,27 @@ class Option(Security):
             # TODO: this gives us the option price along with its Greeks :)
             return put_option["price"]
         else:
-            ValueError(f"Unknown option side: {self.option_side}")
+            raise ValueError(f"Unknown option side: {self.option_side}")
 
-    def fill_theoretical_price(self):
-        # as_of_day - value of the option is calculated for that day
-        for t, price_row in self.traded_prices.items():
-            if "theoretical" in price_row:
-                pass
-            else:
-                if self.option_side == "CALL":
-                    call_option = BSCall(  # S=price_row.get("close"),
-                        S=self.underlying.traded_prices.get(t, {}).get("close"),
-                        K=self.strike,
-                        r=self.r,
-                        volatility=self.volatility,
-                        Time=(self.expiration - self.current_day - 1) / 248,
-                        d=0.0,
-                    )
-                    price_row["theoretical"] = call_option.get("price", 100)
-                elif self.option_side == "PUT":
-                    put_option = BSPut(  # S=price_row.get("close"),
-                        S=self.underlying.traded_prices.get(t, {}).get("close"),
-                        K=self.strike,
-                        r=self.r,
-                        volatility=self.volatility,
-                        Time=(self.expiration - self.current_day - 1) / 248,
-                        d=0.0,
-                    )
-                    # TODO: check if this is called as of D (today) or as of D-1 (yesterday) during EoD
-                    price_row["theoretical"] = put_option.get("price", 100)
+    def publish_tick_mark(self, *, prices: Mapping[int, Decimal], tick: int) -> None:
+        super().publish_tick_mark(prices=prices, tick=tick)
+        self._store_theoretical_mark(
+            value=self.get_theoretical_price(spot_override=prices[self.underlying.asset_id]),
+            tick=tick,
+        )
+
+    def fill_theoretical_price(self) -> None:
+        """Standalone/legacy history fallback; never replace a published mark."""
+        for tick, row in self.traded_prices.items():
+            if "theoretical" not in row:
+                observed = (
+                    (getattr(self.underlying, "traded_prices", None) or {})
+                    .get(tick, {})
+                    .get("close")
+                )
+                row["theoretical"] = self.get_theoretical_price(
+                    as_of_day=self.current_day - 1, spot_override=observed
+                )
 
     def get_theoretical_history(self) -> pd.Series | None:
         """Black-Scholes values on every available underlying-market session.
@@ -346,32 +344,6 @@ class Option(Security):
         # TODO we need the day number here, too to calculate it
         #  "theoretical": self.get_theoretical_price(), }
 
-    def record_volume_and_price(self, matched_order: MatchedOrder) -> None:
-        # overriden in derivatives to include theoretical
-        current_time = matched_order.time
-        price = matched_order.price
-        volume = matched_order.order.quantity
-        if current_time in self.traded_prices:
-            # update data
-            if price > self.traded_prices[current_time]["high"]:
-                self.traded_prices[current_time]["high"] = price
-            elif price < self.traded_prices[current_time]["low"]:
-                self.traded_prices[current_time]["low"] = price
-            old_volume = self.traded_prices[current_time]["volume"]
-            self.traded_prices[current_time]["volume"] = volume + old_volume
-            self.traded_prices[current_time]["close"] = price
-            self.traded_prices[current_time]["theoretical"] = self.get_theoretical_price()
-        else:
-            # enter as first day in this time tick
-            self.traded_prices[current_time] = {
-                "open": price,
-                "low": price,
-                "high": price,
-                "close": price,
-                "volume": volume,
-                "theoretical": self.get_theoretical_price(),
-            }
-
     def plot_history(self, traded_prices: dict):
         # ensure that theoretical will be plotted, too:
         # self.fill_theoretical_price() # TODO: check if in historical analysis this takes proper Time
@@ -455,17 +427,58 @@ class Option(Security):
                     "low": Price(theoretical_price),
                     "high": Price(theoretical_price),
                     "close": Price(theoretical_price),
-                    "theoretical": Price(theoretical_price),
                     "volume": 0,
                 }
             }
 
+            self._store_theoretical_mark(value=theoretical_price, tick=-1)
             self.logger.info(f"Option SoD completed for day: {self.current_day}")
 
-    def settle_session_contract(self) -> None:
-        super().settle_session_contract()
-        if self.eod_status == "closing":
-            self.exercise()
+    def prepare_expiry(self) -> ExpiryBatch | None:
+        super().prepare_expiry()
+        if self.status != "active":
+            return None
+        if self.option_type != "European":
+            raise NotImplementedError(f"{self.option_type} not implemented")
+        if self.expiration != self.current_day:
+            return None
+        self.logger.info(f"Day of European option expiry {self.name}")
+        spot = self.underlying.last_traded_price
+        premium = 0
+        if self.option_side == "CALL" and spot > self.strike:
+            premium = spot - self.strike
+        elif self.option_side == "PUT" and spot < self.strike:
+            premium = self.strike - spot
+        return ExpiryBatch(
+            day=self.current_day,
+            terms=SettlementTerms(
+                asset_id=self.asset_id,
+                instrument_class="option",
+                # Preserve the historical option-exercise PLN convention.
+                currency="PLN",
+                multiplier=Decimal(str(self.multiplier)),
+                margin_rate=Decimal(0),
+            ),
+            participant_ids=tuple(self.agents),
+            premium=Decimal(Price(premium)),
+            exercise_price=Decimal(str(spot)),
+        )
+
+    def complete_expiry(self, *, batch: ExpiryBatch) -> None:
+        super().complete_expiry(batch=batch)
+        assert batch.premium is not None and batch.exercise_price is not None
+        option_expiration_df = pd.DataFrame.from_dict(
+            {
+                "day": [batch.day],
+                "asset_id": [self.asset_id],
+                "exercise_price": [batch.exercise_price],
+                "premium": [Price(batch.premium)],
+            },
+            orient="columns",
+        )
+        self.repository.save_option_expiration(option_expiration_df=option_expiration_df)
+        self.logger.info(f"Setting option {self.asset_id} as expired.")
+        self.status = "expired"
 
     def persist_eod(self) -> None:
         if self.eod_status == "closed":
@@ -473,6 +486,10 @@ class Option(Security):
         if self.eod_status == "closing":
             super().persist_eod()
 
+            valuation_day = self.current_day - 1
+            closing_mark = self._completed_theoretical_mark(day=valuation_day)
+            if closing_mark is None:
+                closing_mark = self.get_theoretical_price(as_of_day=valuation_day)
             self.fill_theoretical_price()
             self.traded_prices_df = (
                 pd.DataFrame.from_dict(self.traded_prices, orient="index")
@@ -503,7 +520,7 @@ class Option(Security):
                         "volume": self.traded_prices_df["volume"].sum(),
                         "asset_id": self.asset_id,
                         "day": self.current_day - 1,
-                        "theoretical": self.get_theoretical_price(as_of_day=self.current_day - 1),
+                        "theoretical": closing_mark,
                     }
                 ]
             )
@@ -516,55 +533,3 @@ class Option(Security):
             self.logger.info(f"Option EoD completed for day: {self.current_day - 1}")
         else:
             raise RuntimeError(f"Cannot persist market in state {self.eod_status}")
-
-    def exercise(self) -> Price:
-        # exercise the option (first check if it's the expiry day)
-        # return the premium
-        premium = 0
-        # check if this option should be exercised and if so, then
-        # exercise the option - yet only European are served (as for American
-        if self.option_type == "European":
-            if self.expiration == self.current_day:
-                self.logger.info(f"Day of European option expiry {self.name}")
-                # ITM or OTM?
-                premium = 0
-                if self.option_side == "CALL":
-                    if self.underlying.last_traded_price > self.strike:
-                        premium = self.underlying.last_traded_price - self.strike
-                    else:
-                        premium = 0
-                elif self.option_side == "PUT":
-                    if self.underlying.last_traded_price < self.strike:
-                        premium = self.strike - self.underlying.last_traded_price
-                    else:
-                        premium = 0
-                premium = Price(premium)
-                # for all holders transfer the cash and null out the positions
-                for agent_id, agent in self.agents.items():
-                    final_position = agent.position[self.asset_id]
-                    if final_position != 0:
-                        agent.update_position(
-                            quantity=-final_position,
-                            cash=premium * final_position * self.multiplier,
-                            asset_id=self.asset_id,
-                        )
-                        agent.portfolio_value += premium * final_position * self.multiplier
-                        # TODO: this should be done by an agent method, but yet record_valuation
-                        # TODO: is working only for intraday trades
-
-                option_expiration = {
-                    "day": [self.current_day],
-                    "asset_id": [self.asset_id],
-                    "exercise_price": [self.underlying.last_traded_price],
-                    "premium": [premium],
-                }
-                option_expiration_df = pd.DataFrame.from_dict(option_expiration, orient="columns")
-                self.repository.save_option_expiration(option_expiration_df=option_expiration_df)
-                # move the security to non-tradable as expired
-                # TODO: self.status = ""
-                self.logger.info(f"Setting option {self.asset_id} as expired.")
-                self.status = "expired"
-        else:
-            raise NotImplementedError(f"{self.option_type} not implemented")
-
-        return premium

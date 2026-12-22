@@ -7,7 +7,7 @@ existing channels without changing the coordinator or message router.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, fields, replace
 
 from marketsim.market.market_data.arbitrage_publisher import ArbitrageInputsPublisher
@@ -20,7 +20,10 @@ from marketsim.market.market_data.observation_requirements import (
 )
 from marketsim.market.market_data.option_maker_publisher import OptionMakerInputsPublisher
 from marketsim.market.market_data.order_flow_publisher import OrderFlowPublisher
-from marketsim.market.market_data.participant_publisher import ParticipantViewPublisher
+from marketsim.market.market_data.participant_publisher import (
+    CompletedReportCache,
+    ParticipantViewPublisher,
+)
 from marketsim.market.market_data.participant_view import ParticipantReports, ParticipantView
 from marketsim.market.market_data.publisher import MarketViewPublisher
 from marketsim.market.market_data.shared_observations import SharedObservations
@@ -55,11 +58,14 @@ class ObservationService:
         tick: int,
         timings: PhaseTimings | None = None,
         providers: Iterable[ObservationProvider] | None = None,
+        pool_positions: Mapping[int, Mapping[int, int]] | None = None,
     ) -> None:
         self.day = day
         self.tick = tick
         self.timings = timings if timings is not None else PhaseTimings()
+        self._pool_positions = pool_positions or {}
         self._shared = SharedObservations(day=day, tick=tick)
+        self._completed_reports = CompletedReportCache()
         self._providers: dict[ObservationChannel, ObservationProvider] = {}
         view_fields = {field.name for field in fields(ParticipantView)}
         registered = self.default_providers() if providers is None else providers
@@ -154,6 +160,8 @@ class ObservationService:
                     day=self.day,
                     tick=self.tick,
                     previous_session_reports=previous_session_reports,
+                    report_cache=self._completed_reports,
+                    timings=self.timings,
                 )
             updates = {}
             for request in self.requests_for(agent):
@@ -163,6 +171,11 @@ class ObservationService:
                     kwargs["lookback"] = request.lookback
                 if provider.shared:
                     kwargs["shared"] = self._shared
+                if (
+                    request.channel == ObservationChannel.SCENARIO_SIGNALS
+                    and agent_id in self._pool_positions
+                ):
+                    kwargs["pool_positions"] = self._pool_positions[agent_id]
                 with self.timings.measure(f"decision.observations.{request.channel.value}"):
                     updates[request.channel.value] = provider.capture(
                         agent,
@@ -178,5 +191,9 @@ class ObservationService:
 
     def completed_reports(self, markets, *, agent_id: int) -> ParticipantReports:
         return ParticipantViewPublisher.completed_reports(
-            markets, agent_id=agent_id, day=self.day, tick=self.tick
+            markets,
+            agent_id=agent_id,
+            day=self.day,
+            tick=self.tick,
+            cache=self._completed_reports,
         )

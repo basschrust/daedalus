@@ -15,6 +15,7 @@ from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.messages import OrderInstruction
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.observation_requirements import (
     ObservationChannel,
     ObservationRequest,
@@ -32,13 +33,21 @@ if TYPE_CHECKING:
 
 
 class ZIAgentNotInformed(Agent):
+    decision_configuration_fields = Agent.decision_configuration_fields + (
+        "eta",
+        "lam",
+        "mean_volume",
+        "shade",
+    )
+    decision_state_fields = Agent.decision_state_fields + ("pv",)
+
     def information_requirements(self) -> tuple[ObservationRequest, ...]:
         return (ObservationRequest(ObservationChannel.SCENARIO_SIGNALS),)
 
     def __init__(
         self,
         *,
-        markets: list[Security],
+        markets: list[Security | InstrumentLifecycleView],
         repository: Repository,
         group: str = "ZINI",
         configuration: dict = None,
@@ -78,13 +87,6 @@ class ZIAgentNotInformed(Agent):
     def get_id(self) -> int:
         return self.agent_id
 
-    def estimate_fundamental(self, current_time: int) -> Price:
-        estimate = self.market.last_traded_price
-        print(
-            f"ZINI - It is time {current_time} with final I observed last traded price {estimate}, so my estimate is {estimate}"
-        )
-        return estimate
-
     def take_action(
         self,
         *,
@@ -120,9 +122,6 @@ class ZIAgentNotInformed(Agent):
                 )
                 # quantity = 3 if side == BUY else 5 # just for tests - use prime numbers to check splittings properly
 
-                # if estimate is None:
-                #     estimate = Price(self.estimate_fundamental(current_time=current_time))
-                # print(f"The estimate: {estimate}")
                 # print(f"Private values: {self.pv.values}")
                 estimate = market.last_traded_price
                 spread = Decimal(self.shade[1] - self.shade[0])

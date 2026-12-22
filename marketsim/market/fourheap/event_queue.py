@@ -9,8 +9,8 @@ late submission or command for a sealed tick is an error, never silently deferre
 from __future__ import annotations
 
 import hashlib
-from collections import defaultdict
-from dataclasses import replace
+from collections import Counter, defaultdict
+from dataclasses import dataclass, replace
 from json import dumps
 from threading import Lock
 from typing import TYPE_CHECKING
@@ -21,6 +21,73 @@ from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
     from marketsim.market.fourheap.order import Order
+
+
+@dataclass(frozen=True, slots=True)
+class SealedArrivals:
+    """Detached, exclusively owned arrivals for one already closed queue tick.
+
+    The tuple membership is fixed, but Order objects remain mutable: the
+    ordering stage assigns seq_num and matching subsequently owns them.
+    No clock, RNG object, lock, queue or pending future order is transferred.
+    """
+
+    asset_id: int | None
+    tick: int
+    seed: int
+    orders: tuple[Order, ...]
+    commands: tuple[Command, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class QueueOrdering:
+    """Identity-only ordering receipt; not another copy of exchange orders."""
+
+    asset_id: int | None
+    tick: int
+    seed: int
+    canonical_ids: tuple[int, ...]
+    shuffled_ids: tuple[int, ...]
+    shuffled_events: tuple[tuple[str, int | tuple[int, str]], ...] | None = None
+
+    def snapshot(self) -> dict:
+        """Preserve the existing public debug_snapshot format byte-for-value."""
+        result = {
+            "tick": self.tick,
+            "seed": self.seed,
+            "canonical_ids": self.canonical_ids,
+            "shuffled_ids": self.shuffled_ids,
+        }
+        if self.shuffled_events is not None:
+            result["shuffled_events"] = self.shuffled_events
+        return result
+
+    def validate_for(self, *, arrivals: SealedArrivals) -> None:
+        """Check the reply's clock and membership without rerunning priorities."""
+        if (self.asset_id, self.tick, self.seed) != (
+            arrivals.asset_id,
+            arrivals.tick,
+            arrivals.seed,
+        ):
+            raise ValueError("Queue ordering receipt disagrees with sealed arrivals")
+        expected = Counter(EventQueue._order_identity(order) for order in arrivals.orders)
+        if Counter(self.canonical_ids) != expected or Counter(self.shuffled_ids) != expected:
+            raise ValueError("Queue ordering receipt has different order membership")
+        if arrivals.commands:
+            expected_commands = Counter(
+                (type(command).__name__, command.identity) for command in arrivals.commands
+            )
+            mixed = self.shuffled_events
+            if (
+                mixed is None
+                or tuple(identity for kind, identity in mixed if kind == "Order")
+                != self.shuffled_ids
+                or Counter((kind, identity) for kind, identity in mixed if kind != "Order")
+                != expected_commands
+            ):
+                raise ValueError("Queue ordering receipt has different command membership")
+        elif self.shuffled_events is not None:
+            raise ValueError("Unexpected commands in queue ordering receipt")
 
 
 class _TrackedRandom:
@@ -193,7 +260,8 @@ class EventQueue:
         rng = counter_rng(tick_seed, "event_queue_priority", "order", order_id)
         return int(rng.bit_generator.random_raw())
 
-    def get_activities(self, current_time: int) -> list[Order | Command]:
+    def drain_sealed(self, *, current_time: int) -> SealedArrivals:
+        """Detach this tick only, after the managed global seal barrier."""
         context = TickContext.require(
             TickPhase.EXECUTION, asset_id=self.asset_id, tick=current_time
         )
@@ -204,10 +272,21 @@ class EventQueue:
             self._closed_through = max(self._closed_through, current_time)
             activities = self._scheduled_activities.pop(current_time, [])
             commands = list(self._scheduled_commands.pop(current_time, {}).values())
+            seed = self._tick_seed(current_time)
+        return SealedArrivals(self.asset_id, current_time, seed, tuple(activities), tuple(commands))
 
-        activities.sort(key=self._canonical_order_key)
-        canonical_ids = tuple(self._order_identity(order) for order in activities)
-        tick_seed = self._tick_seed(current_time)
+    @staticmethod
+    def order_sealed(*, arrivals: SealedArrivals) -> tuple[list[Order | Command], QueueOrdering]:
+        """The single ordering implementation, used locally or in a worker.
+
+        Address priorities by the same logical seed and order/command
+        identity as before. No process-specific RNG or mutable RNG stream.
+        """
+        TickContext.require(TickPhase.EXECUTION, asset_id=arrivals.asset_id, tick=arrivals.tick)
+        activities = list(arrivals.orders)
+        activities.sort(key=EventQueue._canonical_order_key)
+        canonical_ids = tuple(EventQueue._order_identity(order) for order in activities)
+        tick_seed = arrivals.seed
 
         def priority_key(event: Order | Command) -> tuple:
             if isinstance(event, COMMAND_TYPES):
@@ -216,33 +295,56 @@ class EventQueue:
                 identity = dumps(event.identity, separators=(",", ":"))
                 rng = counter_rng(tick_seed, "exchange_command_priority", identity, 0)
                 return int(rng.bit_generator.random_raw()), 1, event.identity
-            order_id = self._order_identity(event)
-            return self._order_priority(tick_seed, order_id), 0, order_id
+            order_id = EventQueue._order_identity(event)
+            return EventQueue._order_priority(tick_seed, order_id), 0, order_id
 
-        activities.extend(commands)
+        activities.extend(arrivals.commands)
         # Interleave orders and control requests by addressed priorities. Existing
         # order-only batches retain their exact historical ordering contract.
         activities.sort(key=priority_key)
         for seq_num, event in enumerate(activities, start=1):
             if not isinstance(event, COMMAND_TYPES):
                 event.seq_num = seq_num
-        self.last_batch = {
-            "tick": current_time,
-            "seed": tick_seed,
-            "canonical_ids": canonical_ids,
-            "shuffled_ids": tuple(
-                self._order_identity(event)
+        receipt = QueueOrdering(
+            asset_id=arrivals.asset_id,
+            tick=arrivals.tick,
+            seed=tick_seed,
+            canonical_ids=canonical_ids,
+            shuffled_ids=tuple(
+                EventQueue._order_identity(event)
                 for event in activities
                 if not isinstance(event, COMMAND_TYPES)
             ),
-        }
-        if commands:
-            self.last_batch["shuffled_events"] = tuple(
-                (type(event).__name__, event.identity)
-                if isinstance(event, COMMAND_TYPES)
-                else ("Order", self._order_identity(event))
-                for event in activities
-            )
+            shuffled_events=(
+                tuple(
+                    (type(event).__name__, event.identity)
+                    if isinstance(event, COMMAND_TYPES)
+                    else ("Order", EventQueue._order_identity(event))
+                    for event in activities
+                )
+                if arrivals.commands
+                else None
+            ),
+        )
+        return activities, receipt
+
+    def record_ordering(self, *, receipt: QueueOrdering) -> None:
+        """Publish the identity-only receipt to the owning queue's diagnostics."""
+        TickContext.require(TickPhase.EXECUTION, asset_id=self.asset_id, tick=receipt.tick)
+        with self._lock:
+            if (
+                receipt.asset_id != self.asset_id
+                or receipt.tick > self._closed_through
+                or receipt.seed != self._tick_seed(receipt.tick)
+            ):
+                raise ValueError("Queue ordering receipt belongs to a different sealed tick")
+            self.last_batch = receipt.snapshot()
+
+    def get_activities(self, current_time: int) -> list[Order | Command]:
+        """Sequential/standalone compatibility; uses the same ordering code."""
+        arrivals = self.drain_sealed(current_time=current_time)
+        activities, receipt = self.order_sealed(arrivals=arrivals)
+        self.record_ordering(receipt=receipt)
         return activities
 
     def debug_snapshot(self) -> dict:

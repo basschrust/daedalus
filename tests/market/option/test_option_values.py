@@ -1,6 +1,7 @@
 import pytest
 
 from marketsim.market import Price
+from tests.market_test_session import MarketTestSession
 
 
 def test_option_underlying(
@@ -55,7 +56,7 @@ def test_option_expiration_payoff(
     index_genius.last_traded_price = Price(underlying_price)
     option.current_day = option.expiration
 
-    premium = option.exercise()
+    premium = MarketTestSession.exercise(market=option)
 
     assert premium == Price(expected_premium)
     assert option.status == "expired"

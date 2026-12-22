@@ -13,6 +13,7 @@ from marketsim.market import FXRateProvider, Price
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.messages import OrderInstruction
+from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.observation_requirements import (
     ObservationChannel,
     ObservationRequest,
@@ -30,6 +31,18 @@ if TYPE_CHECKING:
 
 
 class WashTradingAgent(Agent):
+    decision_configuration_fields = Agent.decision_configuration_fields + (
+        "lam",
+        "manipulation_period_end",
+        "manipulation_period_start",
+        "manipulation_side",
+        "manipulation_type",
+        "mean_volume",
+        "q_max",
+        "spread",
+    )
+    decision_state_fields = Agent.decision_state_fields + ("price_to_reach", "quantity")
+
     requires_pool_positions = True
 
     def information_requirements(self) -> tuple[ObservationRequest, ...]:
@@ -38,7 +51,7 @@ class WashTradingAgent(Agent):
     def __init__(
         self,
         *,
-        markets: list[Security],
+        markets: list[Security | InstrumentLifecycleView],
         repository: Repository,
         configuration: dict | None = None,
         group: str = "WashTraders",

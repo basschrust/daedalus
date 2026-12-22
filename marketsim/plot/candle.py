@@ -5,6 +5,8 @@ import mplfinance as mpf
 import pandas as pd
 from matplotlib.patches import Rectangle
 
+from marketsim.utils.phase_timings import PhaseTimings
+
 
 def plot_candlestick_old(df, output_file: str):
     fig, axlist = mpf.plot(
@@ -94,7 +96,8 @@ def plot_candlestick(
 
     if output_file:
         Path(output_file).parent.mkdir(parents=True, exist_ok=True)
-        plt.savefig(output_file, dpi=150)
+        with PhaseTimings.report_measure("plot.savefig"):
+            plt.savefig(output_file, dpi=150)
 
     plt.close(fig)
 
@@ -184,6 +187,7 @@ def plot_candlestick_derivative(
 
     if output_file:
         Path(output_file).parent.mkdir(parents=True, exist_ok=True)
-        plt.savefig(output_file, dpi=150)
+        with PhaseTimings.report_measure("plot.savefig"):
+            plt.savefig(output_file, dpi=150)
 
     plt.close(fig)

@@ -2,42 +2,85 @@
 
 import pickle
 from collections import defaultdict
-from decimal import Decimal
+from decimal import Decimal, getcontext
+from os import _exit, getpid
+from pathlib import Path
+from time import monotonic, sleep
 from unittest.mock import Mock
 
+import pytest
+
+from marketsim.agent.helpers.rng import current_logical_time, random_value
 from marketsim.market.fourheap.event_queue import EventQueue
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
 from marketsim.market.price import Price
+from marketsim.simulator.decision_executor import AgentDecisionExecutor
 from marketsim.simulator.simulator import Simulator
-from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds
+from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds, order_owner
 from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.seed import LogicalTimeStreams
+from marketsim.utils.tick_phases import TickContext, TickPhase
 
 
 class Participant:
+    decision_configuration_fields = ("rendezvous", "fail", "expected_precision")
+    decision_state_fields = ("order_ids", "rng_streams", "pid", "calls")
+    decision_feedback_fields = ()
+
     def __init__(self, agent_id):
-        self.agent_id = agent_id
+        self.calls = 0
+        self.pid = None
+        self.rendezvous = None
+        self.fail = False
+        self.expected_precision = getcontext().prec
         self.group = "test"
         self.position = {7: 0}
         self.futures_position = {}
         self.futures_value = {}
         self.cash = {"PLN": Price(1000)}
-        self.base_currency = "PLN"
         self.order_ids = OwnedOrderIds(owner_id=agent_id)
         self.rng_streams = LogicalTimeStreams(agent_id)
         self.record_valuation = Mock()
-        self.portfolio = Mock(agent_id=agent_id)
+        self.portfolio = Mock(agent_id=agent_id, base_currency="PLN", current_day=0, current_time=0)
         self.on_execution = Mock()
-        self.settle_eod = Mock()
+        self.prepare_eod_settlement = Mock(return_value=None)
         self.value_eod = Mock()
         self.persist_eod = Mock()
+
+    @property
+    def agent_id(self) -> int:
+        return self.portfolio.agent_id
+
+    @property
+    def base_currency(self) -> str:
+        return self.portfolio.base_currency
 
     def information_requirements(self):
         return ()
 
     def take_action(self, *, market_views, participant_view, gateway):
-        from marketsim.agent.helpers.rng import random_value
-
+        self.calls += 1
+        self.pid = getpid()
+        if self.rendezvous is not None:
+            context = TickContext.current()
+            assert context is not None and context.phase is TickPhase.DECISION
+            assert context.agent_id == self.agent_id
+            assert current_logical_time() == (0, 0)
+            assert getcontext().prec == self.expected_precision
+            path = Path(self.rendezvous)
+            (path / f"started-{self.agent_id}").touch()
+            until = monotonic() + 10
+            while not (path / f"started-{3 - self.agent_id}").exists():
+                if monotonic() > until:
+                    raise RuntimeError("Subprocess strategies did not overlap")
+                sleep(0.01)
+            if self.agent_id == 1:
+                getcontext().prec = 31
+                while not (path / "finished-2").exists():
+                    if monotonic() > until:
+                        raise RuntimeError("Second worker never completed")
+                    sleep(0.01)
         quantity = 1 + int(10 * random_value(self, purpose="quantity", asset_id=7))
         gateway.submit_order(
             asset_id=7,
@@ -46,9 +89,15 @@ class Participant:
             quantity=quantity,
             price=Decimal(100),
         )
+        if self.rendezvous is not None:
+            (Path(self.rendezvous) / f"finished-{self.agent_id}").touch()
+        if self.fail == "crash":
+            _exit(17)
+        if self.fail:
+            raise ValueError("strategy failure")
 
 
-def scenario(tmp_path, *, enabled):
+def build_scenario(tmp_path: Path, *, enabled: bool) -> Simulator:
     sim = object.__new__(Simulator)
     sim.day = 0
     sim.current_time = 0
@@ -71,7 +120,8 @@ def scenario(tmp_path, *, enabled):
     market.reference_price = market.last_traded_price = Price(100)
     market.market_type = "continuous"
     market.logger = Mock()
-    market.agents = {i: Participant(i) for i in (1, 2)}
+    actors = {i: Participant(i) for i in (1, 2)}
+    market.agents = {i: RegisteredParticipant(agent_id=i, group="test") for i in actors}
     market.agent_groups = {"test"}
     market.orders_by_agent_type = {"test": defaultdict(int)}
     market.trade_stats = {}
@@ -94,14 +144,29 @@ def scenario(tmp_path, *, enabled):
     market.event_queue = EventQueue(rand_seed=123, asset_id=7)
     # The real matching engine/audits run, but unrelated DB/accounting is mocked.
     market.record_market_execution = Mock()
-    market.close_session = Mock()
+    market.eod_status = "open"
+
+    def close_session():
+        market.eod_status = "closing"
+
+    market.close_session = Mock(side_effect=close_session)
     market.finalize_session_prices = Mock()
-    market.settle_session_contract = Mock()
+    market.prepare_expiry = Mock(return_value=None)
     market.persist_eod = Mock()
     sim.markets = {7: market}
-    sim.agents = market.agents.copy()
+    sim.agents = actors
+    return sim
+
+
+def scenario(tmp_path: Path, *, enabled: bool) -> tuple:
+    sim = build_scenario(tmp_path, enabled=enabled)
+    market = sim.markets[7]
     sim.step()
+    first_pids = tuple(actor.pid for actor in sim.agents.values())
     sim.step()
+    assert tuple(actor.pid for actor in sim.agents.values()) == first_pids
+    assert all(actor.calls == 2 for actor in sim.agents.values())
+    assert sim._agent_decision_executor is None
     result = (
         market._submitted_order_records.copy(),
         market._executions.copy(),
@@ -113,7 +178,10 @@ def scenario(tmp_path, *, enabled):
     return result, sim._phase_timings
 
 
-def test_phase_profiling_preserves_real_matching_and_records_phase_totals(tmp_path):
+def test_phase_profiling_preserves_real_matching_and_records_phase_totals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "1")
     unprofiled, disabled = scenario(tmp_path / "off", enabled=False)
     profiled, enabled = scenario(tmp_path / "on", enabled=True)
     assert unprofiled == profiled
@@ -134,3 +202,81 @@ def test_phase_profiling_preserves_real_matching_and_records_phase_totals(tmp_pa
     assert rows["eod.contract_settlement.variation_margin"]["calls"] == 1
     assert rows["eod.portfolio_valuation"]["calls"] == 1
     assert "cpu_inclusive_seconds" in rows["decision"]
+
+
+@pytest.mark.parametrize("workers", [2, 4])
+def test_parallel_decisions_preserve_real_matching_and_timings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: int
+) -> None:
+    monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "1")
+    baseline, _ = scenario(tmp_path / "serial", enabled=True)
+    monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", str(workers))
+    result, timings = scenario(tmp_path / "parallel", enabled=True)
+    assert baseline == result
+    rows = {row["stage"]: row for row in timings.rows()}
+    assert rows["decision.parallel_workers"]["calls"] == 2
+    assert rows["decision.routing"]["calls"] == 4
+
+
+def test_workers_overlap_and_commit_in_registration_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "2")
+    sim = build_scenario(tmp_path, enabled=False)
+    market = sim.markets[7]
+    coordinator = getpid()
+    original_precision = getcontext().prec
+    for actor in sim.agents.values():
+        actor.rendezvous = tmp_path
+    sim.step()
+    pids = {actor.pid for actor in sim.agents.values()}
+    assert len(pids) == 2 and coordinator not in pids
+    assert set(sim._agent_decision_executor.worker_pids) == pids
+    assert getcontext().prec == original_precision
+    assert tuple(map(order_owner, market._submitted_order_records)) == tuple(sim.agents)
+    assert all(actor.calls == 1 for actor in sim.agents.values())
+    sim._close_agent_decisions()
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize("profile", [False, True])
+def test_failed_strategy_never_routes_any_outbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: int, profile: bool
+) -> None:
+    monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", str(workers))
+    sim = build_scenario(tmp_path, enabled=profile)
+    sim._session_state = "ready"
+    market = sim.markets[7]
+    sim.agents[2].fail = True
+    with pytest.raises(ValueError, match="strategy failure"):
+        sim.step()
+    assert not market._submitted_order_records
+    assert not market._executions
+    assert sim.current_time == 0
+    assert sim._agent_decision_executor is None
+    assert sim._session_state == "failed"
+    with pytest.raises(RuntimeError, match="ready session"):
+        sim.step()
+
+
+@pytest.mark.parametrize("value", ["", "0", "-1", "2.5", "invalid"])
+def test_invalid_worker_count_rejected(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv(AgentDecisionExecutor.ENV_VAR, value)
+    with pytest.raises(ValueError, match="positive integer"):
+        AgentDecisionExecutor.configured_workers()
+
+
+@pytest.mark.parametrize("profile", [False, True])
+def test_worker_crash_never_routes_and_closes_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: bool
+) -> None:
+    monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "2")
+    sim = build_scenario(tmp_path, enabled=profile)
+    sim._session_state = "ready"
+    sim.agents[2].fail = "crash"
+    with pytest.raises(RuntimeError, match="Decision worker exited"):
+        sim.step()
+    assert sim._session_state == "failed"
+    assert sim._agent_decision_executor is None
+    assert not sim.markets[7]._submitted_order_records
+    assert sim.current_time == 0

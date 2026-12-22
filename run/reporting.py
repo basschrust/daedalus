@@ -24,6 +24,7 @@ _SOURCE_COMMIT = (
     git_commit(_ROOT)
     if Path(sys.argv[0]).name == "simulation_main.py"
     and "DAEDALUS_ENSEMBLE_WORKER" not in os.environ
+    and "DAEDALUS_BENCHMARK_WORKER" not in os.environ
     and "PYTEST_CURRENT_TEST" not in os.environ
     else None
 )
@@ -50,8 +51,11 @@ def _source_scenario_from_command_line() -> str | None:
 
 
 def _should_register_simulation() -> bool:
-    """Pytest and ensemble workers must not write the shared registry."""
-    return "PYTEST_CURRENT_TEST" not in os.environ and "DAEDALUS_ENSEMBLE_WORKER" not in os.environ
+    """Private test, ensemble and benchmark runs must not write the shared registry."""
+    return not any(
+        flag in os.environ
+        for flag in ("PYTEST_CURRENT_TEST", "DAEDALUS_ENSEMBLE_WORKER", "DAEDALUS_BENCHMARK_WORKER")
+    )
 
 
 def _record_standalone_timing(run_dir: Path, scenario: str | None) -> None:

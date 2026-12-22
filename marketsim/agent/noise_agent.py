@@ -16,6 +16,7 @@ from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
 from marketsim.market.historical_volume import historical_volume
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.market_view import MarketView
 from marketsim.market.market_data.observation_requirements import (
     ObservationChannel,
@@ -101,13 +102,30 @@ class NoiseAgent(Agent):
     Noise agent - aware only of last traded price and his own position (but this also only roughly)
     """
 
+    decision_configuration_fields = Agent.decision_configuration_fields + (
+        "q_max",
+        "lam",
+        "mean_volume",
+        "mean_spread",
+        "withdraw_old",
+        "validity_period",
+        "future_explicit_limits",
+        "future_historical_volume",
+        "option_historical_volume",
+    )
+    decision_state_fields = Agent.decision_state_fields + (
+        "private_values",
+        "future_daily_volume",
+        "option_daily_orders",
+    )
+
     def information_requirements(self) -> tuple[ObservationRequest, ...]:
         return (ObservationRequest(ObservationChannel.TRADING_CALIBRATION),)
 
     def __init__(
         self,
         *,
-        markets: list[Security],
+        markets: list[Security | InstrumentLifecycleView],
         repository: Repository,
         configuration: dict | None = None,
         group: str = "Noise",
@@ -175,9 +193,6 @@ class NoiseAgent(Agent):
 
     def get_id(self) -> int:
         return self.agent_id
-
-    def estimate_fundamental(self, current_time: int) -> Price:
-        raise  # should not be used for noise agent
 
     def take_action(
         self,

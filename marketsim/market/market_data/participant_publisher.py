@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from decimal import Decimal
 
 from marketsim.market.market_data.participant_view import (
@@ -15,6 +16,7 @@ from marketsim.market.market_data.participant_view import (
     PendingCommandView,
     PositionView,
 )
+from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
 
@@ -33,92 +35,106 @@ class ParticipantViewPublisher:
         day: int,
         tick: int,
         previous_session_reports: ParticipantReports | None = None,
+        report_cache: CompletedReportCache | None = None,
+        timings: PhaseTimings | None = None,
     ) -> ParticipantView:
         context = TickContext.require_owner(agent_id, tick=tick)
         if context is None or context.day != day or agent.agent_id != agent_id:
             raise RuntimeError("Private participant view requires its owner's decision context")
+        timings = timings if timings is not None else PhaseTimings()
         positions = []
-        for asset_id in sorted(set(agent.position) | set(agent.futures_position)):
-            future = agent.futures_value.get(asset_id, {})
-            positions.append(
-                PositionView(
-                    asset_id=int(asset_id),
-                    quantity=int(agent.position.get(asset_id, 0)),
-                    futures_quantity=int(agent.futures_position.get(asset_id, 0)),
-                    collateral=cls._decimal(future.get("collateral", 0)),
-                    unsettled_pnl=cls._decimal(future.get("unsettled_pnl", 0)),
-                    average_initial_price=(
-                        cls._decimal(future["avg_initial_price"])
-                        if "avg_initial_price" in future
-                        else None
-                    ),
-                    settlement_price=(
-                        cls._decimal(future["settlement_price"])
-                        if "settlement_price" in future
-                        else None
-                    ),
+        with timings.measure("decision.observations.participant.positions"):
+            for asset_id in sorted(set(agent.position) | set(agent.futures_position)):
+                future = agent.futures_value.get(asset_id, {})
+                positions.append(
+                    PositionView(
+                        asset_id=int(asset_id),
+                        quantity=int(agent.position.get(asset_id, 0)),
+                        futures_quantity=int(agent.futures_position.get(asset_id, 0)),
+                        collateral=cls._decimal(future.get("collateral", 0)),
+                        unsettled_pnl=cls._decimal(future.get("unsettled_pnl", 0)),
+                        average_initial_price=(
+                            cls._decimal(future["avg_initial_price"])
+                            if "avg_initial_price" in future
+                            else None
+                        ),
+                        settlement_price=(
+                            cls._decimal(future["settlement_price"])
+                            if "settlement_price" in future
+                            else None
+                        ),
+                    )
                 )
-            )
         orders = []
         pending_commands = []
-        for asset_id, market in sorted(markets.items()):
-            if agent_id not in market.agents:
-                continue
-            if market.status != "active" or market.current_day != day or not market.is_tradable:
-                continue
-            for observation in market.own_open_orders(agent_id=agent_id, current_time=tick):
-                # The root submission record contains the original immutable
-                # limit price, including for all its split resting descendants.
-                record = market._submitted_order_records[observation.root_order_id]
-                if record["agent_id"] != agent_id:
-                    raise AssertionError("Own order observation references a foreign root")
-                orders.append(
-                    OwnOrderView(
-                        asset_id=asset_id,
-                        order_id=observation.order_id,
-                        root_order_id=observation.root_order_id,
-                        order_type=observation.order_type,
-                        price=cls._decimal(record["price"]),
-                        quantity=int(observation.quantity),
-                        arrival_tick=observation.time,
-                        valid_until=observation.valid_until,
-                        awaiting_arrival=observation.awaiting_arrival,
-                    )
+        with timings.measure("decision.observations.participant.orders_and_pending"):
+            for asset_id, market in sorted(markets.items()):
+                if agent_id not in market.agents:
+                    continue
+                if market.status != "active" or market.current_day != day or not market.is_tradable:
+                    continue
+                with timings.measure("decision.observations.participant.open_orders"):
+                    for observation in market.own_open_orders(agent_id=agent_id, current_time=tick):
+                        # The root submission record contains the original immutable
+                        # limit price, including for all its split resting descendants.
+                        record = market._submitted_order_records[observation.root_order_id]
+                        if record["agent_id"] != agent_id:
+                            raise AssertionError("Own order observation references a foreign root")
+                        orders.append(
+                            OwnOrderView(
+                                asset_id=asset_id,
+                                order_id=observation.order_id,
+                                root_order_id=observation.root_order_id,
+                                order_type=observation.order_type,
+                                price=cls._decimal(record["price"]),
+                                quantity=int(observation.quantity),
+                                arrival_tick=observation.time,
+                                valid_until=observation.valid_until,
+                                awaiting_arrival=observation.awaiting_arrival,
+                            )
+                        )
+                with timings.measure("decision.observations.participant.pending_commands"):
+                    for command in market.event_queue.own_pending_commands(
+                        agent_id=agent_id, current_time=tick
+                    ):
+                        new_price = getattr(command, "new_price", None)
+                        pending_commands.append(
+                            PendingCommandView(
+                                asset_id=asset_id,
+                                arrival_tick=command.time,
+                                request_id=command.request_id,
+                                command_type=type(command).__name__,
+                                root_order_id=getattr(command, "root_order_id", None),
+                                replacement_order_id=getattr(command, "replacement_order_id", None),
+                                new_price=cls._decimal(new_price)
+                                if new_price is not None
+                                else None,
+                                new_total_quantity=getattr(command, "new_total_quantity", None),
+                                resting_before_tick=getattr(command, "resting_before_tick", None),
+                                root_order_ids=getattr(command, "root_order_ids", None),
+                            )
+                        )
+        with timings.measure("decision.observations.participant.completed_reports"):
+            if tick == 0:
+                reports = previous_session_reports
+                if reports is not None and (reports.agent_id, reports.day) != (agent_id, day - 1):
+                    raise RuntimeError("Carried reports belong to another participant or session")
+            else:
+                reports = cls.completed_reports(
+                    markets, agent_id=agent_id, day=day, tick=tick - 1, cache=report_cache
                 )
-            for command in market.event_queue.own_pending_commands(
-                agent_id=agent_id, current_time=tick
-            ):
-                new_price = getattr(command, "new_price", None)
-                pending_commands.append(
-                    PendingCommandView(
-                        asset_id=asset_id,
-                        arrival_tick=command.time,
-                        request_id=command.request_id,
-                        command_type=type(command).__name__,
-                        root_order_id=getattr(command, "root_order_id", None),
-                        replacement_order_id=getattr(command, "replacement_order_id", None),
-                        new_price=cls._decimal(new_price) if new_price is not None else None,
-                        new_total_quantity=getattr(command, "new_total_quantity", None),
-                        resting_before_tick=getattr(command, "resting_before_tick", None),
-                        root_order_ids=getattr(command, "root_order_ids", None),
-                    )
-                )
-        if tick == 0:
-            reports = previous_session_reports
-            if reports is not None and (reports.agent_id, reports.day) != (agent_id, day - 1):
-                raise RuntimeError("Carried reports belong to another participant or session")
-        else:
-            reports = cls.completed_reports(markets, agent_id=agent_id, day=day, tick=tick - 1)
+        with timings.measure("decision.observations.participant.cash"):
+            cash_balances = tuple(
+                CashBalanceView(str(currency), cls._decimal(amount))
+                for currency, amount in sorted(agent.cash.items())
+            )
         return ParticipantView(
             agent_id=agent_id,
             day=day,
             tick=tick,
             base_currency=str(agent.base_currency),
             positions=tuple(positions),
-            cash_balances=tuple(
-                CashBalanceView(str(currency), cls._decimal(amount))
-                for currency, amount in sorted(agent.cash.items())
-            ),
+            cash_balances=cash_balances,
             open_orders=tuple(orders),
             pending_commands=tuple(pending_commands),
             reports=reports,
@@ -126,7 +142,13 @@ class ParticipantViewPublisher:
 
     @classmethod
     def completed_reports(
-        cls, markets, *, agent_id: int, day: int, tick: int
+        cls,
+        markets,
+        *,
+        agent_id: int,
+        day: int,
+        tick: int,
+        cache: CompletedReportCache | None = None,
     ) -> ParticipantReports:
         """Read the previous decision tick, or the just-settled tick at valuation."""
         context = TickContext.require(TickPhase.DECISION, TickPhase.VALUATION)
@@ -149,29 +171,39 @@ class ParticipantViewPublisher:
                 or agent_id not in market.agents
             ):
                 continue
-            arrivals.extend(cls._arrivals(market, agent_id=agent_id, day=day, tick=tick))
-            executions.extend(cls._executions(market, agent_id=agent_id, day=day, tick=tick))
-            acknowledgements.extend(
-                cls._acknowledgements(market, agent_id=agent_id, day=day, tick=tick)
+            reports = (
+                cache.for_market(market=market, day=day, tick=tick, agent_id=agent_id)
+                if cache is not None
+                else cls._market_reports(market, day=day, tick=tick, agent_id=agent_id).get(
+                    agent_id
+                )
             )
+            if reports is not None:
+                arrivals.extend(reports.arrivals)
+                executions.extend(reports.executions)
+                acknowledgements.extend(reports.acknowledgements)
         return ParticipantReports(
             agent_id, day, tick, tuple(arrivals), tuple(executions), tuple(acknowledgements)
         )
 
     @classmethod
-    def _arrivals(
-        cls, market, *, agent_id: int, day: int, tick: int
-    ) -> tuple[OrderArrivalView, ...]:
-        results = []
+    def _market_reports(
+        cls, market, *, day: int, tick: int, agent_id: int | None = None
+    ) -> dict[int, ParticipantReports]:
+        """Scan each completed audit tail once, partitioning detached rows by owner."""
+        arrivals: dict[int, list[OrderArrivalView]] = defaultdict(list)
+        executions: dict[int, list[OwnExecutionView]] = defaultdict(list)
+        acknowledgements: dict[int, list[CommandAcknowledgement]] = defaultdict(list)
         for arrival_tick, event_seq, order_id in reversed(market._order_arrivals):
             if arrival_tick < tick:
                 break
             if arrival_tick != tick:
                 continue
             record = market._submitted_order_records[order_id]
-            if record["agent_id"] != agent_id:
+            owner = record["agent_id"]
+            if agent_id is not None and owner != agent_id:
                 continue
-            results.append(
+            arrivals[owner].append(
                 OrderArrivalView(
                     asset_id=market.asset_id,
                     day=day,
@@ -183,27 +215,20 @@ class ParticipantViewPublisher:
                     quantity=int(record["quantity"]),
                 )
             )
-        return tuple(reversed(results))
-
-    @classmethod
-    def _executions(
-        cls, market, *, agent_id: int, day: int, tick: int
-    ) -> tuple[OwnExecutionView, ...]:
-        # Walk only the requested tick's audit tail, not the entire session tape.
-        results = []
         for row in reversed(market._executions):
             if (row["day"], row["time_tick"]) < (day, tick):
                 break
             if (row["day"], row["time_tick"]) != (day, tick):
                 continue
             for side, prefix in ((1, "buy"), (-1, "sell")):
-                if row[f"{prefix}_agent_id"] != agent_id:
+                owner = row[f"{prefix}_agent_id"]
+                if agent_id is not None and owner != agent_id:
                     continue
                 order_id = row[f"{prefix}_order_id"]
                 record = market._submitted_order_records.get(order_id)
                 if record is None:
                     record = market._order_remainders[order_id]
-                results.append(
+                executions[owner].append(
                     OwnExecutionView(
                         asset_id=market.asset_id,
                         day=day,
@@ -216,20 +241,16 @@ class ParticipantViewPublisher:
                         quantity=int(row["quantity"]),
                     )
                 )
-        return tuple(sorted(results, key=lambda report: (report.event_seq, -report.order_type)))
-
-    @staticmethod
-    def _acknowledgements(
-        market, *, agent_id: int, day: int, tick: int
-    ) -> tuple[CommandAcknowledgement, ...]:
-        results = []
         for result in reversed(market._exchange_command_results):
             command = result.command
             if (command.day, command.time) < (day, tick):
                 break
-            if (command.day, command.time, command.agent_id) != (day, tick, agent_id):
+            if (command.day, command.time) != (day, tick):
                 continue
-            results.append(
+            owner = command.agent_id
+            if agent_id is not None and owner != agent_id:
+                continue
+            acknowledgements[owner].append(
                 CommandAcknowledgement(
                     asset_id=command.asset_id,
                     day=day,
@@ -245,4 +266,49 @@ class ParticipantViewPublisher:
                     event_seq=result.event_seq,
                 )
             )
-        return tuple(reversed(results))
+        return {
+            owner: ParticipantReports(
+                owner,
+                day,
+                tick,
+                tuple(reversed(arrivals.get(owner, ()))),
+                tuple(
+                    sorted(
+                        executions.get(owner, ()),
+                        key=lambda report: (report.event_seq, -report.order_type),
+                    )
+                ),
+                tuple(reversed(acknowledgements.get(owner, ()))),
+            )
+            for owner in arrivals.keys() | executions.keys() | acknowledgements.keys()
+        }
+
+
+class CompletedReportCache:
+    """Tick-local, trusted owner partition of completed reports; never sent to agents."""
+
+    def __init__(self) -> None:
+        self._reports: dict[tuple[int, int, int], dict[int, ParticipantReports]] = {}
+
+    def for_market(
+        self, *, market, day: int, tick: int, agent_id: int
+    ) -> ParticipantReports | None:
+        # The publisher has already checked the authenticated owner, membership
+        # and permitted report clock. Recheck ownership at this private boundary.
+        context = TickContext.require(TickPhase.DECISION, TickPhase.VALUATION)
+        if context is None or context.day != day:
+            raise RuntimeError("Completed reports require a managed session")
+        if context.phase is TickPhase.DECISION:
+            TickContext.require_owner(agent_id)
+            if tick != context.tick - 1:
+                raise RuntimeError("Decision reports must come from the preceding tick")
+        elif tick != context.tick:
+            raise RuntimeError("Valuation reports must come from the settled tick")
+        if agent_id not in market.agents:
+            raise RuntimeError("Participant is not registered at this market")
+        key = (id(market), day, tick)
+        if key not in self._reports:
+            self._reports[key] = ParticipantViewPublisher._market_reports(
+                market, day=day, tick=tick
+            )
+        return self._reports[key].get(agent_id)

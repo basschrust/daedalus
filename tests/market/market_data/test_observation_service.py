@@ -119,6 +119,10 @@ def test_generic_requests_use_registered_providers_and_private_owner_scope():
         "decision.observations": 2,
         "decision.observations.order_flow": 2,
         "decision.observations.participant": 2,
+        "decision.observations.participant.positions": 2,
+        "decision.observations.participant.cash": 2,
+        "decision.observations.participant.orders_and_pending": 2,
+        "decision.observations.participant.completed_reports": 2,
         "decision.observations.strategy_inputs": 2,
     }
 

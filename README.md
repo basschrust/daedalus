@@ -245,6 +245,82 @@ Each invocation creates a distinct directory such as `reports/rebuild_0001/`, `r
 
 **Limitations:** Extensions require a checkpoint created by this version at the **final EOD** of a local DuckDB simulation. Older completed runs with only an intermediate checkpoint cannot safely be extended. The same Python version, dependency versions, and Daedalus source fingerprint are required. Dates follow the original trading calendar; existing derivative contracts are preserved, but additional listings are not created automatically. For instruments denominated in a foreign currency, corresponding FX rates must also cover the added sessions. Extension stages store independent DuckDB copies, so plan for extra disk space.
 
+## Concurrent agent decisions (within a simulation)
+
+The default remains sequential. To enable the decision worker pool on Windows:
+
+```powershell
+$env:DAEDALUS_AGENT_WORKERS = "4"
+python -m run.simulation_main --dataset wig20
+```
+
+Or set `DAEDALUS_AGENT_WORKERS=4` in the local `.env`. Set it back to `1`
+for sequential decisions. Observations, order routing and accounting remain
+coordinator-owned; every decision completes before routing begins. Matching
+can independently be assigned to market workers (see below).
+The existing ensemble `--workers` option continues to control independent
+simulation processes, not the in-simulation decision pool.
+
+With more than one agent worker, CPU-bound decisions use independent spawned
+processes that remain alive across trading sessions. Each session refreshes
+detached strategy replicas and observation caches from authoritative state.
+Profile before enabling multiple workers in production. See
+[the decision concurrency design](docs/parallel_agent_decisions.md).
+
+## Concurrent market matching (within a simulation)
+
+The default remains the sequential Python matching path. Independently of the
+agent setting, choose a positive number of market workers in the local `.env`:
+
+```dotenv
+DAEDALUS_AGENT_WORKERS=4
+DAEDALUS_MARKET_WORKERS=4
+DAEDALUS_PROFILE_PHASES=true
+```
+
+On Windows PowerShell, the equivalent temporary setting is:
+
+```powershell
+$env:DAEDALUS_MARKET_WORKERS = "4"
+python -m run.simulation_main --dataset wig20
+```
+
+With more than one tradable market, persistent spawned processes own distinct
+market books, run expiry before observations, then order and match sealed
+batches after decisions. Only the closed tick's unordered arrivals and its
+logical priority seed are transferred; future instructions remain in the
+coordinator's EventQueue. The worker sends only net resting-order additions,
+updates and removals, plus exact quotes and its incremental audit; the master
+maintains a persistent read-only replica in the original book traversal order.
+The coordinator validates every market delta before applying results in the
+original market traversal order, publishes all traded prices and dependent
+marks, then settles and values portfolios. Non-tradable indices remain in the coordinator. Worker
+counts do not enter economic identity, order priority or RNG generation.
+
+Set `DAEDALUS_MARKET_WORKERS=1` for the original sequential path. The market
+pool, decision pool and ensemble pool are separate; consider the combined
+CPU and memory budget. Profiling also writes `market_ipc_timings.csv` with
+daily request/response payload volumes and full-equivalent versus incremental
+resting-order counts. Profile before expecting a speedup. See
+[the market concurrency design](docs/parallel_market_execution.md).
+
+## Stage 4.g worker-scaling acceptance
+
+Run the controlled worker matrix from an existing frozen-input simulation:
+
+```powershell
+python -m run.benchmark_workers "output\run_20261221_193737"
+```
+
+The example directory must be replaced with your chosen completed run.
+The command runs 1/1, 4/1, 4/4, 4/8, 8/4 and 8/8 agent/market workers
+sequentially plus an EoD checkpoint replay from 8/8 to 1/1. It uses identical
+resolved inputs, enables profiling and full accounting reconciliation, and
+compares traded ledgers, all published marks, calibration and daily audit
+fingerprints. No fresh market-data preparation or .env edits are needed.
+See [Stage 4.g acceptance](docs/stage4g_acceptance.md) for the matrix,
+custom worker counts, interpretation and completion criteria.
+
 ## Parallel ensembles (independent processes)
 
 ### Recovering an interrupted ensemble

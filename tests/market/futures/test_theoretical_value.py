@@ -28,10 +28,7 @@ def test_future_theoretical_value(instrument_class, expected):
 
     assert future.calculate_theoretical_value() == expected
 
-    if instrument_class == "index":
-        underlying.calculate_value.assert_called_once_with()
-    else:
-        underlying.calculate_value.assert_not_called()
+    underlying.calculate_value.assert_not_called()
 
 
 def test_future_theoretical_value_ignores_own_market_price():

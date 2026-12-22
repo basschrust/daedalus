@@ -1,10 +1,12 @@
 """Exercise the real Simulator construction and registration with small actors."""
 
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
 from marketsim.simulator import simulator as simulator_module
 from marketsim.simulator.simulator import Simulator
 from marketsim.utils.distributed_ids import StableIdPlan, agent_actor_key, market_actor_key
@@ -20,14 +22,18 @@ class Market:
         self.short_name = name
         self.instrument_class = kind
         self.is_tradable = kind != "index"
+        self.status = "active"
+        self.currency = "PLN"
+        self.last_traded_price = Decimal(100)
+        self.simulation_dates = None
         self.historical_ohlcv = historical_ohlcv
         self.agents = {}
         self.underlying = kwargs.get("underlying")
         self.components = kwargs.get("components", {})
         self.strike = kwargs.get("derivatives_config", {}).get("strike")
 
-    def add_agents(self, agents):
-        self.agents.update({agent.agent_id: agent for agent in agents})
+    def register_participant(self, *, agent_id: int, group: str) -> None:
+        self.agents[agent_id] = RegisteredParticipant(agent_id=agent_id, group=group)
 
 
 class Agent:
@@ -41,6 +47,9 @@ class Agent:
 
     def get_id(self):
         return self.agent_id
+
+    def bind_market_lifecycle(self, *, views: dict) -> None:
+        self.markets = {asset_id: views[asset_id] for asset_id in self.markets}
 
 
 @pytest.fixture

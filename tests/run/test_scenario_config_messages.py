@@ -150,3 +150,22 @@ def test_bad_historical_csv_is_reported_before_output(tmp_path, monkeypatch, cap
     assert "missing columns" in captured
     assert "Traceback" not in captured
     assert not (tmp_path / "output").exists()
+
+
+def test_legacy_simulator_parameters_are_not_forwarded_to_constructor() -> None:
+    """Old scenario files still load; agent-level activity remains untouched."""
+    agents = {"noise": {"agent_class": "NoiseAgent", "number": 1, "config": {"lam": 0.8}}}
+    settings = {
+        "sim_time": 5,
+        "seed": 67,
+        "lam": 0.1,
+        "mean": 100.0,
+        "r": 0.6,
+        "shock_var": 10,
+        "agents": agents,
+    }
+    assert cli.kwargs_for(cli.Simulator, settings) == {
+        "sim_time": 5,
+        "seed": 67,
+        "agents": agents,
+    }

@@ -8,6 +8,7 @@ from marketsim.agent.helpers.rng import choice
 from marketsim.market import FXRateProvider, Price
 from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.messages import OrderInstruction
+from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.observation_requirements import (
     ObservationChannel,
     ObservationRequest,
@@ -26,13 +27,19 @@ if TYPE_CHECKING:
 
 
 class SpoofingAgent(Agent):
+    decision_configuration_fields = Agent.decision_configuration_fields + (
+        "order_size",
+        "spoofing_size",
+        "spoofing_times",
+    )
+
     def information_requirements(self) -> tuple[ObservationRequest, ...]:
         return (ObservationRequest(ObservationChannel.SCENARIO_SIGNALS),)
 
     def __init__(
         self,
         *,
-        markets: list[Security],
+        markets: list[Security | InstrumentLifecycleView],
         repository: Repository,
         configuration: dict | None = None,
         group: str = "Spoofers",
@@ -86,17 +93,6 @@ class SpoofingAgent(Agent):
 
     def get_id(self) -> int:
         return self.agent_id
-
-    def estimate_fundamental(self, asset_id: int):
-        mean, r, T = self.markets[asset_id].get_info()
-        t = self.markets[asset_id].get_time()
-        val = self.markets[asset_id].get_fundamental_value()
-
-        rho = (1 - r) ** (T - t)
-
-        estimate = (1 - rho) * mean + rho * val
-        # print(f'It is time {t} with final time {T} and I observed {val} and my estimate is {rho, estimate}')
-        return estimate
 
     def take_action(
         self,

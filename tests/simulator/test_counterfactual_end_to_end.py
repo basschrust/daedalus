@@ -10,6 +10,10 @@ import pytest
 import yaml
 
 from marketsim.analysis.counterfactual import compare_runs, validate_counterfactual
+from marketsim.market.market_data.lifecycle_view import (
+    InstrumentLifecycleView,
+    RegisteredParticipant,
+)
 
 
 def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
@@ -61,7 +65,11 @@ def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
         "agents": {"noise": noise},
     }
 
-    def run(name, *, added=None, pause=False, perturbation=0):
+    monkeypatch.setenv("DAEDALUS_CHECKPOINT_EVERY", "1")
+
+    def run(name, *, added=None, pause=False, perturbation=0, workers=1, market_workers=1):
+        monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", str(workers))
+        monkeypatch.setenv("DAEDALUS_MARKET_WORKERS", str(market_workers))
         directory = tmp_path / name
         directory.mkdir()
         settings = deepcopy(config)
@@ -78,6 +86,10 @@ def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
             random.random()
             np.random.random()
         sim = DailyCalibratedSimulator(output_dir=directory, **settings)
+        for agent in sim.agents.values():
+            assert all(type(view) is InstrumentLifecycleView for view in agent.markets.values())
+        for market in sim.markets.values():
+            assert all(type(member) is RegisteredParticipant for member in market.agents.values())
         # Sample the actual registered agents' addressed inputs at corresponding
         # logical coordinates, including draws on the second simulation day.
         random_inputs = tuple(
@@ -98,6 +110,10 @@ def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
             assert not run_days(simulator=sim, stop_after_day=1)
             random.seed(999)
             np.random.seed(888)
+            assert sim._agent_decision_executor is None
+            assert sim._market_execution_executor is None
+            monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "2")
+            monkeypatch.setenv("DAEDALUS_MARKET_WORKERS", "1")
             assert resume_run(run_dir=directory)
         else:
             assert run_days(simulator=sim)
@@ -111,8 +127,12 @@ def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
             "passive",
             added={"agent_class": "PassiveAgent", "number": 1, "markets": "ALL"},
             perturbation=21,
+            workers=4,
+            market_workers=2,
         )
-        replay, inputs_replay = run("replay", pause=True, perturbation=37)
+        replay, inputs_replay = run(
+            "replay", pause=True, perturbation=37, workers=3, market_workers=2
+        )
         # Positive control: an ordinary active agent is enough to demonstrate
         # that the validation workflow is sensitive to real order flow.
         # Coverage is enforced per group; one additional agent cannot satisfy
@@ -122,7 +142,7 @@ def test_counterfactual_trading_and_checkpoint_replay(tmp_path, monkeypatch):
             "number": 1,
             "config": {**noise["config"], "min_noise_agents_per_stock": 1},
         }
-        active, inputs_c = run("active", added=active_group, perturbation=51)
+        active, inputs_c = run("active", added=active_group, perturbation=51, market_workers=2)
         assert inputs_a == inputs_b == inputs_replay == inputs_c
         control, intervention = validate_counterfactual(baseline, passive, active)
         assert control.passed and control.matches == (True, True, True)

@@ -6,6 +6,8 @@ and causality tests must use Agent.take_action through the real gateway.
 """
 
 import math
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from marketsim.agent import hbl_agent
 from marketsim.agent.arbitrageur import IndexFuturesArbitrageAgent
@@ -30,6 +32,35 @@ from marketsim.utils.tick_phases import TickContext
 
 class StandaloneActions:
     """Only for test doubles that intentionally do not model an exchange."""
+
+    @staticmethod
+    def coordinator_agents(*, markets: dict, actors: dict) -> dict:
+        """Register fixture-only resting counterparties with the coordinator.
+
+        Their mocked portfolios still receive real settlement calls. They take
+        no decision action and cannot introduce additional orders.
+        """
+        result = dict(actors)
+        for market in markets.values():
+            for identity, member in market.agents.items():
+                if identity in result:
+                    continue
+                peer = SimpleNamespace(
+                    agent_id=identity,
+                    group=member.group,
+                    portfolio=Mock(agent_id=identity),
+                    on_execution=Mock(),
+                )
+                peer.position = {}
+                peer.futures_position = {}
+                peer.futures_value = {}
+                peer.cash = {}
+                peer.base_currency = "PLN"
+                peer.information_requirements = Mock(return_value=())
+                peer.take_action = Mock()
+                peer.record_valuation = Mock()
+                result[identity] = peer
+        return result
 
     @classmethod
     def run(cls, agent, current_time: int):

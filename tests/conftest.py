@@ -10,6 +10,7 @@ from marketsim.agent import Agent, HBLAgent, MMZOHAgent, MomentumAgent, NoiseAge
 from marketsim.database.connectors.duckdb_storage import Repository
 from marketsim.market import FXRateProvider, Index, Option, Price, Security, Stock
 from marketsim.market.fourheap.order import Order
+from tests.market_test_session import MarketTestSession
 
 BUY = 1
 SELL = -1
@@ -458,8 +459,8 @@ def agent_mm(
 
 @pytest.fixture
 def agent_3k_mit_2k_tnt(agent_noise: Agent, stock_mit: Security, stock_tnt: Security):
-    stock_tnt.add_agents([agent_noise])
-    stock_mit.add_agents([agent_noise])
+    MarketTestSession.register(market=stock_tnt, agents=[agent_noise])
+    MarketTestSession.register(market=stock_mit, agents=[agent_noise])
     agent_noise.sod()
     agent_noise.position[stock_tnt.asset_id] = 2000
     agent_noise.eod()
@@ -488,7 +489,7 @@ def agent_long_call_option_expiration_day(
         repository=repository,
         fx_rate_provider=fx_rate_provider,
     )
-    option_call_at_expiration_itm.add_agents([agent])
+    MarketTestSession.register(market=option_call_at_expiration_itm, agents=[agent])
     agent.position[option_call_at_expiration_itm.asset_id] = 10
 
     return agent
@@ -507,7 +508,7 @@ def agent_long_put_option_expiration_day(
         repository=repository,
         fx_rate_provider=fx_rate_provider,
     )
-    option_put_at_expiration_itm.add_agents([agent])
+    MarketTestSession.register(market=option_put_at_expiration_itm, agents=[agent])
     agent.position[option_put_at_expiration_itm.asset_id] = 10
 
     return agent
@@ -526,7 +527,7 @@ def agent_long_call_option_expiration_day_otm(
         repository=repository,
         fx_rate_provider=fx_rate_provider,
     )
-    option_call_at_expiration_otm.add_agents([agent])
+    MarketTestSession.register(market=option_call_at_expiration_otm, agents=[agent])
     agent.position[option_call_at_expiration_otm.asset_id] = 10
 
     return agent
@@ -545,7 +546,7 @@ def agent_long_put_option_expiration_day_otm(
         repository=repository,
         fx_rate_provider=fx_rate_provider,
     )
-    option_put_at_expiration_otm.add_agents([agent])
+    MarketTestSession.register(market=option_put_at_expiration_otm, agents=[agent])
     agent.position[option_put_at_expiration_otm.asset_id] = 10
 
     return agent
@@ -558,7 +559,9 @@ def agent_long_put_option_expiration_day_otm(
 def agent_after_expiry_call(
     agent_long_call_option_expiration_day: Agent, option_call_at_expiration_itm: Option
 ):
-    option_call_at_expiration_itm.eod()
+    MarketTestSession.close(
+        market=option_call_at_expiration_itm, agents=(agent_long_call_option_expiration_day,)
+    )
     agent_long_call_option_expiration_day.eod()
 
     return agent_long_call_option_expiration_day
@@ -568,7 +571,9 @@ def agent_after_expiry_call(
 def agent_after_expiry_put(
     agent_long_put_option_expiration_day: Agent, option_put_at_expiration_itm: Option
 ):
-    option_put_at_expiration_itm.eod()
+    MarketTestSession.close(
+        market=option_put_at_expiration_itm, agents=(agent_long_put_option_expiration_day,)
+    )
     agent_long_put_option_expiration_day.eod()
 
     return agent_long_put_option_expiration_day
@@ -578,7 +583,9 @@ def agent_after_expiry_put(
 def agent_after_expiry_call_otm(
     agent_long_call_option_expiration_day_otm: Agent, option_call_at_expiration_otm: Option
 ):
-    option_call_at_expiration_otm.eod()
+    MarketTestSession.close(
+        market=option_call_at_expiration_otm, agents=(agent_long_call_option_expiration_day_otm,)
+    )
     agent_long_call_option_expiration_day_otm.eod()
 
     return agent_long_call_option_expiration_day_otm
@@ -588,7 +595,9 @@ def agent_after_expiry_call_otm(
 def agent_after_expiry_put_otm(
     agent_long_put_option_expiration_day_otm: Agent, option_put_at_expiration_otm: Option
 ):
-    option_put_at_expiration_otm.eod()
+    MarketTestSession.close(
+        market=option_put_at_expiration_otm, agents=(agent_long_put_option_expiration_day_otm,)
+    )
     agent_long_put_option_expiration_day_otm.eod()
 
     return agent_long_put_option_expiration_day_otm

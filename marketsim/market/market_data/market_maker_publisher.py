@@ -16,7 +16,9 @@ class MarketMakerInputsPublisher:
     @staticmethod
     def _calibration(agent, market, *, day: int):
         amplitude = (
-            float(agent.get_recent_amplitude(market)) if market.instrument_class == "stock" else 0.0
+            float(agent.get_recent_amplitude(agent.markets[market.asset_id]))
+            if market.instrument_class == "stock"
+            else 0.0
         )
         schedule = None
         if getattr(market, "price_rule_set", None) is not None:

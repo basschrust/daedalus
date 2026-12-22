@@ -13,6 +13,7 @@ from marketsim.agent.helpers.rng import choice, random_value
 from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.gateway.market_gateway import MarketGateway
+from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.market_view import MarketView
 from marketsim.market.market_data.observation_requirements import (
     ObservationChannel,
@@ -34,13 +35,27 @@ if TYPE_CHECKING:
 class HBLAgent(Agent):
     """Historical belief learner driven by completed anonymous order flow."""
 
+    decision_workload_hint: int = 470
+
+    decision_configuration_fields = Agent.decision_configuration_fields + (
+        "L",
+        "buy_half_shade",
+        "buy_upper_mid_shade",
+        "grace_period",
+        "q_max",
+        "sell_half_shade",
+        "sell_upper_mid_shade",
+        "shade",
+    )
+    decision_state_fields = Agent.decision_state_fields + ("pv",)
+
     def information_requirements(self) -> tuple[ObservationRequest, ...]:
         return (ObservationRequest(ObservationChannel.ORDER_FLOW, lookback=self.L),)
 
     def __init__(
         self,
         *,
-        markets: list[Security],
+        markets: list[Security | InstrumentLifecycleView],
         repository: Repository,
         configuration: dict | None = None,
         group: str = "HBL",

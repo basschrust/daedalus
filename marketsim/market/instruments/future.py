@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
+from decimal import Decimal
 from pathlib import Path
 
 import pandas as pd
@@ -10,6 +12,8 @@ from marketsim.market.instruments.index import Index
 from marketsim.market.instruments.security import Security
 from marketsim.market.price import Price
 from marketsim.plot.candle import plot_candlestick_derivative
+from marketsim.settlement.daily import ExpiryBatch
+from marketsim.settlement.execution import SettlementTerms
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
@@ -61,26 +65,27 @@ class Future(Security):
     def save(self):
         self.repository.save_future(self)
 
-    def record_trade(self, matched_order: MatchedOrder) -> None:
-        """Standalone combined recording, retaining the existing futures API."""
-        if TickContext.current() is not None:
-            raise RuntimeError("Managed trades must use detached settlement batches")
-        self.record_market_execution(matched_order=matched_order)
-        self.agents[matched_order.order.agent_id].record_futures_trade(matched_order=matched_order)
-
     def record_market_execution(self, matched_order: MatchedOrder) -> None:
-        TickContext.require(TickPhase.EXECUTION, asset_id=self.asset_id, tick=matched_order.time)
-        self.logger.info(f"Recording trade on futures {matched_order}")
+        TickContext.require(TickPhase.PUBLICATION, asset_id=self.asset_id, tick=matched_order.time)
         self.last_traded_price = matched_order.price
         # Matching emits a fill for each counterparty; volume is one-sided.
         if matched_order.order.order_type == 1:
             self.record_volume_and_price(matched_order=matched_order)
 
-    def fill_theoretical_value(self, *, valuation_day: int | None = None):
+    def publish_tick_mark(self, *, prices: Mapping[int, Decimal], tick: int) -> None:
+        super().publish_tick_mark(prices=prices, tick=tick)
+        self._store_theoretical_mark(
+            value=self.calculate_theoretical_value(spot_override=prices[self.underlying.asset_id]),
+            tick=tick,
+        )
+
+    def fill_theoretical_value(self, *, valuation_day: int | None = None) -> None:
         # Preserve the intraday mark of the underlying index when available.
         # Carry and forecast dividends are applied to each observed index mark.
-        underlying_ticks = getattr(self.underlying, "traded_prices", {})
+        underlying_ticks = getattr(self.underlying, "traded_prices", None) or {}
         for t in self.traded_prices:
+            if "theoretical" in self.traded_prices[t]:
+                continue
             observed = underlying_ticks.get(t, {}).get("close")
             self.traded_prices[t]["theoretical"] = self.calculate_theoretical_value(
                 spot_override=float(observed) if observed is not None else None,
@@ -110,24 +115,26 @@ class Future(Security):
     def prepare_session_reference_data(self) -> None:
         super().prepare_session_reference_data()
         if self.status == "active" and self.eod_status == "open":
-            theoretical_price = self.calculate_theoretical_value()
-            self.traded_prices = {
-                0: {
-                    "open": Price(theoretical_price),
-                    "low": Price(theoretical_price),
-                    "high": Price(theoretical_price),
-                    "close": Price(theoretical_price),
-                    "theoretical": Price(theoretical_price),
-                    "volume": 0,
-                }
-            }
+            # Keep the actual last-traded/reference OHLC from Security.
+            # A change in theoretical carry is not a market trade.
+            self._store_theoretical_mark(value=self.calculate_theoretical_value(), tick=-1)
 
             self.logger.info(f"Futures SoD completed for day: {self.current_day}")
 
-    def settle_session_contract(self) -> None:
-        super().settle_session_contract()
-        if self.eod_status == "closing":
-            self.exercise()
+    def prepare_expiry(self) -> ExpiryBatch | None:
+        super().prepare_expiry()
+        if self.status == "active" and self.expiration == self.current_day:
+            return ExpiryBatch(
+                day=self.current_day,
+                terms=SettlementTerms.from_market(market=self),
+                participant_ids=tuple(self.agents),
+            )
+        return None
+
+    def complete_expiry(self, *, batch: ExpiryBatch) -> None:
+        super().complete_expiry(batch=batch)
+        self.logger.info("Final settlement day!")
+        self.status = "expired"
 
     def persist_eod(self) -> None:
         if self.eod_status == "closed":
@@ -137,7 +144,11 @@ class Future(Security):
 
             # Base persistence advances current_day before this method returns.
             # Persist marks at the session just closed, not tomorrow's tenor.
-            self.fill_theoretical_value(valuation_day=self.current_day - 1)
+            valuation_day = self.current_day - 1
+            closing_mark = self._completed_theoretical_mark(day=valuation_day)
+            if closing_mark is None:
+                closing_mark = self.calculate_theoretical_value(day_override=valuation_day)
+            self.fill_theoretical_value(valuation_day=valuation_day)
             self.traded_prices_df = (
                 pd.DataFrame.from_dict(self.traded_prices, orient="index")
                 .rename_axis("time_tick")
@@ -166,9 +177,7 @@ class Future(Security):
                         "volume": self.traded_prices_df["volume"].sum(),
                         "asset_id": self.asset_id,
                         "day": self.current_day - 1,
-                        "theoretical": self.calculate_theoretical_value(
-                            day_override=self.current_day - 1
-                        ),
+                        "theoretical": closing_mark,
                     }
                 ]
             )
@@ -181,17 +190,6 @@ class Future(Security):
             self.logger.info(f"Future {self} EoD completed for day: {self.current_day - 1}")
         else:
             raise RuntimeError(f"Cannot persist market in state {self.eod_status}")
-
-    def exercise(self):
-        self.logger.info(f"Checking Future Expiration: {self.name}")
-        if self.expiration == self.current_day:
-            self.logger.info("Final settlement day!")
-            # TODO: calculate final settlement
-            self.status = "expired"
-            for agent_id, agent in self.agents.items():
-                agent.settle(self)
-        else:
-            return 0
 
     def get_theoretical_history(self) -> pd.Series:
         parts = []
@@ -272,7 +270,7 @@ class Future(Security):
         return pv
 
     def calculate_theoretical_value(
-        self, *, spot_override: float | None = None, day_override: int | None = None
+        self, *, spot_override: Decimal | float | None = None, day_override: int | None = None
     ) -> Price:
         """Continuous-carry fair value for a price-return index future.
 
@@ -280,13 +278,7 @@ class Future(Security):
         Futures expiry is measured in trading sessions (252/year). With no
         configured forecasts, the dividend adjustment is conservatively zero.
         """
-        spot = (
-            float(spot_override)
-            if spot_override is not None
-            else float(self.underlying.calculate_value())
-            if self.underlying.instrument_class == "index"
-            else float(self.underlying.last_traded_price)
-        )
+        spot = float(self.underlying.last_traded_price if spot_override is None else spot_override)
         # Preserve simple isolated legacy callers that create an uninitialized
         # Future just to test its underlying price reference.
         if not hasattr(self, "expiration"):

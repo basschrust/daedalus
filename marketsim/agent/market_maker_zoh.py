@@ -13,6 +13,7 @@ from marketsim.agent.helpers.mm_instrument_limits import InstrumentLimitMixin
 from marketsim.agent.helpers.quote_ladder import quote_ladder_prices
 from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
+from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.observation_requirements import (
     ObservationChannel,
     ObservationRequest,
@@ -36,13 +37,33 @@ class MMZOHAgent(InstrumentLimitMixin, Agent):
     # symmetrically on both sides of this last traded price in each rebalance period
     ###
 
+    decision_workload_hint: int = 13
+
+    decision_configuration_fields = Agent.decision_configuration_fields + (
+        "K",
+        "xi",
+        "omega",
+        "rebalance_by",
+        "rebalance_period",
+        "rebalance_volume",
+        "volume_by_asset",
+        "q_max_by_asset",
+        "daily_volume_limit_by_asset",
+    )
+    decision_state_fields = Agent.decision_state_fields + (
+        "cum_volume",
+        "last_rebalance_time",
+        "blocked_quote_calls_by_asset",
+    )
+    decision_feedback_fields = Agent.decision_feedback_fields + ("daily_executed_volume_by_asset",)
+
     def information_requirements(self) -> tuple[ObservationRequest, ...]:
         return (ObservationRequest(ObservationChannel.QUOTE_CALIBRATION),)
 
     def __init__(
         self,
         *,
-        markets: list[Security],
+        markets: list[Security | InstrumentLifecycleView],
         repository: Repository,
         configuration: dict | None = None,
         group: str = "MMZOH",

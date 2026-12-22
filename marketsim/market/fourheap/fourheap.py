@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
+from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 import numpy as np
 from loguru import logger
 
+from marketsim.market.execution.book_updates import RestingOrderChanges
 from marketsim.market.fourheap import constants
 from marketsim.market.fourheap.order_queue import OrderQueue
 from marketsim.market.price import Price
@@ -15,6 +17,7 @@ from marketsim.utils.id_generator import id_generator
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
+    from marketsim.market.execution.audit import ExchangeAudit
     from marketsim.market.fourheap import MatchedOrder, Order
 
 
@@ -42,12 +45,10 @@ class FourHeap:
         )
         if self.child_ids is not None and self.child_ids.market_id != market_id:
             raise ValueError("Child order allocator belongs to another market")
-        self.logger = logger.bind(market_id=market_id)
-
-        self.buy_matched = OrderQueue(is_max_heap=False, is_matched=True, logger=self.logger)
-        self.buy_unmatched = OrderQueue(is_max_heap=True, is_matched=False, logger=self.logger)
-        self.sell_matched = OrderQueue(is_max_heap=True, is_matched=True, logger=self.logger)
-        self.sell_unmatched = OrderQueue(is_max_heap=False, is_matched=False, logger=self.logger)
+        self.buy_matched = OrderQueue(is_max_heap=False, is_matched=True)
+        self.buy_unmatched = OrderQueue(is_max_heap=True, is_matched=False)
+        self.sell_matched = OrderQueue(is_max_heap=True, is_matched=True)
+        self.sell_unmatched = OrderQueue(is_max_heap=False, is_matched=False)
 
         self.heaps = [self.buy_matched, self.buy_unmatched, self.sell_matched, self.sell_unmatched]
         self.agent_id_map = defaultdict(list)
@@ -57,6 +58,13 @@ class FourHeap:
         self.current_trading_phase = "continuous"
 
         self.midprices = defaultdict(Price)  # [] # AK: well, it should be tied to the time slots
+
+    def bind_audit(self, *, audit: ExchangeAudit) -> None:
+        """Attach only the market-local data ledger, never an instrument callback."""
+        if self.market_id is not None and audit.asset_id != self.market_id:
+            raise ValueError("Exchange audit belongs to another market")
+        self.order_audit_callback = audit.record_order_event
+        self.execution_audit_callback = audit.record_execution
 
     def _notify_order_audit(
         self, event: str, order: Order, reason: str | None = None, tick: int | None = None
@@ -79,7 +87,6 @@ class FourHeap:
 
     def handle_new_order(self, order: Order) -> None:
         TickContext.require(TickPhase.EXECUTION, asset_id=self.market_id)
-        self.logger.debug("handle_new_order order_id={}", order.order_id)
 
         orders_matched = (
             self.sell_matched if order.order_type == constants.SELL else self.buy_matched
@@ -156,7 +163,6 @@ class FourHeap:
         TickContext.require(TickPhase.EXECUTION, asset_id=self.market_id)
         raise  # is it ever used in coninuous mode? yes, but no after the fix on L55 above on 29.7.2026
         # now developing this for the opening/closing phase
-        self.logger.info(f"handle_replace {order}")
         matched = self.sell_matched if order.order_type == constants.SELL else self.buy_matched
         unmatched = (
             self.sell_unmatched if order.order_type == constants.SELL else self.buy_unmatched
@@ -188,7 +194,6 @@ class FourHeap:
                 f"order.asset_id={order.asset_id}, "
                 f"market_id={self.market_id}"
             )
-        self.logger.debug(f"fourheap.insert {order}, trading_phase: {trading_phase}")
         self.current_trading_phase = trading_phase
         if trading_phase == "continuous":
             self.agent_id_map[order.agent_id].append(order.order_id)
@@ -336,6 +341,35 @@ class FourHeap:
         else:
             raise ValueError(f"Invalid phase: {trading_phase}")
 
+    def start_resting_replication(self) -> None:
+        """Track live changes only for the two unmatched queues."""
+        self.buy_unmatched.start_resting_replication()
+        self.sell_unmatched.start_resting_replication()
+
+    def drain_resting_changes(self) -> RestingOrderChanges:
+        buys = self.buy_unmatched.drain_resting_changes()
+        sells = self.sell_unmatched.drain_resting_changes()
+        return RestingOrderChanges(
+            removed_ids=buys.removed_ids + sells.removed_ids,
+            upserts=buys.upserts + sells.upserts,
+        )
+
+    def resting_order_count(self) -> int:
+        return len(self.buy_unmatched.order_dict) + len(self.sell_unmatched.order_dict)
+
+    def resting_orders(self, *, side: int | None = None) -> Iterator[Order]:
+        """Trusted exchange-side traversal of live entries, not raw heap slots.
+
+        The order of the dictionaries is preserved. These mutable orders never
+        cross the agent observation boundary.
+        """
+        if side not in (None, constants.BUY, constants.SELL):
+            raise ValueError("Invalid resting-order side")
+        if side in (None, constants.BUY):
+            yield from self.buy_unmatched.order_dict.values()
+        if side in (None, constants.SELL):
+            yield from self.sell_unmatched.order_dict.values()
+
     def get_bid_quote(self) -> Price:
         return max(self.buy_unmatched.peek(), self.sell_matched.peek())
 
@@ -365,14 +399,11 @@ class FourHeap:
 
                 cum_volume += order.quantity
             except KeyError:
-                self.logger.warning(
+                logger.bind(market_id=self.market_id).warning(
                     f"No order with id {order_id} in sell_unmatched - get_ask_at_volume"
                 )
 
             if cum_volume >= volume:
-                self.logger.info(
-                    f"Price: {price}, Cumulated volume for ask: {cum_volume}, required  {volume}"
-                )
                 return price
 
         raise ValueError(f"Invalid volume for ask: {volume}")
@@ -392,14 +423,11 @@ class FourHeap:
 
                 cum_volume += order.quantity
             except KeyError:
-                self.logger.warning(
+                logger.bind(market_id=self.market_id).warning(
                     f"No order with id {order_id} in buy_unmatched - get_bid_at_volume"
                 )
 
             if cum_volume >= volume:
-                self.logger.info(
-                    f"Price: {price}, Cumulated volume for bid: {cum_volume}, required {volume}"
-                )
                 return -price
 
         raise ValueError(f"Invalid volume for bid: {volume}")

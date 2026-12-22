@@ -10,27 +10,17 @@ import copy
 import math
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from typing import TYPE_CHECKING
 
 from marketsim.market.price import Price
+from marketsim.portfolio.marks import PortfolioMark as PortfolioMark
 from marketsim.settlement.execution import ExecutionLeg, SettlementTerms
+from marketsim.utils.session_phases import SessionContext, SessionPhase
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
     from marketsim.market.fx_rate_provider import FXRateProvider
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class PortfolioMark:
-    """One detached valuation mark, in the instrument's native currency."""
-
-    asset_id: int
-    instrument_class: str
-    currency: str
-    price: Decimal
-    multiplier: Decimal = Decimal(1)
 
 
 class Portfolio:
@@ -254,6 +244,8 @@ class Portfolio:
 
     def apply_execution(self, *, execution: ExecutionLeg, terms: SettlementTerms) -> None:
         """Apply a financially settled fill without consulting any live market."""
+        if SessionContext.current() is not None:
+            raise RuntimeError("Exchange fills cannot settle during the daily lifecycle")
         context = TickContext.require(
             TickPhase.SETTLEMENT, asset_id=execution.asset_id, tick=execution.tick
         )
@@ -429,7 +421,7 @@ class Portfolio:
         Each contract is settled against its previous
         settlement reference price.
         """
-        TickContext.require(TickPhase.SETTLEMENT)
+        SessionContext.require(SessionPhase.CONTRACT_SETTLEMENT, day=self.current_day)
         for asset_id, position in self.futures_position.items():
             if position == 0:
                 continue
@@ -459,7 +451,7 @@ class Portfolio:
             values["unsettled_pnl"] = Price(0)
 
     def expire_future(self, *, asset_id: int, currency: str) -> None:
-        TickContext.require(TickPhase.SETTLEMENT, asset_id=asset_id)
+        SessionContext.require(SessionPhase.CONTRACT_SETTLEMENT, day=self.current_day)
         # final day settlement
         ft_val = self.futures_value[asset_id]
         freed_cash = ft_val["collateral"] + ft_val["unsettled_pnl"]
@@ -470,3 +462,17 @@ class Portfolio:
         # what about settlement_price?
         self.futures_position[asset_id] = 0
         self.futures_value.pop(asset_id)  # delete the contract from analysis
+
+    def expire_option(
+        self, *, asset_id: int, premium: Decimal, multiplier: Decimal, currency: str
+    ) -> None:
+        """Cash exercise using the original Price rounding and position convention."""
+        SessionContext.require(SessionPhase.CONTRACT_SETTLEMENT, day=self.current_day)
+        position = self.position[asset_id]
+        if position:
+            payoff = Price(premium) * position * multiplier
+            self.update_position(
+                quantity=-position, cash=payoff, asset_id=asset_id, currency=currency
+            )
+            # Preserve the interim equity adjustment until final EoD valuation.
+            self.portfolio_value += payoff

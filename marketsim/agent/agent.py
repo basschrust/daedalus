@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -18,6 +19,7 @@ from marketsim.database.risk import performance_store
 from marketsim.loggers.basic import setup_agent_logger
 from marketsim.market import FXRateProvider
 from marketsim.market.knowledge.market_knowledge import MarketKnowledge
+from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.observation_requirements import ObservationRequest
 from marketsim.market.price import Price
 from marketsim.plot.agent_portfolio_report import (
@@ -25,10 +27,12 @@ from marketsim.plot.agent_portfolio_report import (
 )
 from marketsim.portfolio.account import Portfolio, PortfolioMark
 from marketsim.portfolio.persistence import PortfolioPersistence
+from marketsim.settlement.daily import ExpiryBatch, VariationMarginBatch
+from marketsim.settlement.engine import SettlementEngine
 from marketsim.settlement.execution import ExecutionLeg, SettlementTerms
 from marketsim.utils.id_generator import id_generator
+from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.session_phases import SessionContext, SessionPhase
-from marketsim.utils.tick_phases import TickContext
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -36,7 +40,6 @@ if TYPE_CHECKING:
     from database.connectors.duckdb_storage import Repository
 
     from marketsim.market import Future, Security
-    from marketsim.market.fourheap import MatchedOrder
     from marketsim.market.gateway.market_gateway import MarketGateway
     from marketsim.market.market_data.market_view import MarketView
     from marketsim.market.market_data.participant_view import ParticipantView
@@ -45,10 +48,20 @@ if TYPE_CHECKING:
 class Agent(ABC):
     # An agent is an investor operating on single market (investing in single security against their cash)
 
+    # Explicit process-decision projection: no repositories, instrument
+    # subscriptions, portfolio histories or shared calibration objects.
+    decision_configuration_fields = ("configuration", "group", "sim_time")
+    decision_state_fields = ("order_ids", "rng", "rng_streams")
+    decision_feedback_fields: tuple[str, ...] = ()
+
+    # Relative bootstrap cost for the scheduler, not a strategy parameter.
+    # Measured per-agent workloads supersede this hint after a session.
+    decision_workload_hint: int = 10
+
     def __init__(
         self,
         *,
-        markets: list[Security],
+        markets: list[Security | InstrumentLifecycleView],
         repository: Repository,
         group: str | None = None,
         name: str | None = None,
@@ -95,6 +108,31 @@ class Agent(ABC):
         self.logger = setup_agent_logger(agent=self, output_dir=self.output_dir)
 
         self.repository.save_agent(self)
+
+    def bind_market_lifecycle(self, *, views: Mapping[int, InstrumentLifecycleView]) -> None:
+        """Replace constructor subscriptions and aliases with detached records.
+
+        The coordinator calls this before registration completes and at explicit
+        valuation/session barriers. The local dictionaries preserve order.
+        """
+        updates: dict[str, dict[int, InstrumentLifecycleView]] = {}
+        for name in (
+            "markets",
+            "abandoned_markets",
+            "option_markets",
+            "underlying_markets",
+            "hedge_futures",
+        ):
+            subscriptions = getattr(self, name, None)
+            if subscriptions is not None:
+                detached = {asset_id: views[asset_id] for asset_id in subscriptions}
+                if any(type(view) is not InstrumentLifecycleView for view in detached.values()):
+                    raise TypeError(
+                        "Lifecycle publication must contain detached instrument records"
+                    )
+                updates[name] = detached
+        for name, detached in updates.items():
+            setattr(self, name, detached)
 
     ####### init ends here  ###########
 
@@ -335,47 +373,6 @@ class Agent(ABC):
         )
         self._warn_negative_equity(self.portfolio_value, day=self.current_day)
 
-    def record_trade(self, matched_order: MatchedOrder) -> None:
-        """Standalone cash-instrument fill, using the existing market registry."""
-        if TickContext.current() is not None:
-            raise RuntimeError("Managed trades must settle through the portfolio")
-        market = self.markets[matched_order.order.asset_id]
-        self.portfolio.record_cash_fill(
-            asset_id=matched_order.order.asset_id,
-            tick=matched_order.time,
-            quantity=matched_order.order.order_type * matched_order.order.quantity,
-            price=Decimal(matched_order.price),
-            multiplier=(
-                Decimal(str(market.multiplier))
-                if market.instrument_class == "option"
-                else Decimal(1)
-            ),
-            currency=market.currency,
-        )
-
-    def record_futures_trade(self, matched_order: MatchedOrder) -> None:
-        """Standalone futures fill; preserve the direct accounting fixture API."""
-        if TickContext.current() is not None:
-            raise RuntimeError("Managed trades must settle through the portfolio")
-        contract = self.markets[matched_order.order.asset_id]
-        self.logger.info(f"Recording futures trade on futures {matched_order}")
-        self.portfolio.record_futures_fill(
-            asset_id=contract.asset_id,
-            tick=matched_order.time,
-            quantity=matched_order.order.order_type * matched_order.order.quantity,
-            execution_price=Decimal(str(contract.last_traded_price)),
-            multiplier=Decimal(str(contract.multiplier)),
-            rate=Decimal(str(contract.margin_rate)),
-            currency=contract.currency,
-        )
-
-    def apply_execution(self, *, execution: ExecutionLeg, terms: SettlementTerms) -> None:
-        """Standalone adapter. Managed settlement operates on portfolios directly."""
-        if TickContext.current() is not None:
-            raise RuntimeError("Managed settlement must target the portfolio directly")
-        self.portfolio.apply_execution(execution=execution, terms=terms)
-        self.on_execution(execution=execution, terms=terms)
-
     def on_execution(self, *, execution: ExecutionLeg, terms: SettlementTerms) -> None:
         """Strategy feedback after financial settlement; no accounting responsibility."""
 
@@ -432,16 +429,31 @@ class Agent(ABC):
             )
 
     def settle(self, contract: Future) -> None:
-        # final day settlement
-        self.portfolio.expire_future(asset_id=contract.asset_id, currency=contract.currency)
-        self.abandoned_markets[contract.asset_id] = contract
-        self.markets.pop(contract.asset_id)
-        # TODO: porftolio value
+        """Standalone final settlement of one participant's future."""
+        SessionContext.require_unmanaged()
+        batch = ExpiryBatch(
+            day=self.current_day,
+            terms=SettlementTerms.from_market(market=contract),
+            participant_ids=(self.agent_id,),
+        )
+        SettlementEngine(day=self.current_day).settle_batch(
+            batch=batch, portfolios={self.agent_id: self.portfolio}
+        )
+        self.retire_expired_future(contract=contract)
 
-    def settle_futures_mtm(self) -> None:
-        self.portfolio.settle_futures_mtm(
-            marks={
-                asset_id: PortfolioMark(
+    def retire_expired_future(self, *, contract: Future | InstrumentLifecycleView) -> None:
+        """Subscription bookkeeping only; settlement has already completed."""
+        SessionContext.require(SessionPhase.CONTRACT_SETTLEMENT, day=self.current_day)
+        # Move the existing subscription record, never retain an external
+        # contract object supplied to this lifecycle acknowledgement.
+        self.abandoned_markets[contract.asset_id] = self.markets.pop(contract.asset_id)
+
+    def _variation_margin_batch(self) -> VariationMarginBatch:
+        return VariationMarginBatch(
+            day=self.current_day,
+            agent_id=self.agent_id,
+            marks=tuple(
+                PortfolioMark(
                     asset_id=asset_id,
                     instrument_class="future",
                     currency=contract.currency,
@@ -451,7 +463,15 @@ class Agent(ABC):
                 for asset_id, quantity in self.futures_position.items()
                 if quantity
                 for contract in (self.markets[asset_id],)
-            }
+            ),
+        )
+
+    def settle_futures_mtm(self) -> None:
+        """Standalone variation-margin adapter."""
+        SessionContext.require_unmanaged()
+        SettlementEngine(day=self.current_day).settle_batch(
+            batch=self._variation_margin_batch(),
+            portfolios={self.agent_id: self.portfolio},
         )
 
     def sod(self) -> None:
@@ -493,14 +513,25 @@ class Agent(ABC):
         self.value_eod()
         self.persist_eod()
 
-    def settle_eod(self) -> None:
+    def prepare_eod_settlement(self) -> VariationMarginBatch | None:
+        """Advance the lifecycle and publish closing marks, without accounting."""
         if self.eod_status == "closed":
-            return
+            return None
         SessionContext.require(SessionPhase.CONTRACT_SETTLEMENT, day=self.current_day)
         if self.eod_status != "open":
             raise RuntimeError(f"Cannot settle participant in state {self.eod_status}")
+        batch = self._variation_margin_batch()
         self.eod_status = "closing"
-        self.settle_futures_mtm()
+        return batch
+
+    def settle_eod(self) -> None:
+        """Standalone lifecycle adapter, using the same settlement engine."""
+        SessionContext.require_unmanaged()
+        batch = self.prepare_eod_settlement()
+        if batch is not None:
+            SettlementEngine(day=self.current_day).settle_batch(
+                batch=batch, portfolios={self.agent_id: self.portfolio}
+            )
 
     def capture_eod_history(self) -> None:
         """Optional strategy history hook, after market histories are finalized."""
@@ -596,56 +627,83 @@ class Agent(ABC):
     def show_summary(self) -> None:
         agent_output_file = f"{self.output_dir}/agents_multimarket/{self.agent_id}_{str(self)}.png"
 
-        positions_df = self.repository.get_eod_positions(agent_id=self.agent_id)
+        with PhaseTimings.report_measure("db.positions"):
+            positions_df = self.repository.get_eod_positions(agent_id=self.agent_id)
         positions_df.rename(columns={"day": "time_step"}, inplace=True)
 
-        futures_positions_df = self.repository.get_eod_futures_positions(agent_id=self.agent_id)
+        with PhaseTimings.report_measure("db.futures_positions"):
+            futures_positions_df = self.repository.get_eod_futures_positions(agent_id=self.agent_id)
         futures_positions_df.rename(columns={"day": "time_step"}, inplace=True)
 
-        positions_df = (
-            pd.concat([futures_positions_df, positions_df], ignore_index=True)
-            .drop_duplicates(subset=["time_step", "asset_id"], keep="first")
-            .sort_values(["time_step", "asset_id"])
-            .reset_index(drop=True)
-        )
+        with PhaseTimings.report_measure("prepare.positions"):
+            positions_df = (
+                pd.concat([futures_positions_df, positions_df], ignore_index=True)
+                .drop_duplicates(subset=["time_step", "asset_id"], keep="first")
+                .sort_values(["time_step", "asset_id"])
+                .reset_index(drop=True)
+            )
 
         self.logger.info(f"Plotting eod positions for {self.agent_id} ...")
-        eod_cash_df = self.repository.get_eod_cash(agent_id=self.agent_id)
+        with PhaseTimings.report_measure("db.cash"):
+            eod_cash_df = self.repository.get_eod_cash(agent_id=self.agent_id)
         eod_cash_df.rename(columns={"day": "time_step"}, inplace=True)
 
-        eod_portfolio_values_df = self.repository.get_eod_portfolio_values(agent_id=self.agent_id)
+        with PhaseTimings.report_measure("db.portfolio_values"):
+            eod_portfolio_values_df = self.repository.get_eod_portfolio_values(
+                agent_id=self.agent_id
+            )
         eod_portfolio_values_df.rename(columns={"day": "time_step"}, inplace=True)
 
-        labels_map = {asset_id: security.short_name for asset_id, security in self.markets.items()}
-        for m_id, market in self.abandoned_markets.items():
-            labels_map[m_id] = market.short_name
+        with PhaseTimings.report_measure("prepare.market_metadata"):
+            labels_map = {
+                asset_id: security.short_name for asset_id, security in self.markets.items()
+            }
+            for m_id, market in self.abandoned_markets.items():
+                labels_map[m_id] = market.short_name
 
-        market_map = dict(self.markets)
-        market_map.update(self.abandoned_markets)
-        trade_activity = load_agent_daily_trade_value(
-            repository=self.repository, agent_id=self.agent_id
-        )
-        n_steps = 0
-        if not eod_portfolio_values_df.empty:
-            n_steps = int(eod_portfolio_values_df["time_step"].nunique())
-        elif not positions_df.empty:
-            n_steps = int(positions_df["time_step"].nunique())
-        calendar_dates = self._infer_calendar_dates(n_steps=n_steps)
+            market_map = dict(self.markets)
+            market_map.update(self.abandoned_markets)
+            # Reporting reads EOD series from our repository, not a live venue.
+            market_map = {
+                asset_id: SimpleNamespace(
+                    asset_id=asset_id,
+                    instrument_class=market.instrument_class,
+                    short_name=market.short_name,
+                    currency=market.currency,
+                    multiplier=getattr(market, "multiplier", 1),
+                    repository=self.repository,
+                )
+                if isinstance(market, InstrumentLifecycleView)
+                else market
+                for asset_id, market in market_map.items()
+            }
+        with PhaseTimings.report_measure("db.trade_activity"):
+            trade_activity = load_agent_daily_trade_value(
+                repository=self.repository, agent_id=self.agent_id
+            )
+        with PhaseTimings.report_measure("prepare.calendar"):
+            n_steps = 0
+            if not eod_portfolio_values_df.empty:
+                n_steps = int(eod_portfolio_values_df["time_step"].nunique())
+            elif not positions_df.empty:
+                n_steps = int(positions_df["time_step"].nunique())
+            calendar_dates = self._infer_calendar_dates(n_steps=n_steps)
 
-        plot_agent_history_multicurrency(
-            position_history=positions_df,
-            cash_history=eod_cash_df,
-            value_history=eod_portfolio_values_df,
-            output_file=agent_output_file,
-            title=f"Agent {self.agent_id} {str(self)} summary",
-            labels_map=labels_map,
-            time_label="Simulation day",
-            markets_map=market_map,
-            calendar_dates=calendar_dates,
-            trade_activity=trade_activity,
-            reporting_currency=self.base_currency,
-            fx_rate_provider=self.fx_rate_provider,
-        )
+        with PhaseTimings.report_measure("plot"):
+            plot_agent_history_multicurrency(
+                position_history=positions_df,
+                cash_history=eod_cash_df,
+                value_history=eod_portfolio_values_df,
+                output_file=agent_output_file,
+                title=f"Agent {self.agent_id} {str(self)} summary",
+                labels_map=labels_map,
+                time_label="Simulation day",
+                markets_map=market_map,
+                calendar_dates=calendar_dates,
+                trade_activity=trade_activity,
+                reporting_currency=self.base_currency,
+                fx_rate_provider=self.fx_rate_provider,
+            )
 
     def __str__(self) -> str:
         return f"{self.agent_id}_{self.group}"

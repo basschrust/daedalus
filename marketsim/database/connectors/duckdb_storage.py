@@ -1091,43 +1091,23 @@ class Repository:
     ##          calculations in the DB
     #################################################################################################
 
-    def calculate_index_values(self, day: int) -> None:
-        # calculate intraday index values for all indices
-        self.connection.execute(
-            query="""
-                INSERT INTO
-                    market_index_values (day, time_tick, index_id, open, high, low, close)
-                SELECT tp.day, tp.time_tick, ic.index_id,
-                        sum(ic.VALUATION_COEFFICIENT * tp."open" ),
-                        sum(ic.VALUATION_COEFFICIENT * tp."close" ),
-                        sum(ic.VALUATION_COEFFICIENT * tp."close" ),
-                        sum(ic.VALUATION_COEFFICIENT * tp."close" ),
-                FROM securities_index_components ic
-                LEFT JOIN market_prices tp
-                    ON ic.asset_id = tp.asset_id
-                WHERE tp.day = ?
-                GROUP BY tp.day, tp.time_tick, ic.index_id
-            """,
-            parameters=[day],
-        )
-
-    # combine eod_prices into eod_index_values:
-    def calculate_eod_index_values(self, day: int) -> pd.DataFrame:
-        return self.connection.execute(
-            query="""
+    def save_index_values(
+        self, *, index_values_df: pd.DataFrame, eod_index_values_df: pd.DataFrame
+    ) -> None:
+        self.connection.register("index_values_df", index_values_df)
+        self.connection.register("eod_index_values_df", eod_index_values_df)
+        try:
+            self.connection.execute("""
+                INSERT INTO market_index_values (day, time_tick, index_id, open, high, low, close)
+                SELECT day, time_tick, index_id, open, high, low, close FROM index_values_df
+            """)
+            self.connection.execute("""
                 INSERT INTO eod_index_values (day, index_id, open, high, low, close)
-                SELECT iv.day, iv.index_id, 
-                    FIRST(iv."open" ORDER BY iv.time_tick) AS open,
-                    MAX(iv."close" ) as high,
-                    MIN(iv."close" ) as low,
-                    LAST(iv."close" ORDER BY iv.time_tick) AS close,
-                FROM main.market_index_values iv 
-                WHERE iv."day" = ?
-                GROUP BY iv.day, iv.index_id""",
-            parameters=[day],
-        ).fetchdf()
-
-    ### L1 calculations
+                SELECT day, index_id, open, high, low, close FROM eod_index_values_df
+            """)
+        finally:
+            self.connection.unregister("index_values_df")
+            self.connection.unregister("eod_index_values_df")
 
     def calculate_group_flows(self) -> None:
         """Rebuild L1 group flows from persisted two-sided executions."""

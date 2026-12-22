@@ -53,7 +53,9 @@ class MomentumInputsPublisher:
             if mode == "daily":
                 key = (asset_id, "daily_closes", agent.daily_lookback)
                 if key not in daily:
-                    daily[key] = agent.daily_close_pair(market, agent.daily_lookback)
+                    daily[key] = agent.daily_close_pair(
+                        agent.markets[asset_id], agent.daily_lookback
+                    )
                 pair = daily[key]
             elif agent.period > 0 and tick >= agent.period:
                 row = market.traded_prices.get(tick - agent.period)

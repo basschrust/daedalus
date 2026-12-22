@@ -4,7 +4,7 @@ import pickle
 from collections import defaultdict
 from dataclasses import FrozenInstanceError, replace
 from decimal import Decimal
-from types import MappingProxyType, SimpleNamespace
+from types import MappingProxyType
 from unittest.mock import Mock
 
 import pytest
@@ -19,6 +19,7 @@ from marketsim.market.fourheap.exchange_events import CancelOrder
 from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.router import MarketMessageRouter
 from marketsim.market.instruments.security import Security
+from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
 from marketsim.market.market_data.order_flow_publisher import OrderFlowPublisher
 from marketsim.market.market_data.order_flow_view import (
     OrderFlowCancellation,
@@ -57,12 +58,7 @@ def venue():
     market.reference_price = market.last_traded_price = Price(100)
     market.market_type = "continuous"
     market.logger = Mock()
-    market.agents = {
-        i: SimpleNamespace(
-            agent_id=i, group="peer", portfolio=Mock(agent_id=i), on_execution=Mock()
-        )
-        for i in (1, 2)
-    }
+    market.agents = {i: RegisteredParticipant(agent_id=i, group="peer") for i in (1, 2)}
     market.agent_groups = {"peer", "hbl"}
     market.orders_by_agent_type = {group: defaultdict(int) for group in market.agent_groups}
     market.trade_stats = {}
@@ -134,7 +130,7 @@ def scenario(monkeypatch, *, lookback=1):
     agent.pv = Mock()
     agent.pv.value_for_exchange.return_value = 0.25
     agent.record_valuation = Mock()
-    market.agents[17] = agent
+    market.agents[17] = RegisteredParticipant(agent_id=agent.agent_id, group=agent.group)
     # One completed execution, plus a two-sided resting book.
     market.add_orders(
         [
@@ -380,7 +376,7 @@ def test_real_simulator_step_dispatches_hbl_and_routes_one_order(monkeypatch):
     seen = []
     isolate(agent, seen)
     sim = object.__new__(Simulator)
-    sim.agents = {17: agent}
+    sim.agents = StandaloneActions.coordinator_agents(markets={7: market}, actors={17: agent})
     sim.markets = {7: market}
     sim.day = 0
     sim.current_time = 1
@@ -446,3 +442,48 @@ def test_public_feed_cache_reset_on_new_session():
         new = capture(market, 1)
     assert new.day == 1 and new.orders == () and new.execution_count == 0
     assert old.day == 0 and len(old.orders) == 1
+
+
+def test_incremental_flow_matches_full_audit_reconstruction_and_reuses_records() -> None:
+    market = venue()
+    market.add_orders(
+        [
+            order(market, 1, 0, side=BUY, price=100, quantity=100),
+            order(market, 2, 0, side=SELL, price=110, quantity=7, valid_until=2),
+        ]
+    )
+    market.step(0)
+    previous = None
+    retained = 0
+    for tick in range(1, 10):
+        controller, _ = prepare(market, tick)
+        with controller.phase(TickPhase.DECISION), controller.actor(1):
+            for lookback in (1, 3, 100):
+                expected = OrderFlowPublisher._capture(market, day=0, tick=tick, lookback=lookback)
+                actual = capture(market, tick, lookback=lookback)
+                assert repr(actual) == repr(expected)
+            if previous is not None:
+                old = {item.sequence: item for item in previous.orders}
+                for item in actual.orders:
+                    if item.sequence in old and item == old[item.sequence]:
+                        assert item is old[item.sequence]
+                        retained += 1
+            previous = actual
+        # Partial matches, book expiry, and new arrivals move the rolling window.
+        market.add_orders(
+            [
+                order(market, 2, tick, side=SELL, price=99, quantity=2, counter=tick + 1),
+                order(
+                    market,
+                    1,
+                    tick,
+                    side=BUY,
+                    price=90,
+                    quantity=5,
+                    counter=tick + 1,
+                    valid_until=tick + 1,
+                ),
+            ]
+        )
+        market.step(tick)
+    assert retained > 0

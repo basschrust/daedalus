@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -43,8 +45,25 @@ class ETF(Security):
             reference_price=initial_price,
         )
 
-    def calculate_theoretical_price(self) -> Price:
-        return Price(self.underlying.last_traded_price * self.tracking_ratio)
+    def calculate_theoretical_price(self, *, spot_override: Decimal | None = None) -> Price:
+        spot = self.underlying.last_traded_price if spot_override is None else spot_override
+        return Price(Decimal(str(spot)) * Decimal(str(self.tracking_ratio)))
+
+    def sod(self) -> None:
+        super().sod()
+        self.prepare_session_reference_data()
+
+    def prepare_session_reference_data(self) -> None:
+        super().prepare_session_reference_data()
+        if self.status == "active" and self.eod_status == "open":
+            self._store_theoretical_mark(value=self.calculate_theoretical_price(), tick=-1)
+
+    def publish_tick_mark(self, *, prices: Mapping[int, Decimal], tick: int) -> None:
+        super().publish_tick_mark(prices=prices, tick=tick)
+        self._store_theoretical_mark(
+            value=self.calculate_theoretical_price(spot_override=prices[self.underlying.asset_id]),
+            tick=tick,
+        )
 
     def calculate_premium(self) -> float:
         theoretical = float(self.calculate_theoretical_price())

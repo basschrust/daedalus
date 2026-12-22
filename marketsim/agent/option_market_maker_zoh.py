@@ -15,6 +15,7 @@ from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.exchange_events import CancelAllOrders, OwnOrderObservation
 from marketsim.market.fourheap.order import Order
 from marketsim.market.historical_volume import historical_volume
+from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.observation_requirements import (
     ObservationChannel,
     ObservationRequest,
@@ -49,13 +50,35 @@ class _UnderlyingRebalanceState:
 class OptionMMZOHAgent(InstrumentLimitMixin, Agent):
     """Quote individual option series and hedge aggregate risk per underlying."""
 
+    decision_workload_hint: int = 150
+
+    decision_configuration_fields = Agent.decision_configuration_fields + (
+        "K",
+        "xi",
+        "omega",
+        "rebalance_by",
+        "rebalance_period",
+        "rebalance_volume",
+        "volume_by_asset",
+        "q_max_by_asset",
+        "daily_volume_limit_by_asset",
+    )
+    decision_state_fields = Agent.decision_state_fields + (
+        "_rebalance_by_underlying",
+        "greeks",
+        "greeks_agg",
+        "net_delta_by_underlying",
+        "blocked_quote_calls_by_asset",
+    )
+    decision_feedback_fields = Agent.decision_feedback_fields + ("daily_executed_volume_by_asset",)
+
     def information_requirements(self) -> tuple[ObservationRequest, ...]:
         return (ObservationRequest(ObservationChannel.OPTION_MODEL),)
 
     def __init__(
         self,
         *,
-        markets: list[Security],
+        markets: list[Security | InstrumentLifecycleView],
         repository: Repository,
         configuration: dict | None = None,
         group: str = "OptionsMMZOH",

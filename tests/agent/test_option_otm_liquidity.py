@@ -9,6 +9,7 @@ import pytest
 from marketsim.agent.helpers.option_liquidity import option_otm_distance, otm_penalty
 from marketsim.agent.noise_agent import NoiseAgent
 from marketsim.market import Price
+from tests.market_test_session import MarketTestSession
 from tests.standalone_actions import StandaloneActions
 
 
@@ -95,7 +96,7 @@ def test_maker_quotes_wider_and_smaller_for_far_otm(agent_option_mm) -> None:
     maker = agent_option_mm
     market = next(iter(maker.option_markets.values()))
     if maker.agent_id not in market.agents:
-        market.add_agents([maker])
+        MarketTestSession.register(market=market, agents=[maker])
     maker.configuration.update(
         option_otm_threshold=0.75,
         option_otm_spread_strength=1.5,

@@ -3,6 +3,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
+from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.simulator.simulator import Simulator
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
@@ -81,11 +82,11 @@ def test_eod_processes_markets_before_agents(simulator):
     market = Mock()
     market.close_session.side_effect = lambda: events.append("close")
     market.finalize_session_prices.side_effect = lambda: events.append("prices")
-    market.settle_session_contract.side_effect = lambda: events.append("expiry")
+    market.prepare_expiry.side_effect = lambda: events.append("expiry")
     market.persist_eod.side_effect = lambda: events.append("market_eod")
 
     agent = Mock()
-    agent.settle_eod.side_effect = lambda: events.append("margin")
+    agent.prepare_eod_settlement.side_effect = lambda: events.append("margin")
     agent.value_eod.side_effect = lambda: events.append("value")
     agent.persist_eod.side_effect = lambda: events.append("agent_eod")
 
@@ -104,6 +105,8 @@ def test_step_executes_agents_before_markets_and_valuation(simulator):
 
     def observe(label, phase, *, agent_id=None, asset_id=None):
         def callback(**kwargs):
+            if label == "market_step":
+                assert kwargs.pop("timings") is simulator._phase_timings
             assert kwargs == {"current_time": 0}
             context = TickContext.current()
             assert context is not None
@@ -150,6 +153,7 @@ def test_step_executes_agents_before_markets_and_valuation(simulator):
     market.prepare_tick.side_effect = observe("prepare", TickPhase.PREPARATION)
     market.event_queue.seal_tick.side_effect = observe("seal", TickPhase.SEAL)
     market.order_book = Mock()
+    market.order_book.resting_orders.return_value = ()
 
     market.order_book.buy_matched.heap = []
     market.order_book.sell_matched.heap = []
@@ -187,7 +191,7 @@ def test_step_executes_agents_before_markets_and_valuation(simulator):
     market.event_queue.seal_tick.assert_called_once_with(current_time=0)
     assert TickContext.current() is None
     agent.take_action.assert_called_once()
-    market.step.assert_called_once_with(current_time=0)
+    market.step.assert_called_once_with(current_time=0, timings=simulator._phase_timings)
     agent.record_valuation.assert_called_once_with(current_time=0)
     assert simulator.current_time == 1
 
@@ -242,8 +246,20 @@ def test_run_calls_lifecycle_correct_number_of_times(simulator):
 
 def test_add_agents_registers_agent_and_injects_fx(simulator):
     market = Mock()
+    market.asset_id = 7
+    market.underlying = None
+    market.instrument_class = "stock"
+    market.last_traded_price = Decimal(100)
+    market.multiplier = 1
+    market.margin_rate = 0
+    market.expiration = market.strike = market.option_type = market.option_side = None
+    market.simulation_dates = market.historical_ohlcv = None
+    market.completed_daily_closes = []
+    simulator.markets[7] = market
 
     agent = Mock()
+    agent.agent_id = 42
+    agent.group = "test"
     agent.get_id.return_value = 42
     agent.configuration = {
         "base_currency": "usd",
@@ -263,7 +279,9 @@ def test_add_agents_registers_agent_and_injects_fx(simulator):
     assert agent.credit_cash.call_count == 2
     assert {c.kwargs["currency"] for c in agent.credit_cash.call_args_list} == {"USD", "PLN"}
 
-    market.add_agents.assert_called_once_with([agent])
+    market.register_participant.assert_called_once_with(agent_id=42, group="test")
+    agent.bind_market_lifecycle.assert_called_once_with(views=simulator._lifecycle_views)
+    assert isinstance(simulator._lifecycle_views[7], InstrumentLifecycleView)
 
 
 def test_create_agents_resolves_selected_markets(simulator):

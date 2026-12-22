@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from contextvars import Context, copy_context
 from datetime import date
+from decimal import getcontext
 from pathlib import Path
 from types import MappingProxyType
 
@@ -26,22 +28,30 @@ from marketsim.agent import (
 )
 from marketsim.agent.helpers.rng import logical_tick
 from marketsim.agent.regime_trader import RegimeTraderAgent
-from marketsim.agent.washtrading import WashTradingPool
 from marketsim.analysis.report import MarketRealismReport
 from marketsim.database.market_fingerprint import market_outcome_fingerprints
 from marketsim.database.repositories.factory import create_repository
 from marketsim.loggers.basic import terminal
 from marketsim.market import Future, FXRateProvider, Index, Option, Price, Security, Stock
-from marketsim.market.gateway.router import MarketMessageRouter
+from marketsim.market.gateway.router import MarketMessageRouter, PreparedDecision
 from marketsim.market.knowledge import HistoricalMarketData, MarketKnowledge
 from marketsim.market.market_data import MarketView, ParticipantReports
+from marketsim.market.market_data.lifecycle_view import (
+    InstrumentLifecycleView,
+    MarketClosingMetrics,
+)
 from marketsim.market.market_data.observation_service import ObservationService
+from marketsim.market.market_data.price_publication import MarketPricePublisher
+from marketsim.market.market_data.strategy_inputs_publisher import StrategyInputsPublisher
 from marketsim.market.volume_regime import VolumeRegime
 from marketsim.plot.execution_volumes import plot_execution_volumes_by_asset
 from marketsim.plot.group_flows import plot_group_flows
 from marketsim.risk.eod_greeks import write_eod_greeks
 from marketsim.settlement.engine import SettlementEngine
 from marketsim.settlement.execution import SettlementBatch
+from marketsim.settlement.reconciliation import AccountingReconciliation, AccountingReports
+from marketsim.simulator.decision_executor import AgentDecisionExecutor
+from marketsim.simulator.market_executor import MarketExecutor
 from marketsim.utils.distributed_ids import (
     agent_group_keys,
     plan_from_scenario,
@@ -70,10 +80,6 @@ class Simulator:
         sim_time: int,
         seed: int = 67,
         days: int = 1,
-        lam: float = 0.1,
-        mean: float = 100.0,
-        r: float = 0.6,
-        shock_var=10,
         markets: dict = {},
         lob_plot_interval: int = 10,
         agents: dict | None = None,
@@ -113,10 +119,6 @@ class Simulator:
         self.rng_numpy_version = np.__version__
         self.sim_time = sim_time  # steps per day
         self.days = days
-        self.lam = lam  # lambda (activity factor)
-        self.mean = mean
-        self.r = r
-        self.shock_var = shock_var  # change probability of fundamental (market consensus) value
         self.plot_group_flows_enabled = plot_group_flows_enabled
         self.risk_greeks = risk_greeks or {}
 
@@ -148,6 +150,8 @@ class Simulator:
         }
 
         self.market_knowledge_by_asset = {}
+        self._lifecycle_views: dict[int, InstrumentLifecycleView] = {}
+        self._wash_pool_members: dict[int, tuple[int, ...]] = {}
         self.volume_regime = VolumeRegime(
             seed=derive_seed(self.seed, "volume_regime", "shared"),
             market_sigma=0.55,
@@ -386,7 +390,8 @@ class Simulator:
                     # check all agents with group name "buy_pool" or "sell_pool" ?
                     buy_pool_agents = []
                     sell_pool_agents = []
-                    for agent in market.agents.values():
+                    for agent_id in market.agents:
+                        agent = self.agents[agent_id]
                         # TODO: simplify it. Currently "group_name" is the yaml header of the agent group
                         # try using self.agent_map similarly to market_map
                         if agent.group == buy_pool:
@@ -396,13 +401,9 @@ class Simulator:
                             # terminal.write(f"\nFound sell agent {agent.agent_id}")
                             sell_pool_agents.append(agent)
 
-                    pool = WashTradingPool(buy_pool=buy_pool_agents, sell_pool=sell_pool_agents)
-                    for agent in buy_pool_agents:
-                        # terminal.write(f"\nsetting pool for agent  {agent.agent_id}...")
-                        agent.set_wt_pool(wt_pool=pool)
-                    for agent in sell_pool_agents:
-                        # terminal.write(f"\nsetting pool for agent  {agent.agent_id}...")
-                        agent.set_wt_pool(wt_pool=pool)
+                    members = tuple(a.agent_id for a in (*buy_pool_agents, *sell_pool_agents))
+                    for agent_id in members:
+                        self._wash_pool_members[agent_id] = members
 
         # Skip ineligible global groups before reserving IDs, so fresh runs
         # have consecutive IDs even when a group has no tradable markets.
@@ -429,6 +430,16 @@ class Simulator:
     #########################  __init__ ends here   ###################
 
     def _construct_actor(self, kind, key, factory, **kwargs):
+        if kind == "agent":
+            # Construction is also a publication boundary, not a way to acquire
+            # venue objects before the first tick.
+            selected = kwargs["markets"]
+            identities = [market.asset_id for market in selected]
+            if not set(identities).issubset(self._lifecycle_views):
+                self._lifecycle_views = InstrumentLifecycleView.capture(
+                    markets=self.markets, previous=self._lifecycle_views
+                )
+            kwargs["markets"] = [self._lifecycle_views[identity] for identity in identities]
         owner = getattr(self, "id_generator", None)
         if owner is None or owner.actor_plan is None:
             # Direct unit-test fixtures without a scenario plan.
@@ -779,11 +790,58 @@ class Simulator:
             # Existing registration logic follows
             self.agents[agent.get_id()] = agent
 
-            for (
-                asset_id,
-                market,
-            ) in agent.markets.items():  # TODO: this will serve the multimarket agents soon
-                market.add_agents([agent])  # TODO: check performance
+            for asset_id in agent.markets:
+                self.markets[asset_id].register_participant(
+                    agent_id=agent.agent_id, group=agent.group
+                )
+            # Also normalize externally created participants at registration,
+            # including any derivative-specific subscription aliases.
+            views = getattr(self, "_lifecycle_views", {})
+            if not set(agent.markets).issubset(views):
+                self._lifecycle_views = InstrumentLifecycleView.capture(
+                    markets=self.markets, previous=views
+                )
+            if agent.markets:
+                agent.bind_market_lifecycle(views=self._lifecycle_views)
+
+    def _refresh_market_lifecycle(
+        self, *, session_boundary: bool = False, completed: bool = False
+    ) -> None:
+        # Standalone coordinator fixtures do not use the managed subscription
+        # protocol. Production Agent instances have detached subscriptions.
+        if not getattr(self, "_lifecycle_views", None):
+            return
+        self._lifecycle_views = InstrumentLifecycleView.capture(
+            markets=self.markets,
+            previous=self._lifecycle_views,
+            session_boundary=session_boundary,
+            completed=completed,
+        )
+        for agent in self.agents.values():
+            agent.bind_market_lifecycle(views=self._lifecycle_views)
+
+    def _closing_market_metrics(self, *, market: Security) -> MarketClosingMetrics:
+        return MarketClosingMetrics.capture(
+            asset_id=market.asset_id,
+            day=market.current_day,
+            instrument_class=market.instrument_class,
+            participants={agent_id: self.agents[agent_id] for agent_id in market.agents},
+        )
+
+    def _pool_positions(self) -> dict[int, dict[int, int]]:
+        # One value-only aggregate for each explicitly configured scenario pool.
+        # Ordered member IDs remain on the coordinator, not on the agents.
+        result = {}
+        cache = {}
+        for agent_id, members in getattr(self, "_wash_pool_members", {}).items():
+            if members not in cache:
+                sums: dict[int, int] = {}
+                for member in members:
+                    for asset_id, quantity in self.agents[member].position.items():
+                        sums[asset_id] = sums.get(asset_id, 0) + quantity
+                cache[members] = sums
+            result[agent_id] = cache[members]
+        return result
 
     @property
     def market_views(self) -> Mapping[int, MarketView]:
@@ -795,6 +853,95 @@ class Simulator:
         """
         return MappingProxyType(getattr(self, "_market_views", {}))
 
+    def _close_agent_decisions(self) -> None:
+        executor = getattr(self, "_agent_decision_executor", None)
+        if executor is not None:
+            executor.close()
+            self._agent_decision_executor = None
+
+    def _close_market_execution(self) -> None:
+        executor = getattr(self, "_market_execution_executor", None)
+        if executor is not None:
+            executor.close()
+            self._market_execution_executor = None
+
+    def _close_workers(self) -> None:
+        try:
+            self._close_agent_decisions()
+        finally:
+            self._close_market_execution()
+
+    def _market_executor(self, *, markets: list[Security]) -> MarketExecutor | None:
+        """Only managed trading sessions may transfer their book ownership."""
+        if getattr(self, "_session_state", None) != "ready":
+            return None
+        executor = getattr(self, "_market_execution_executor", None)
+        if not markets:
+            self._close_market_execution()
+            return None
+        if executor is None:
+            workers = min(MarketExecutor.configured_workers(), len(markets))
+            if workers <= 1:
+                return None
+            executor = MarketExecutor(workers=workers)
+            self._market_execution_executor = executor
+        return executor
+
+    def _dispatch_decisions(
+        self,
+        *,
+        controller: TickController,
+        observations: ObservationService,
+        tick: int,
+        public_views: Mapping[int, MarketView],
+    ) -> None:
+        # Coordinator alone captures all observations and owns the venue registry.
+        executor = getattr(self, "_agent_decision_executor", None)
+        if executor is None:
+            workers = AgentDecisionExecutor.configured_workers()
+            executor = AgentDecisionExecutor(workers=min(workers, max(1, len(self.agents))))
+            self._agent_decision_executor = executor
+        jobs: list[tuple[Context, PreparedDecision]] = []
+        getcontext()  # Initialize the caller's Decimal context before copying it.
+        timings = observations.timings
+        try:
+            for agent_id, agent in self.agents.items():
+                with controller.actor(agent_id), logical_tick(day=self.day, tick=tick):
+                    decision = MarketMessageRouter.prepare_decision(
+                        agent=agent,
+                        markets=self.markets,
+                        market_views=public_views,
+                        agent_id=agent_id,
+                        day=self.day,
+                        tick=tick,
+                        session_ticks=self.sim_time,
+                        observations=observations,
+                        previous_session_reports=(
+                            getattr(self, "_gateway_final_reports", {}).get(agent_id)
+                            if tick == 0
+                            else None
+                        ),
+                    )
+                    jobs.append((copy_context(), decision))
+            outboxes = executor.decide(jobs=jobs, timings=timings)
+        except BaseException:
+            for _, decision in jobs:
+                decision.gateway._close()
+            raise
+        # Entire decision batch succeeded. Commit in original registration order.
+        for (_, decision), messages in zip(jobs, outboxes, strict=True):
+            agent_id = decision.gateway.agent_id
+            with controller.actor(agent_id), logical_tick(day=self.day, tick=tick):
+                with timings.measure("decision.routing"):
+                    MarketMessageRouter.route(
+                        self.markets,
+                        messages,
+                        agent_id=agent_id,
+                        day=self.day,
+                        tick=tick,
+                        session_ticks=self.sim_time,
+                    )
+
     @simulation_ids
     def step(self) -> None:
         SessionContext.require_unmanaged()
@@ -803,52 +950,85 @@ class Simulator:
             raise RuntimeError("Trading requires a ready session")
         if state == "ready" and self.current_time >= self.sim_time:
             raise RuntimeError("All trading ticks in this session are complete")
+        try:
+            self._step()
+        except BaseException:
+            self._close_workers()
+            if state is not None:
+                self._session_state = "failed"
+            raise
+        if self.current_time == self.sim_time and self.day + 1 >= getattr(
+            self, "days", self.day + 1
+        ):
+            self._close_workers()
+
+    def _step(self) -> None:
         timings = PhaseTimings.for_simulator(self)
         if timings.day != self.day:
             timings.begin_day(self.day)
         with timings.measure("tick.total"):
             tick = self.current_time
-            controller = TickController(day=self.day, tick=tick)
-            observations = ObservationService(day=self.day, tick=tick, timings=timings)
+            accounting = getattr(self, "_accounting_audit", None)
+            observations = ObservationService(
+                day=self.day,
+                tick=tick,
+                timings=timings,
+                pool_positions=self._pool_positions(),
+            )
             active_markets = [
                 market for market in self.markets.values() if market.status == "active"
             ]
+
+            controller = TickController(
+                day=self.day, tick=tick, asset_ids=(market.asset_id for market in active_markets)
+            )
+
+            # Index/other non-tradable instruments retain their coordinator
+            # lifecycle. All matching jobs use the same backend as serial mode.
+            tradable = (
+                [market for market in active_markets if market.is_tradable]
+                if getattr(self, "_session_state", None) == "ready"
+                else []
+            )
+            market_executor = self._market_executor(markets=tradable)
 
             # PREPARATION: every venue expires old orders before anyone observes it.
             with timings.measure("preparation"), controller.phase(TickPhase.PREPARATION):
                 with logical_tick(day=self.day, tick=tick):
                     with timings.measure("preparation.venue_state"):
+                        if market_executor is not None:
+                            market_executor.prepare(
+                                markets=tradable, day=self.day, tick=tick, timings=timings
+                            )
                         for market in active_markets:
-                            market.prepare_tick(current_time=tick)
-                            RegimeTraderAgent.prepare_market_sentiment(market, current_time=tick)
+                            if market_executor is None or not market.is_tradable:
+                                market.prepare_tick(current_time=tick)
+                            StrategyInputsPublisher.prepare_market_sentiment(
+                                market=market,
+                                participants=tuple(self.agents[i] for i in market.agents),
+                                day=self.day,
+                                tick=tick,
+                            )
 
                     # All venues must finish preparation before any view is captured.
                     # Build a fresh batch and publish it atomically, once per tick.
                     with timings.measure("preparation.public_observations"):
+                        if getattr(self, "_session_state", None) == "ready":
+                            MarketPricePublisher.require_completed(
+                                markets=self.markets, day=self.day, tick=tick - 1
+                            )
                         self._market_views = observations.capture_public(self.markets)
 
             # DECISION: all agents see the same completed exchange state. They can
             # enqueue their own commands, but cannot execute or read peer inboxes.
             public_views = self.market_views
             with timings.measure("decision"), controller.phase(TickPhase.DECISION):
-                for agent_id, agent in self.agents.items():
-                    with controller.actor(agent_id):
-                        with logical_tick(day=self.day, tick=tick):
-                            MarketMessageRouter.dispatch(
-                                agent,
-                                self.markets,
-                                public_views,
-                                agent_id=agent_id,
-                                day=self.day,
-                                tick=tick,
-                                session_ticks=self.sim_time,
-                                observations=observations,
-                                previous_session_reports=(
-                                    getattr(self, "_gateway_final_reports", {}).get(agent_id)
-                                    if tick == 0
-                                    else None
-                                ),
-                            )
+                self._dispatch_decisions(
+                    controller=controller,
+                    observations=observations,
+                    tick=tick,
+                    public_views=public_views,
+                )
             if tick == 0:
                 self._gateway_final_reports = {}
 
@@ -857,46 +1037,84 @@ class Simulator:
                 for market in active_markets:
                     market.event_queue.seal_tick(current_time=tick)
 
-            # Complete matching and market-side publication in the existing
-            # traversal order. Derivative marks still see earlier markets' marks.
+            # Match every sealed venue before publishing any tick-t prices.
+            # Worker completion order must never become information order.
             batches: dict[int, SettlementBatch] = {}
-            for market in active_markets:
-                with (
-                    timings.measure("execution"),
-                    controller.phase(TickPhase.EXECUTION, asset_id=market.asset_id),
-                ):
-                    if tick > 0 and tick % self.lob_plot_interval == 0 and market.is_tradable:
-                        with timings.measure("execution.lob_plot"):
-                            market.plot_lob(tick)
-                    buy_matched_queue_length = (
-                        0 if market.order_book is None else len(market.order_book.buy_matched.heap)
-                    )
-                    sell_matched_queue_length = (
-                        0 if market.order_book is None else len(market.order_book.sell_matched.heap)
-                    )
-                    market.logger.info(
-                        "Starting orders execution, matched queues should be empty here: "
-                        f"{buy_matched_queue_length} {sell_matched_queue_length}"
-                    )
-                    with timings.measure("execution.market_step"):
-                        new_orders_matched = market.step(current_time=tick)
-
-                    if new_orders_matched:
-                        with timings.measure("execution.publish_batch"):
-                            batches[market.asset_id] = market.publish_execution_batch(
-                                matched_orders=new_orders_matched, tick=tick
+            matched = {}
+            with timings.measure("execution"):
+                replies = {}
+                if market_executor is not None:
+                    sealed_batches = {}
+                    for market in tradable:
+                        with controller.execution_input(asset_id=market.asset_id):
+                            if tick > 0 and tick % self.lob_plot_interval == 0:
+                                with timings.measure("execution.lob_plot"):
+                                    market.plot_lob(tick)
+                            sealed_batches[market.asset_id] = market.prepare_sealed_matching_batch(
+                                current_time=tick, timings=timings
                             )
-                    market.logger.info(
-                        f"After clearing the market the last traded price is: {market.last_traded_price}"
+                    replies = market_executor.match(
+                        markets=tradable,
+                        batches=sealed_batches,
+                        day=self.day,
+                        tick=tick,
+                        timings=timings,
                     )
-                    market.logger.info(
-                        f"And the spread: {market.order_book.buy_unmatched.peek()} "
-                        f"{market.order_book.sell_unmatched.peek()}"
-                    )
+                for market in active_markets:
+                    with controller.phase(TickPhase.EXECUTION, asset_id=market.asset_id):
+                        if market_executor is not None and market.is_tradable:
+                            with timings.measure("execution.market_step"):
+                                result = market_executor.apply(
+                                    market=market,
+                                    reply=replies[market.asset_id],
+                                    tick=tick,
+                                    timings=timings,
+                                )
+                                matched[market.asset_id] = market.apply_matching_result(
+                                    result=result, current_time=tick, timings=timings
+                                )
+                        else:
+                            if (
+                                tick > 0
+                                and tick % self.lob_plot_interval == 0
+                                and market.is_tradable
+                            ):
+                                with timings.measure("execution.lob_plot"):
+                                    market.plot_lob(tick)
+                            with timings.measure("execution.market_step"):
+                                matched[market.asset_id] = market.step(
+                                    current_time=tick, timings=timings
+                                )
 
+                with controller.phase(TickPhase.PUBLICATION):
+                    # Traded prices first, in the original canonical venue order.
+                    for market in active_markets:
+                        if fills := matched[market.asset_id]:
+                            with timings.measure("execution.publish_batch"):
+                                batches[market.asset_id] = market.publish_execution_batch(
+                                    matched_orders=fills, tick=tick
+                                )
+                    # Then calculate each derived mark from the completed prices.
+                    # The existing session dependency ordering is reused.
+                    with timings.measure("execution.publish_marks"):
+                        order = getattr(self, "_market_publication_order", None)
+                        if order is None:
+                            order = SessionMarketOrder.ordered(self.markets)
+                        MarketPricePublisher.publish(markets=self.markets, order=order, tick=tick)
+                        if getattr(self, "_session_state", None) == "ready":
+                            MarketPricePublisher.require_completed(
+                                markets=self.markets, day=self.day, tick=tick
+                            )
             # Financial settlement starts only after every market has executed.
             # The engine receives detached values and registered recipients,
             # never mutable exchange orders or market objects.
+            if accounting is not None:
+                with timings.measure("accounting.exchange_reconciliation"):
+                    accounting.verify_exchange(
+                        tick=tick,
+                        batches=batches,
+                        executions={m.asset_id: m._executions for m in active_markets},
+                    )
             settlement = SettlementEngine(day=self.day, tick=tick)
             for market in active_markets:
                 with (
@@ -907,21 +1125,46 @@ class Simulator:
                         with timings.measure("settlement.apply_batch"):
                             batch = batches[market.asset_id]
                             portfolios = {
-                                agent_id: market.agents[agent_id].portfolio
+                                agent_id: self.agents[agent_id].portfolio
                                 for agent_id in dict.fromkeys(leg.agent_id for leg in batch.legs)
                                 if agent_id in market.agents
                             }
                             settlement.settle_batch(batch=batch, portfolios=portfolios)
+                            if accounting is not None:
+                                with timings.measure("accounting.execution_replay"):
+                                    accounting.record_batch(batch=batch, portfolios=portfolios)
                             for leg in batch.legs:
-                                market.agents[leg.agent_id].on_execution(
+                                self.agents[leg.agent_id].on_execution(
                                     execution=leg, terms=batch.terms
                                 )
 
             # VALUATION: every portfolio sees all settled markets of this tick.
             with timings.measure("valuation"), controller.phase(TickPhase.VALUATION):
                 with timings.measure("valuation.portfolios"):
+                    self._refresh_market_lifecycle()
                     for agent in self.agents.values():
+                        marks = (
+                            agent._portfolio_marks(refresh_futures=True)
+                            if accounting is not None
+                            else None
+                        )
                         agent.record_valuation(current_time=tick)
+                        if accounting is not None:
+                            with timings.measure("accounting.valuation_replay"):
+                                accounting.record_valuation(
+                                    portfolio=agent.portfolio,
+                                    marks=marks,
+                                    fx_rate_provider=agent.fx_rate_provider,
+                                    tick=tick,
+                                )
+                if accounting is not None:
+                    with timings.measure("accounting.tick_fingerprint"):
+                        accounting.finish_tick(
+                            tick=tick,
+                            portfolios={
+                                identity: a.portfolio for identity, a in self.agents.items()
+                            },
+                        )
                 # Keep all participants' final-tick reports across SoD's ledger
                 # reset. Immutable records are checkpoint-safe; no live objects.
                 if self.agents and tick == self.sim_time - 1:
@@ -932,11 +1175,14 @@ class Simulator:
                             )
                             for agent_id in self.agents
                         }
+            if not controller.completed:
+                raise RuntimeError("Trading tick did not complete every phase")
             self.current_time += 1
 
     @simulation_ids
     def end_sim(self) -> None:
         """End the simulation and print summary"""
+        self._close_workers()
         timings = PhaseTimings.for_simulator(self, refresh=True)
         timings.begin_day(-1)
         with timings.measure("finalization.base"):
@@ -946,6 +1192,19 @@ class Simulator:
             with timings.measure("finalization.fingerprints"):
                 for fingerprint in market_outcome_fingerprints(self.repository):
                     message = str(fingerprint)
+                    self.logger.info(message)
+                    terminal.write(f"\n{message}\n")
+                reports = getattr(self, "_accounting_reports", {})
+                if reports:
+                    AccountingReports.persist(reports=reports, output_dir=self.output_dir)
+                    digest = AccountingReports.run_fingerprint(reports=reports)
+                    expected_days = self.day + 1
+                    coverage = len(reports)
+                    label = "full" if set(reports) == set(range(expected_days)) else "partial"
+                    message = (
+                        f"Accounting replay SHA-256 (v1): {digest} | "
+                        f"audited_days={coverage}/{expected_days} ({label})"
+                    )
                     self.logger.info(message)
                     terminal.write(f"\n{message}\n")
                 terminal.flush()
@@ -994,7 +1253,13 @@ class Simulator:
                 self.show_progress_bar(step=0, total=len(self.agents), step_name="Agents")
                 agent_steps = 0
                 for agent_key, agent in self.agents.items():
-                    agent.show_summary()
+                    with (
+                        timings.measure(
+                            f"finalization.agent_reports.{type(agent).__name__}.{agent_key}"
+                        ),
+                        timings.reporting("finalization.agent_reports"),
+                    ):
+                        agent.show_summary()
 
                     self.show_progress_bar(
                         step=agent_steps, total=len(self.agents), step_name="Agents"
@@ -1007,7 +1272,13 @@ class Simulator:
                 self.show_progress_bar(step=0, total=len(self.markets), step_name="Markets")
                 market_steps = 0
                 for market_key, market in self.markets.items():
-                    market.show_summary()
+                    with (
+                        timings.measure(
+                            f"finalization.market_reports.{market.instrument_class}.{market_key}"
+                        ),
+                        timings.reporting("finalization.market_reports"),
+                    ):
+                        market.show_summary()
 
                     self.show_progress_bar(
                         step=market_steps, total=len(self.markets), step_name="Markets"
@@ -1058,6 +1329,7 @@ class Simulator:
                     self.current_time = 0
                     self._market_views = {}
                     market_order = SessionMarketOrder.ordered(self.markets)
+                    self._market_publication_order = market_order
 
                 with (
                     timings.measure("sod.instrument_initialization"),
@@ -1083,6 +1355,7 @@ class Simulator:
                     timings.measure("sod.participant_initialization"),
                     controller.phase(SessionPhase.PARTICIPANT_INITIALIZATION),
                 ):
+                    self._refresh_market_lifecycle(session_boundary=True)
                     for agent in self.agents.values():
                         agent.sod()
 
@@ -1090,9 +1363,22 @@ class Simulator:
                     timings.measure("sod.session_ready"),
                     controller.phase(SessionPhase.SESSION_READY),
                 ):
+                    self._accounting_audit = None
+                    if AccountingReconciliation.enabled():
+                        with timings.measure("accounting.opening_snapshot"):
+                            reports = getattr(self, "_accounting_reports", {})
+                            self._accounting_audit = AccountingReconciliation(
+                                day=day,
+                                portfolios={
+                                    identity: a.portfolio for identity, a in self.agents.items()
+                                },
+                                previous=reports.get(day - 1),
+                            )
                     self.logger.info(f"\nStart-of-Day day: {day} procedure completed.")
         finally:
             self._session_state = "ready" if controller.completed else "failed"
+            if not controller.completed:
+                self._close_workers()
 
     @simulation_ids
     def eod(self, day: int) -> None:
@@ -1108,6 +1394,7 @@ class Simulator:
         if timings.day != day:
             timings.begin_day(day)
         controller = SessionController(day=day, opening=False)
+        accounting = getattr(self, "_accounting_audit", None)
         self._session_state = "closing"
         try:
             with timings.measure("end_of_day.total"):
@@ -1132,12 +1419,53 @@ class Simulator:
                     timings.measure("eod.contract_settlement"),
                     controller.phase(SessionPhase.CONTRACT_SETTLEMENT),
                 ):
+                    settlement = SettlementEngine(day=day)
+                    portfolios = {
+                        agent_id: agent.portfolio for agent_id, agent in self.agents.items()
+                    }
+                    if accounting is not None:
+                        with timings.measure("accounting.begin_eod"):
+                            accounting.begin_eod(
+                                ticks=self.current_time,
+                                expiries={
+                                    asset_id: tuple(market.agents)
+                                    for asset_id, market in self.markets.items()
+                                    if market.status == "active"
+                                    and market.instrument_class in ("future", "option")
+                                    and market.expiration == day
+                                },
+                                portfolios=portfolios,
+                                executions={
+                                    asset_id: market._executions
+                                    for asset_id, market in self.markets.items()
+                                    if market.status == "active"
+                                },
+                            )
                     with timings.measure("eod.contract_settlement.expiry"):
                         for asset_id in market_order:
-                            self.markets[asset_id].settle_session_contract()
+                            market = self.markets[asset_id]
+                            batch = market.prepare_expiry()
+                            if batch is not None:
+                                settlement.settle_batch(batch=batch, portfolios=portfolios)
+                                if accounting is not None:
+                                    with timings.measure("accounting.expiry_replay"):
+                                        accounting.record_batch(batch=batch, portfolios=portfolios)
+                                market.complete_expiry(batch=batch)
+                                if batch.terms.instrument_class == "future":
+                                    for agent_id in batch.participant_ids:
+                                        agent = self.agents[agent_id]
+                                        agent.retire_expired_future(
+                                            contract=agent.markets[asset_id]
+                                        )
+                    self._refresh_market_lifecycle()
                     with timings.measure("eod.contract_settlement.variation_margin"):
                         for agent in self.agents.values():
-                            agent.settle_eod()
+                            margin = agent.prepare_eod_settlement()
+                            if margin is not None:
+                                settlement.settle_batch(batch=margin, portfolios=portfolios)
+                                if accounting is not None:
+                                    with timings.measure("accounting.margin_replay"):
+                                        accounting.record_batch(batch=margin, portfolios=portfolios)
 
                 # Derived index histories depend on persisted component prices.
                 with (
@@ -1146,6 +1474,10 @@ class Simulator:
                 ):
                     for asset_id in market_order:
                         market = self.markets[asset_id]
+                        if market.eod_status == "closing":
+                            market.publish_participant_metrics(
+                                metrics=self._closing_market_metrics(market=market)
+                            )
                         market.persist_eod()
                         knowledge = self.market_knowledge_by_asset.get(asset_id)
                         if knowledge is not None:
@@ -1159,8 +1491,17 @@ class Simulator:
                     timings.measure("eod.portfolio_valuation"),
                     controller.phase(SessionPhase.PORTFOLIO_VALUATION),
                 ):
+                    self._refresh_market_lifecycle(completed=True)
                     for agent in self.agents.values():
+                        marks = agent._portfolio_marks() if accounting is not None else None
                         agent.value_eod()
+                        if accounting is not None:
+                            with timings.measure("accounting.eod_valuation_replay"):
+                                accounting.record_valuation(
+                                    portfolio=agent.portfolio,
+                                    marks=marks,
+                                    fx_rate_provider=agent.fx_rate_provider,
+                                )
 
                 with (
                     timings.measure("eod.participant_persistence"),
@@ -1179,10 +1520,40 @@ class Simulator:
                     timings.measure("eod.session_closed"),
                     controller.phase(SessionPhase.SESSION_CLOSED),
                 ):
+                    if accounting is not None:
+                        with timings.measure("accounting.eod_reconciliation"):
+                            report = accounting.finish(
+                                portfolios={
+                                    identity: a.portfolio for identity, a in self.agents.items()
+                                },
+                                connection=self.repository.connection,
+                            )
+                            reports = {
+                                key: value
+                                for key, value in getattr(self, "_accounting_reports", {}).items()
+                                if key < day
+                            }
+                            reports[day] = report
+                            AccountingReports.persist(reports=reports, output_dir=self.output_dir)
+                            self._accounting_reports = reports
+                            self._accounting_audit = None
+                            message = (
+                                f"Accounting reconciliation day={day}: PASS | "
+                                f"executions={report.executions} | "
+                                f"state_sha256={report.closing.state_sha256}"
+                            )
+                            self.logger.info(message)
+                            terminal.write(f"\n{message}\n")
                     self.logger.info(f"\nEnd-of-Day day: {day} procedure completed.")
         finally:
             self._session_state = "closed" if controller.completed else "failed"
-        timings.persist(self)
+            if not controller.completed:
+                self._close_workers()
+        try:
+            timings.persist(self)
+        except BaseException:
+            self._close_workers()
+            raise
 
     def calculate_eod_risk(self, *, day: int) -> None:
         """Risk uses completed, persisted portfolio and market state."""
@@ -1203,18 +1574,22 @@ class Simulator:
             terminal.write(f"Historical cut-off date: {cutoff_date:%Y-%m-%d}\n")
             terminal.write(f"Simulation start date: {simulation_start:%Y-%m-%d}\n")
 
-        for day in range(self.days):
-            terminal.write(f"\nRunning day {str(day + 1)} out of {self.days}\n")
-            self.sod(day=day)  # start of day
+        try:
+            for day in range(self.days):
+                terminal.write(f"\nRunning day {str(day + 1)} out of {self.days}\n")
+                self.sod(day=day)  # start of day
 
-            for step in range(self.sim_time):
-                self.logger.info(f"Simulation step start: {step}.", end="")
-                self.step()
-                self.show_progress_bar(step)
+                for step in range(self.sim_time):
+                    self.logger.info(f"Simulation step start: {step}.", end="")
+                    self.step()
+                    self.show_progress_bar(step)
 
-            self.eod(day=day)
-            if self.market_realism_report is not None:
-                self.market_realism_report.collect_day(self, day)
+                self.eod(day=day)
+                if self.market_realism_report is not None:
+                    self.market_realism_report.collect_day(self, day)
+
+        finally:
+            self._close_workers()
 
         terminal.write("\nSimulation complete.")
         terminal.write("\nPreparing summary...\n")

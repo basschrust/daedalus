@@ -346,6 +346,18 @@ class OwnedOrderIds:
                 "children": dict(self._children),
             }
 
+    def advance_to(self, *, snapshot: dict) -> None:
+        """Publish a worker's root counter into the existing authoritative owner."""
+        restored = self.restore(snapshot)
+        with self._lock:
+            if (
+                restored.owner_id != self.owner_id
+                or restored._next_root < self._next_root
+                or restored._children != self._children
+            ):
+                raise ValueError("Invalid worker root-order counter")
+            self._next_root = restored._next_root
+
     @classmethod
     def restore(cls, saved: dict) -> OwnedOrderIds:
         owner = saved["owner_id"]
@@ -417,6 +429,17 @@ class MarketChildIds:
     def snapshot(self) -> dict[str, int]:
         with self._lock:
             return {"market_id": self.market_id, "next_sequence": self._next_sequence}
+
+    def advance_to(self, *, snapshot: dict[str, int]) -> None:
+        """Synchronize a worker's counter without replacing the shared allocator."""
+        restored = self.restore(snapshot)
+        with self._lock:
+            if (
+                restored.market_id != self.market_id
+                or restored._next_sequence < self._next_sequence
+            ):
+                raise ValueError("Invalid market child-order allocator advancement")
+            self._next_sequence = restored._next_sequence
 
     @classmethod
     def restore(cls, snapshot: dict[str, int]) -> MarketChildIds:

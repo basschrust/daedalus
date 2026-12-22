@@ -3,6 +3,7 @@ import pytest
 from marketsim.agent import Agent, NoiseAgent
 from marketsim.database.connectors.duckdb_storage import Repository
 from marketsim.market import Future, FXRateProvider, Index, Security
+from tests.market_test_session import MarketTestSession
 
 
 @pytest.fixture
@@ -70,7 +71,7 @@ def futures_agents(
     }
 
     for contract in (future_short, future_long):
-        contract.add_agents(list(agents.values()))
+        MarketTestSession.register(market=contract, agents=list(agents.values()))
 
     return agents
 
