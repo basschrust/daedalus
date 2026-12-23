@@ -19,10 +19,11 @@ from time import perf_counter
 import yaml
 from dotenv import dotenv_values
 
-from marketsim.analysis.counterfactual import compare_runs
+from marketsim.analysis.counterfactual import compare_runs, fingerprint_run_risk
 from marketsim.database.counterfactual_queries import open_run_database, recorded_worker_rosters
 from marketsim.database.market_fingerprint import fingerprint_market_outcomes
 from marketsim.database.registry_metadata import write_timing
+from marketsim.database.risk_replay import RiskReplayError
 from marketsim.settlement.reconciliation import AccountingReports
 from marketsim.simulator.checkpoint import prepare_run_inputs
 from marketsim.utils.phase_timings import PhaseTimings
@@ -297,6 +298,9 @@ class WorkerBenchmark:
             "market_workers_by_day",
             *HASH_COLUMNS,
             "accounting_sha256",
+            "risk_sha256",
+            "risk_rows",
+            "risk_status",
             "error",
         )
         with tmp.open("w", newline="", encoding="utf-8") as stream:
@@ -394,10 +398,25 @@ class WorkerBenchmark:
             row["accounting_sha256"] = AccountingReports.verify_replay(
                 baseline=audit, candidate=audit, expected_days=days
             )
+            try:
+                risk = fingerprint_run_risk(directory)
+            except RiskReplayError as exc:
+                row["risk_status"] = "INVALID"
+                (directory / "risk_validation.txt").write_text(str(exc) + "\n", encoding="utf-8")
+                raise
+            row["risk_sha256"] = risk.sha256
+            row["risk_rows"] = risk.rows
+            row["risk_status"] = "REFERENCE"
+            (directory / "risk_validation.txt").write_text(str(risk) + "\n", encoding="utf-8")
             row["status"] = "REFERENCE"
             return
-        comparison = compare_runs(baseline, directory, mode="replay", require_full_replay=True)
         report = directory / "replay_validation.txt"
+        try:
+            comparison = compare_runs(baseline, directory, mode="replay", require_full_replay=True)
+        except RiskReplayError as exc:
+            row["risk_status"] = "INVALID"
+            report.write_text(str(exc) + "\n", encoding="utf-8")
+            raise
         report.write_text(str(comparison) + "\n", encoding="utf-8")
         for column, left, right in zip(
             HASH_COLUMNS,
@@ -406,9 +425,14 @@ class WorkerBenchmark:
             strict=True,
         ):
             self.rows[0][column], row[column] = left.sha256, right.sha256
-        if not comparison.passed or comparison.accounting_sha256 is None:
-            raise ValueError(f"Economic replay differs: {report}")
+        if comparison.risk is None:
+            raise ValueError("Strict replay did not validate risk")
+        row["risk_sha256"] = comparison.risk.candidate.sha256
+        row["risk_rows"] = comparison.risk.candidate.rows
+        row["risk_status"] = "MATCH" if comparison.risk.matches else "DIFFERENT"
         row["accounting_sha256"] = comparison.accounting_sha256
+        if not comparison.passed or comparison.accounting_sha256 is None:
+            raise ValueError(f"Economic or risk replay differs: {report}")
         row["status"] = "PASS"
 
     def run(self) -> None:

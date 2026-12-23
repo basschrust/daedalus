@@ -196,8 +196,12 @@ def test_counterfactual_trading_and_checkpoint_replay(
         assert (
             inputs_a == inputs_b == inputs_replay == inputs_inverse == inputs_transport == inputs_c
         )
-        control, intervention = validate_counterfactual(baseline, passive, active)
+        control, intervention = validate_counterfactual(
+            baseline, passive, active, require_risk_replay=True
+        )
         assert control.passed and control.matches == (True, True, True)
+        assert control.risk is not None and control.risk.matches
+        assert intervention.risk is None
         assert control.added_agents == 1 and control.added_orders == 0
         assert control.baseline_hashes[1].rows > 0
         assert compare_runs(baseline, replay, mode="replay").passed

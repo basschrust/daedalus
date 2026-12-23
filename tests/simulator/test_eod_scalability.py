@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from marketsim.database.connectors.duckdb_batch import DuckDBBatch
+from marketsim.database.risk_replay import RiskReplay
 from marketsim.risk.daily_calibration import DailyCalibratedSimulator
 from marketsim.simulator.checkpoint import load_checkpoint, save_checkpoint
 from tests.simulator import test_process_decisions as mixed
@@ -105,7 +106,15 @@ def run_mixed(
             identity: (agent.order_ids.snapshot(), agent.rng_streams.snapshot())
             for identity, agent in sim.agents.items()
         }
-        return data, ids, (root / "accounting_reconciliation.csv").read_bytes()
+        risk = RiskReplay.fingerprint(
+            conn,
+            config={"risk_var": sim.risk_var, "risk_greeks": sim.risk_greeks},
+            days=2,
+            original_agents=len(sim.agents),
+            total_agents=len(sim.agents),
+        )
+        assert len(risk.tables) == 15 and all(t.rows for t in risk.tables)
+        return data, ids, (root / "accounting_reconciliation.csv").read_bytes(), risk
     finally:
         sim._close_workers()
         sim.close_loggers()

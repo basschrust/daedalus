@@ -301,6 +301,15 @@ unchanged. Set `DAEDALUS_EOD_MODE=legacy` for frozen-input comparisons.
 See [Stage 5.d EoD scalability](docs/stage5d_eod_scalability.md) for boundaries,
 timing instrumentation and acceptance tests.
 
+## Risk reproducibility validation (Stage 5.e)
+
+Strict replay and worker matrices validate canonical fingerprints of persisted
+calibration, VaR, Greeks, scenario exposures and portfolio performance. The
+existing economic hashes remain unchanged. Completed runs can be compared
+read-only, without simulating again. See
+[Stage 5.e risk reproducibility](docs/stage5e_risk_reproducibility.md) for
+coverage rules, retrospective commands and passive-control validation.
+
 ## Concurrent market matching (within a simulation)
 
 The default remains the sequential Python matching path. The market execution

@@ -35,6 +35,7 @@ from marketsim.database.market_fingerprint import (
     MarketFingerprint,
     fingerprint_market_outcomes,
 )
+from marketsim.database.risk_replay import RiskComparison, RiskFingerprint, RiskReplay
 from marketsim.settlement.reconciliation import AccountingReports
 from marketsim.utils.distributed_ids import StableIdPlan, agent_group_keys, plan_from_scenario
 
@@ -75,6 +76,7 @@ class Comparison:
     accounting_checked: bool
     fundamental_checked: bool
     accounting_sha256: str | None = None
+    risk: RiskComparison | None = None
 
     @property
     def matches(self) -> tuple[bool, ...]:
@@ -111,12 +113,14 @@ class Comparison:
             "Hidden fundamental path: " + ("MATCH" if self.fundamental_checked else "not recorded")
         )
         if self.accounting_checked:
-            differences = [d for d in self.differences if d.table.startswith("eod_agent_")]
+            differences = [d for d in self.differences if d.table in {t.name for t in AGENT_TABLES}]
             lines.append(
                 f"Original-agent EOD accounting: {'DIFFERENT' if differences else 'MATCH'}"
             )
         if self.accounting_sha256 is not None:
             lines.append(f"Full accounting replay: {self.accounting_sha256}")
+        if self.risk is not None:
+            lines.append(str(self.risk))
         if self.differences:
             lines.append("First differing row in each divergent table (day/tick order):")
             lines.extend(f"  {difference}" for difference in self.differences)
@@ -280,31 +284,53 @@ def _compatible(a: _Run, b: _Run, mode: Mode) -> None:
         )
 
 
+def fingerprint_run_risk(directory: Path | str) -> RiskFingerprint:
+    """Validate a standalone reference using the terminal checkpoint."""
+    run = _read_run(directory)
+    with closing(open_run_database(run.database)) as connection:
+        days = run.manifest["next_day"]
+        validate_recorded_actors(
+            connection, agent_groups=run.agent_groups, markets=len(run.plan.markets), days=days
+        )
+        return RiskReplay.fingerprint(
+            connection,
+            config=run.config,
+            days=days,
+            original_agents=len(run.plan.agents),
+            total_agents=len(run.plan.agents),
+        )
+
+
 def compare_runs(
     baseline: Path | str,
     candidate: Path | str,
     *,
     mode: Mode = "passive",
     require_full_replay: bool = False,
+    require_risk_replay: bool = False,
 ) -> Comparison:
     """Validate provenance, all three ledger hashes, and original EOD accounting.
 
     A treatment comparison reports observations; it cannot establish that an
     intervention had its intended effect or that differences are statistically
     significant. Use validate_counterfactual to require a passing control first.
-    Strict replay also compares all published market marks and calibration rows
+    Strict replay also compares all published market marks and risk observations
     and requires complete, identical daily accounting audit reports.
+    Risk replay alone can also validate original agents in a passive control.
     """
     if mode not in ("replay", "passive", "treatment"):
         raise CounterfactualError(f"Unknown comparison mode: {mode}")
     if require_full_replay and mode != "replay":
         raise CounterfactualError("Full accounting replay requires identical actor sets")
+    if require_risk_replay and mode == "treatment":
+        raise CounterfactualError("Risk equality is not required of an active intervention")
     a, b = _read_run(baseline), _read_run(candidate)
     _compatible(a, b, mode)
     original_agents = len(a.plan.agents)
     added_agents = len(b.plan.agents) - original_agents
     days = a.manifest["next_day"]
     differences = []
+    risk = None
     with (
         closing(open_run_database(a.database)) as left,
         closing(open_run_database(b.database)) as right,
@@ -345,9 +371,21 @@ def compare_runs(
                 difference = first_difference(left, right, table, original_agents=original_agents)
                 if difference is not None:
                     differences.append(difference)
+        if require_full_replay or require_risk_replay:
+            risk = RiskReplay.compare(
+                left,
+                right,
+                config=a.config,
+                days=days,
+                original_agents=original_agents,
+                candidate_agents=len(b.plan.agents),
+            )
+        economic_match = not differences and hashes_a == hashes_b
+        if risk is not None:
+            differences.extend(risk.differences)
         added_orders, added_executions = added_agent_activity(right, original_agents)
     accounting_sha256 = None
-    if require_full_replay and not differences and hashes_a == hashes_b:
+    if require_full_replay and economic_match:
         accounting_sha256 = AccountingReports.verify_replay(
             baseline=a.directory / AccountingReports.FILENAME,
             candidate=b.directory / AccountingReports.FILENAME,
@@ -384,14 +422,21 @@ def compare_runs(
         True,
         fundamental_checked,
         accounting_sha256,
+        risk,
     )
 
 
 def validate_counterfactual(
-    baseline: Path | str, passive: Path | str, treatment: Path | str | None = None
+    baseline: Path | str,
+    passive: Path | str,
+    treatment: Path | str | None = None,
+    *,
+    require_risk_replay: bool = False,
 ) -> tuple[Comparison, ...]:
     """Gate treatment interpretation on an exact passive-control pass."""
-    control = compare_runs(baseline, passive, mode="passive")
+    control = compare_runs(
+        baseline, passive, mode="passive", require_risk_replay=require_risk_replay
+    )
     if not control.passed or treatment is None:
         return (control,)
     return control, compare_runs(baseline, treatment, mode="treatment")
@@ -407,7 +452,14 @@ def validation_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--treatment", type=Path, help="Optional active intervention run")
     parser.add_argument("--replay", action="store_true", help="Require identical scenarios")
     parser.add_argument(
-        "--full-replay", action="store_true", help="Require all marks and daily audit reports"
+        "--full-replay",
+        action="store_true",
+        help="Require all marks, risk observations and daily audit reports",
+    )
+    parser.add_argument(
+        "--risk-replay",
+        action="store_true",
+        help="Require exact persisted risk and performance observations",
     )
     args = parser.parse_args(argv)
     if args.full_replay and not args.replay:
@@ -422,10 +474,13 @@ def validation_cli(argv: list[str] | None = None) -> int:
                     args.candidate,
                     mode="replay",
                     require_full_replay=args.full_replay,
+                    require_risk_replay=args.risk_replay,
                 ),
             )
             if args.replay
-            else validate_counterfactual(args.baseline, args.candidate, args.treatment)
+            else validate_counterfactual(
+                args.baseline, args.candidate, args.treatment, require_risk_replay=args.risk_replay
+            )
         )
     except Exception as exc:
         # CLI boundary: missing tables, corrupt files and backend errors are
@@ -439,3 +494,7 @@ def validation_cli(argv: list[str] | None = None) -> int:
             print("Treatment comparison withheld: passive control failed.")
         return 1
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(validation_cli())

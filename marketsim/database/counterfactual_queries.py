@@ -6,11 +6,13 @@ chronological, unlike the market-first canonical ordering of the hashes.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
 from struct import pack
+from typing import Any
 
 import duckdb
 
@@ -88,16 +90,6 @@ REPLAY_TABLES = (
     ),
     _replay_table("eod_future_rates", ("day", "contract_id"), (*_OHLCV, "lop", "theoretical")),
     _replay_table("market_option_expiration", ("day", "asset_id"), ("exercise_price", "premium")),
-    _replay_table(
-        "risk_l2_instrument_statistics",
-        ("calibration_id", "symbol"),
-        ("mean_daily_return", "daily_sigma"),
-    ),
-    _replay_table(
-        "risk_l2_pair_statistics",
-        ("calibration_id", "symbol_1", "symbol_2"),
-        ("covariance_daily",),
-    ),
 )
 
 
@@ -157,7 +149,13 @@ def _rows(cursor, batch_size: int):
 
 
 def first_difference(
-    baseline, candidate, table: _Table, *, original_agents: int, batch_size: int = 8192
+    baseline,
+    candidate,
+    table: _Table,
+    *,
+    original_agents: int,
+    batch_size: int = 8192,
+    equal: Callable[[Any, Any], bool] = _equal,
 ) -> Difference | None:
     """Find the first divergent row in logical order, without loading a table.
 
@@ -191,9 +189,7 @@ def first_difference(
                 return Difference(
                     table.name, kb, table.keys, "extra in candidate", columns, None, b
                 )
-            changed = tuple(
-                i for i, (x, y) in enumerate(zip(a, b, strict=True)) if not _equal(x, y)
-            )
+            changed = tuple(i for i, (x, y) in enumerate(zip(a, b, strict=True)) if not equal(x, y))
             if changed:
                 return Difference(
                     table.name,
