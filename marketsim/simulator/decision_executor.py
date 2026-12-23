@@ -20,7 +20,7 @@ import cloudpickle
 
 from marketsim.market.gateway.market_gateway import MarketGateway
 from marketsim.market.gateway.messages import Instruction
-from marketsim.market.gateway.router import PreparedDecision
+from marketsim.market.gateway.prepared_decision import PreparedDecision
 from marketsim.simulator.decision_private_transport import (
     ParticipantFrame,
     PrivateObservationTransport,

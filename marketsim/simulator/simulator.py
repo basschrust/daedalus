@@ -13,30 +13,34 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
-from marketsim.agent import (
-    Agent,
-    HBLAgent,
-    IndexFuturesArbitrageAgent,
-    MMZOHAgent,
-    MomentumAgent,
-    NoiseAgent,
-    OptionMMZOHAgent,
-    PassiveAgent,
-    RelativeMomentumAgent,
-    SpoofingAgent,
-    WashTradingAgent,
-    ZIAgentNotInformed,
-)
+from marketsim.agent.agent import Agent
+from marketsim.agent.arbitrageur import IndexFuturesArbitrageAgent
+from marketsim.agent.hbl_agent import HBLAgent
 from marketsim.agent.helpers.rng import logical_tick
+from marketsim.agent.market_maker_zoh import MMZOHAgent
+from marketsim.agent.momentum import MomentumAgent
+from marketsim.agent.noise_agent import NoiseAgent
+from marketsim.agent.option_market_maker_zoh import OptionMMZOHAgent
+from marketsim.agent.passive_agent import PassiveAgent
 from marketsim.agent.regime_trader import RegimeTraderAgent
+from marketsim.agent.relative_momentum_agent import RelativeMomentumAgent
+from marketsim.agent.spoofing import SpoofingAgent
+from marketsim.agent.washtrading import WashTradingAgent
+from marketsim.agent.zi_not_informed import ZIAgentNotInformed
 from marketsim.analysis.report import MarketRealismReport
 from marketsim.database.connectors.duckdb_batch import DuckDBBatch
 from marketsim.database.connectors.duckdb_storage import Repository as DuckDBRepository
 from marketsim.database.market_fingerprint import market_outcome_fingerprints
 from marketsim.database.repositories.factory import create_repository
 from marketsim.loggers.basic import SubjectLogger, terminal
-from marketsim.market import Future, FXRateProvider, Index, Option, Price, Security, Stock
-from marketsim.market.gateway.router import MarketMessageRouter, PreparedDecision
+from marketsim.market.fx_rate_provider import FXRateProvider
+from marketsim.market.gateway.prepared_decision import PreparedDecision
+from marketsim.market.gateway.router import MarketMessageRouter
+from marketsim.market.instruments.future import Future
+from marketsim.market.instruments.index import Index
+from marketsim.market.instruments.option import Option
+from marketsim.market.instruments.security import Security
+from marketsim.market.instruments.stock import Stock
 from marketsim.market.knowledge import HistoricalMarketData, MarketKnowledge
 from marketsim.market.market_data import MarketView, ParticipantReports
 from marketsim.market.market_data.lifecycle_view import (
@@ -46,6 +50,7 @@ from marketsim.market.market_data.lifecycle_view import (
 from marketsim.market.market_data.observation_service import ObservationService
 from marketsim.market.market_data.price_publication import MarketPricePublisher
 from marketsim.market.market_data.strategy_inputs_publisher import StrategyInputsPublisher
+from marketsim.market.price import Price
 from marketsim.market.volume_regime import VolumeRegime
 from marketsim.plot.execution_volumes import plot_execution_volumes_by_asset
 from marketsim.plot.group_flows import plot_group_flows

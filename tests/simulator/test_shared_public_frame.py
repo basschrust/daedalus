@@ -2,7 +2,8 @@
 
 from dataclasses import replace
 from multiprocessing import get_context
-from multiprocessing.connection import Connection
+from multiprocessing.connection import Connection, wait
+from multiprocessing.process import BaseProcess
 from multiprocessing.shared_memory import SharedMemory
 from pickle import dumps
 
@@ -126,10 +127,17 @@ def test_invalid_transport_setting(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class SpawnedReader:
+    STARTUP_TIMEOUT = 60
+    FRAME_TIMEOUT = 15
+    READY = b"ready"
+
     @staticmethod
     def serve(*, connection: Connection) -> None:
         reader = SharedPublicFrameReader()
         try:
+            # Spawn imports the application before entering serve(). Keep
+            # that startup cost separate from the shared-memory round trip.
+            connection.send_bytes(SpawnedReader.READY)
             while True:
                 frame: SharedPublicFrame | None = connection.recv()
                 if frame is None:
@@ -141,6 +149,21 @@ class SpawnedReader:
             reader.close()
             connection.close()
 
+    @staticmethod
+    def receive(*, connection: Connection, worker: BaseProcess, timeout: int, phase: str) -> bytes:
+        ready = wait([connection, worker.sentinel], timeout=timeout)
+        if connection not in ready:
+            if worker.sentinel in ready:
+                pytest.fail(f"{phase}: reader exited (exitcode={worker.exitcode})")
+            pytest.fail(
+                f"{phase}: reader did not respond within {timeout}s "
+                f"(pid={worker.pid}, exitcode={worker.exitcode})"
+            )
+        try:
+            return connection.recv_bytes()
+        except EOFError:
+            pytest.fail(f"{phase}: reader closed the pipe (exitcode={worker.exitcode})")
+
 
 def test_spawned_reader_reattaches_on_growth_and_releases_segments() -> None:
     context = get_context("spawn")
@@ -148,29 +171,51 @@ def test_spawned_reader_reattaches_on_growth_and_releases_segments() -> None:
     worker = context.Process(target=SpawnedReader.serve, kwargs={"connection": child})
     writer = SharedPublicFrameWriter()
     names: list[str] = []
-    worker.start()
-    child.close()
     try:
+        worker.start()
+        child.close()
+        assert (
+            SpawnedReader.receive(
+                connection=parent,
+                worker=worker,
+                timeout=SpawnedReader.STARTUP_TIMEOUT,
+                phase="reader startup",
+            )
+            == SpawnedReader.READY
+        )
         for tick, size in enumerate((16, 32, 80000, 50)):
             payload = bytes([tick]) * size
             frame = writer.publish(payload=payload, day=0, tick=tick)
             names.append(frame.name)
             parent.send(frame)
-            assert parent.poll(15)
-            assert parent.recv_bytes() == payload
+            assert (
+                SpawnedReader.receive(
+                    connection=parent,
+                    worker=worker,
+                    timeout=SpawnedReader.FRAME_TIMEOUT,
+                    phase=f"shared frame tick={tick}, size={size}",
+                )
+                == payload
+            )
             writer.complete(frame=frame)
         assert names[0] == names[1] != names[2] == names[3]
         with pytest.raises(FileNotFoundError):
             SharedMemory(name=names[0])
         parent.send(None)
-        worker.join(timeout=15)
-        assert worker.exitcode == 0
+        worker.join(timeout=SpawnedReader.FRAME_TIMEOUT)
+        assert worker.exitcode == 0, f"reader shutdown failed (exitcode={worker.exitcode})"
     finally:
+        child.close()
         parent.close()
-        if worker.is_alive():
-            worker.terminate()
-            worker.join()
-        worker.close()
-        writer.close()
+        try:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(timeout=5)
+                if worker.is_alive():
+                    worker.kill()
+                    worker.join(timeout=5)
+            worker.close()
+        finally:
+            writer.close()
     with pytest.raises(FileNotFoundError):
         SharedMemory(name=names[-1])

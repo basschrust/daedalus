@@ -33,8 +33,10 @@ from marketsim.database.risk.risk_queries import (
 from marketsim.utils.eod_mode import EodMode
 
 if TYPE_CHECKING:
-    from marketsim.agent import Agent
-    from marketsim.market import Future, Index, Security
+    from marketsim.agent.agent import Agent
+    from marketsim.market.instruments.future import Future
+    from marketsim.market.instruments.index import Index
+    from marketsim.market.instruments.security import Security
 
 
 # TODO: create some base class with abstract methods, use instances depending on the configuration

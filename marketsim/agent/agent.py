@@ -17,7 +17,7 @@ from marketsim.agent.helpers.stock_volume_calibration import calibrated_mean_ord
 from marketsim.database.agent_execution_activity import load_agent_daily_trade_value
 from marketsim.database.risk import performance_store
 from marketsim.loggers.basic import setup_agent_logger
-from marketsim.market import FXRateProvider
+from marketsim.market.fx_rate_provider import FXRateProvider
 from marketsim.market.knowledge.market_knowledge import MarketKnowledge
 from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.observation_requirements import ObservationRequest
@@ -39,8 +39,9 @@ if TYPE_CHECKING:
 
     from database.connectors.duckdb_storage import Repository
 
-    from marketsim.market import Future, Security
     from marketsim.market.gateway.market_gateway import MarketGateway
+    from marketsim.market.instruments.future import Future
+    from marketsim.market.instruments.security import Security
     from marketsim.market.market_data.market_view import MarketView
     from marketsim.market.market_data.participant_view import ParticipantView
 

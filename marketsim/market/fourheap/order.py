@@ -7,7 +7,7 @@ from marketsim.utils.distributed_ids import CHILD_FLAG
 from marketsim.utils.id_generator import id_generator
 
 if TYPE_CHECKING:
-    from marketsim.market import Price
+    from marketsim.market.price import Price
     from marketsim.utils.distributed_ids import MarketChildIds
 
 

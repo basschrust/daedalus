@@ -3,9 +3,9 @@ from decimal import Decimal
 import pandas as pd
 import pytest
 
-from marketsim.agent import Agent
+from marketsim.agent.agent import Agent
 from marketsim.database.connectors.duckdb_storage import Repository
-from marketsim.market import Security
+from marketsim.market.instruments.security import Security
 
 EXPECTED_TABLES = {
     "eod_option_greeks",

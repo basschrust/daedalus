@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from marketsim.agent import NoiseAgent
+from marketsim.agent.noise_agent import NoiseAgent
 from marketsim.market.fourheap.constants import BUY
 from marketsim.market.price import Price
 from tests.standalone_actions import StandaloneActions

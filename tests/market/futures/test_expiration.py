@@ -1,7 +1,8 @@
 import pytest
 
-from marketsim.agent import Agent
-from marketsim.market import Future, Price
+from marketsim.agent.agent import Agent
+from marketsim.market import Price
+from marketsim.market.instruments.future import Future
 
 
 def test_expiration_removes_only_expired_future(

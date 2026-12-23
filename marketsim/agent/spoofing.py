@@ -5,14 +5,15 @@ from typing import TYPE_CHECKING
 
 from marketsim.agent.agent import Agent
 from marketsim.agent.helpers.rng import choice
-from marketsim.market import FXRateProvider, Price
 from marketsim.market.fourheap.order import Order
+from marketsim.market.fx_rate_provider import FXRateProvider
 from marketsim.market.gateway.messages import OrderInstruction
 from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.observation_requirements import (
     ObservationChannel,
     ObservationRequest,
 )
+from marketsim.market.price import Price
 from marketsim.market.private_values.private_values import PrivateValues
 
 if TYPE_CHECKING:

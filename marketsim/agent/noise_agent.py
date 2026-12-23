@@ -11,11 +11,10 @@ from marketsim.agent.agent import Agent
 from marketsim.agent.helpers.fundamental_signal import fundamental_reference
 from marketsim.agent.helpers.option_liquidity import option_otm_distance, otm_penalty
 from marketsim.agent.helpers.rng import choice, normal, poisson, random_value
-from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
+from marketsim.market.fx_rate_provider import FXRateProvider
 from marketsim.market.historical_volume import historical_volume
-from marketsim.market.instruments.security import Security
 from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.market_view import MarketView
 from marketsim.market.market_data.observation_requirements import (
@@ -31,6 +30,7 @@ if TYPE_CHECKING:
     from database.connectors.duckdb_storage import Repository
 
     from marketsim.market.gateway.market_gateway import MarketGateway
+    from marketsim.market.instruments.security import Security
     from marketsim.market.market_data.participant_view import ParticipantView
 
 
