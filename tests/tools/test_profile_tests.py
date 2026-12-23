@@ -64,6 +64,8 @@ def test_full_suite_profile_preserves_exit_code(tmp_path: Path) -> None:
     summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
     assert summary["pytest_exit_code"] == 1
     assert summary["duration_mode"] == "total"
+    assert summary["test_runtime_defaults"]["DAEDALUS_PROFILE_NATIVE"] == "false"
+    assert summary["test_runtime_defaults"]["DAEDALUS_AGENT_WORKERS"] == "1"
 
 
 @pytest.mark.parametrize("value", ["nan", "inf", "-1"])

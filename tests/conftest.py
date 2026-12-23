@@ -11,11 +11,22 @@ from marketsim.database.connectors.duckdb_storage import Repository
 from marketsim.market import FXRateProvider, Index, Option, Price, Security, Stock
 from marketsim.market.fourheap.order import Order
 from tests.market_test_session import MarketTestSession
+from tests.runtime_environment import TestRuntimeEnvironment
 
 BUY = 1
 SELL = -1
 
 tmp_path = Path("tmp")
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config: pytest.Config) -> None:
+    # Explicit defaults also take precedence over a local production .env
+    # when integration tests enter the real CLI or launch subprocesses.
+    settings = pytest.MonkeyPatch()
+    config.add_cleanup(settings.undo)
+    for key, value in TestRuntimeEnvironment.DEFAULTS.items():
+        settings.setenv(key, value)
 
 
 @pytest.fixture

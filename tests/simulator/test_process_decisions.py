@@ -21,6 +21,7 @@ from marketsim.simulator.market_backend import SerialMarketExecutionBackend
 from marketsim.simulator.market_executor import ProcessMarketExecutionBackend
 from marketsim.simulator.shared_public_frame import SharedPublicFrame, SharedPublicFrameWriter
 from marketsim.simulator.simulator import Simulator
+from tests.reference_snapshot import ReferenceSnapshot
 
 
 def mixed_simulator(*, output_dir: Path) -> Simulator:
@@ -479,11 +480,24 @@ def experiment(
         sim.repository.connection.close()
 
 
+@pytest.fixture(scope="module")
+def mixed_serial_reference(tmp_path_factory: pytest.TempPathFactory) -> ReferenceSnapshot[tuple]:
+    root = tmp_path_factory.mktemp("mixed_serial_reference")
+    with pytest.MonkeyPatch.context() as settings:
+        settings.setenv("RECONCILE_ACCOUNTING", "true")
+        settings.setenv("DAEDALUS_PROFILE_NATIVE", "false")
+        result = experiment(root=root, workers=1, monkeypatch=settings)
+    assert not (root / "native_component_timings.csv").exists()
+    return ReferenceSnapshot.capture(result=result)
+
+
 def test_spawn_all_builtin_strategies_match_sequential(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mixed_serial_reference: ReferenceSnapshot[tuple],
 ) -> None:
     monkeypatch.setenv("RECONCILE_ACCOUNTING", "true")
-    sequential = experiment(root=tmp_path / "serial", workers=1, monkeypatch=monkeypatch)
+    sequential = mixed_serial_reference.restore()
     parallel = experiment(
         root=tmp_path / "spawn", workers=4, monkeypatch=monkeypatch, force_rebalance=True
     )
@@ -498,12 +512,12 @@ def test_spawn_all_builtin_strategies_match_sequential(
 
 
 def test_native_component_profile_preserves_economics_and_worker_scopes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mixed_serial_reference: ReferenceSnapshot[tuple],
 ) -> None:
     monkeypatch.setenv("RECONCILE_ACCOUNTING", "true")
-    monkeypatch.setenv("DAEDALUS_PROFILE_NATIVE", "false")
-    reference = experiment(root=tmp_path / "reference", workers=1, monkeypatch=monkeypatch)
-    assert not (tmp_path / "reference" / "native_component_timings.csv").exists()
+    reference = mixed_serial_reference.restore()
     monkeypatch.setenv("DAEDALUS_PROFILE_NATIVE", "true")
     root = tmp_path / "native_profile"
     result = experiment(
@@ -578,10 +592,12 @@ def test_shared_public_transport_reduces_actual_request_bytes(
 
 
 def test_spawn_market_workers_match_sequential(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mixed_serial_reference: ReferenceSnapshot[tuple],
 ) -> None:
     monkeypatch.setenv("RECONCILE_ACCOUNTING", "true")
-    sequential = experiment(root=tmp_path / "serial", workers=1, monkeypatch=monkeypatch)
+    sequential = mixed_serial_reference.restore()
     for count, agents in ((2, 1), (3, 2), (9, 1)):
         parallel = experiment(
             root=tmp_path / f"markets_{count}_agents_{agents}",

@@ -1,6 +1,6 @@
 """Profile the complete pytest suite, or analyze an existing pytest JUnit report.
 
-No application imports, additional pytest plugins or worker configuration changes.
+No application imports or additional pytest plugins. Reports the test runtime defaults.
 """
 
 from __future__ import annotations
@@ -181,6 +181,9 @@ def main(argv: list[str] | None = None) -> int:
             "platform": f"{platform.system()} {platform.release()} {platform.machine()}",
             "logical_cpus": os.cpu_count(),
             "duration_mode": "total",
+            "test_runtime_defaults": json.loads(
+                (root / "tests" / "runtime_environment.json").read_text(encoding="utf-8")
+            ),
             "execution_environment": {
                 key: os.environ[key]
                 for key in (
@@ -191,6 +194,7 @@ def main(argv: list[str] | None = None) -> int:
                     "DAEDALUS_EOD_MODE",
                     "DAEDALUS_PUBLIC_OBSERVATION_TRANSPORT",
                     "DAEDALUS_PROFILE_PHASES",
+                    "DAEDALUS_PROFILE_NATIVE",
                     "DAEDALUS_CHECKPOINT_EVERY",
                     "RECONCILE_ACCOUNTING",
                     "RECONCILE_ORDER_FLOW",

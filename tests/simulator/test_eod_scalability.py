@@ -10,6 +10,7 @@ from marketsim.database.connectors.duckdb_batch import DuckDBBatch
 from marketsim.database.risk_replay import RiskReplay
 from marketsim.risk.daily_calibration import DailyCalibratedSimulator
 from marketsim.simulator.checkpoint import load_checkpoint, save_checkpoint
+from tests.reference_snapshot import ReferenceSnapshot
 from tests.simulator import test_process_decisions as mixed
 
 
@@ -121,18 +122,40 @@ def run_mixed(
         sim.repository.connection.close()
 
 
+class LegacyReferences:
+    def __init__(self, *, path_factory: pytest.TempPathFactory) -> None:
+        self._path_factory = path_factory
+        self._references: dict[bool, ReferenceSnapshot[tuple]] = {}
+
+    def get(self, *, audited: bool) -> tuple:
+        if audited not in self._references:
+            root = self._path_factory.mktemp("legacy_audited" if audited else "legacy_unaudited")
+            with pytest.MonkeyPatch.context() as settings:
+                result = run_mixed(
+                    root=root,
+                    mode="legacy",
+                    workers=1,
+                    audited=audited,
+                    resume=False,
+                    monkeypatch=settings,
+                )
+            self._references[audited] = ReferenceSnapshot.capture(result=result)
+        return self._references[audited].restore()
+
+
+@pytest.fixture(scope="module")
+def legacy_references(tmp_path_factory: pytest.TempPathFactory) -> LegacyReferences:
+    return LegacyReferences(path_factory=tmp_path_factory)
+
+
 @pytest.mark.parametrize("audited", [False, True])
 def test_eod_modes_match_all_database_rows(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, audited: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    audited: bool,
+    legacy_references: LegacyReferences,
 ) -> None:
-    legacy = run_mixed(
-        root=tmp_path / "legacy",
-        mode="legacy",
-        workers=1,
-        audited=audited,
-        resume=False,
-        monkeypatch=monkeypatch,
-    )
+    legacy = legacy_references.get(audited=audited)
     optimized = run_mixed(
         root=tmp_path / "optimized",
         mode="optimized",
@@ -144,15 +167,10 @@ def test_eod_modes_match_all_database_rows(
     assert optimized == legacy
 
 
-def test_eod_mode_is_not_checkpoint_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    baseline = run_mixed(
-        root=tmp_path / "baseline",
-        mode="legacy",
-        workers=1,
-        audited=False,
-        resume=False,
-        monkeypatch=monkeypatch,
-    )
+def test_eod_mode_is_not_checkpoint_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_references: LegacyReferences
+) -> None:
+    baseline = legacy_references.get(audited=False)
     resumed = run_mixed(
         root=tmp_path / "resumed",
         mode="legacy",
