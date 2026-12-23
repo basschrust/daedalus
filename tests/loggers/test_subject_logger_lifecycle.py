@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import gc
+import subprocess
+import sys
 import weakref
 from pathlib import Path
+from textwrap import dedent
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -65,6 +68,8 @@ def test_same_numeric_id_different_runs_and_rebind(tmp_path: Path, kind: str) ->
 
 
 def test_standalone_logger_releases_handler_without_referencing_actor(tmp_path: Path) -> None:
+    gc.collect()
+    SubjectLogger.release_retired()
     with patch.object(logger, "remove", wraps=logger.remove) as remove:
         owned = setup_agent_logger(
             agent=SimpleNamespace(agent_id=1, group="test"), output_dir=tmp_path
@@ -73,7 +78,85 @@ def test_standalone_logger_releases_handler_without_referencing_actor(tmp_path: 
         del owned
         gc.collect()
         assert reference() is None
+        remove.assert_not_called()
+        SubjectLogger.release_retired()
         remove.assert_called_once()
+
+
+def test_gc_during_loguru_add_does_not_deadlock(tmp_path: Path) -> None:
+    # A separate process makes the regression fail cleanly rather than
+    # hanging the entire test suite. Force collection *inside* the actual
+    # Loguru add() critical section, not just before or after logger creation.
+    script = dedent(
+        """
+        import faulthandler
+        import gc
+        import sys
+        import weakref
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from loguru import logger
+        from loguru._logger import ExceptionFormatter
+
+        from marketsim.loggers.basic import SubjectLogger
+
+        faulthandler.dump_traceback_later(10, exit=True)
+        gc.disable()
+        root = Path(sys.argv[1])
+        first = SubjectLogger(path=root / "first.log", subject="market_id", subject_id=1)
+        first_handler = next(iter(logger._core.handlers))
+        reference = weakref.ref(first)
+        cycle = [first]
+        cycle.append(cycle)
+        del first, cycle
+
+        def collect(*args, **kwargs):
+            gc.collect()
+            assert reference() is None
+            return ExceptionFormatter(*args, **kwargs)
+
+        with patch("loguru._logger.ExceptionFormatter", side_effect=collect):
+            second = SubjectLogger(path=root / "second.log", subject="market_id", subject_id=2)
+
+        # The abandoned sink can still be registered: GC only enqueues it.
+        assert first_handler in logger._core.handlers
+        second.info("second")
+        second.close()
+        assert not logger._core.handlers
+        assert (root / "second.log").read_text().count("second") == 1
+        assert "second" not in (root / "first.log").read_text()
+        gc.enable()
+        faulthandler.cancel_dump_traceback_later()
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_new_actor_drains_abandoned_sinks(tmp_path: Path) -> None:
+    gc.collect()
+    SubjectLogger.release_retired()
+    first = SubjectLogger(path=tmp_path / "first.log", subject="market_id", subject_id=1)
+    reference = weakref.ref(first)
+    with patch.object(logger, "remove", wraps=logger.remove) as remove:
+        del first
+        gc.collect()
+        assert reference() is None
+        remove.assert_not_called()
+        second = SubjectLogger(path=tmp_path / "second.log", subject="market_id", subject_id=2)
+        try:
+            remove.assert_called_once()
+            assert second.has_open_sink
+        finally:
+            second.close()
 
 
 def test_no_file_logger_cannot_write_to_another_run(tmp_path: Path) -> None:
