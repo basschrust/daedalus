@@ -138,7 +138,7 @@ market_realism:
   enabled: true
 ```
 
-The report requires historical OHLCV and sufficient simulated observations. This version generates reports after the simulation; regenerating them from a saved run without simulation is planned separately.
+The report requires historical OHLCV and sufficient simulated observations.
 
 ## Pause, checkpoint, and continue a simulation
 
@@ -190,7 +190,7 @@ The `--continue` command cannot be combined with `--dataset`, a YAML scenario ar
 
 ## Final EOD checkpoints, report snapshots, and extensions
 
-**Only `python -m run.simulation_main` is an entry point.** The checkpoint and reporting modules are internal. For local DuckDB runs, Daedalus automatically saves a **terminal EOD checkpoint before generating any reports**, including for simulations that were not configured with `--stop-after-day`. This preserves the fully settled agent and market state and allows the run to be extended later.
+**Use `python -m run.simulation_main` to run, continue, extend or regenerate reports from a simulation.** The checkpoint implementation is internal. For local DuckDB runs, Daedalus automatically saves a **terminal EOD checkpoint before generating any reports**, including for simulations that were not configured with `--stop-after-day`. This preserves the fully settled agent and market state and allows the run to be extended later.
 
 ### Extend a completed simulation
 
@@ -245,132 +245,58 @@ Each invocation creates a distinct directory such as `reports/rebuild_0001/`, `r
 
 **Limitations:** Extensions require a checkpoint created by this version at the **final EOD** of a local DuckDB simulation. Older completed runs with only an intermediate checkpoint cannot safely be extended. The same Python version, dependency versions, and Daedalus source fingerprint are required. Dates follow the original trading calendar; existing derivative contracts are preserved, but additional listings are not created automatically. For instruments denominated in a foreign currency, corresponding FX rates must also cover the added sessions. Extension stages store independent DuckDB copies, so plan for extra disk space.
 
-## Concurrent agent decisions (within a simulation)
+## Parallel execution within a simulation
 
-The default remains sequential. To enable the decision worker pool on Windows:
-
-```powershell
-$env:DAEDALUS_AGENT_WORKERS = "4"
-python -m run.simulation_main --dataset wig20
-```
-
-Or set `DAEDALUS_AGENT_WORKERS=4` in the local `.env`. The stage 5.a
-`DAEDALUS_AGENT_BACKEND` setting optionally selects the implementation:
-
-| Backend | Behaviour |
-| --- | --- |
-| `auto` (default) | One effective worker: in-process; more than one: spawned process pool |
-| `serial` | Always in-process, even when the configured worker count exceeds one |
-| `process` | Always spawned; a count of one starts one subprocess for nonempty batches |
-
-Worker counts must be positive integers and process workers are capped by the
-number of registered actors. The backend is selected once per run/restore.
-Observations, order routing and accounting remain coordinator-owned; every
-decision completes before routing begins. Matching can independently be
-assigned to market workers (see below). The existing ensemble `--workers`
-option continues to control independent simulation processes, not the
-in-simulation decision pool.
-
-Spawned processes remain alive across trading sessions. Each session refreshes
-detached strategy replicas and observation caches from authoritative state.
-Profile before enabling multiple workers in production. See
-[Stage 5.a agent execution backends](docs/stage5a_agent_backends.md).
-
-## Shared public observations (Stage 5.c)
-
-Spawned agent workers can receive the same immutable incremental public frame
-through a reusable, coordinator-owned shared-memory slot, instead of embedding
-the entire public payload in every request. Private participant observations,
-strategy state, and outboxes continue to use addressed pipes. Set
-`DAEDALUS_PUBLIC_OBSERVATION_TRANSPORT=auto` (default: shared for multiple
-effective subprocess workers; pipe for one), `shared`, or `pipe` (the Stage 5.b
-transport). Serial decisions do not need IPC. With phase profiling enabled,
-`decision_ipc_timings.csv` records public payload copies, actual pipe request
-bytes, and peak shared allocation by session. See
-[Stage 5.c shared public observations](docs/stage5c_shared_public_observations.md)
-for lifecycle, limitations and the frozen-input A/B acceptance procedure.
-
-## Scalable end-of-day processing (Stage 5.d)
-
-`DAEDALUS_EOD_MODE=optimized` (default) groups managed DuckDB market and
-participant persistence into single-writer transactions, uses bulk inserts for
-risk results, and reuses daily VaR scenario revaluations across portfolios.
-Detailed order-flow audit retains its independently committed market path.
-The economic phases, portfolio arithmetic, calibration and random streams are
-unchanged. Set `DAEDALUS_EOD_MODE=legacy` for frozen-input comparisons.
-See [Stage 5.d EoD scalability](docs/stage5d_eod_scalability.md) for boundaries,
-timing instrumentation and acceptance tests.
-
-## Risk reproducibility validation (Stage 5.e)
-
-Strict replay and worker matrices validate canonical fingerprints of persisted
-calibration, VaR, Greeks, scenario exposures and portfolio performance. The
-existing economic hashes remain unchanged. Completed runs can be compared
-read-only, without simulating again. See
-[Stage 5.e risk reproducibility](docs/stage5e_risk_reproducibility.md) for
-coverage rules, retrospective commands and passive-control validation.
-
-## Concurrent market matching (within a simulation)
-
-The default remains the sequential Python matching path. The market execution
-backend and worker count are independent of the agent backend and worker count:
+By default, agent decisions and market matching run sequentially. Configure
+the two worker pools independently in the local `.env` file, for example:
 
 ```dotenv
 DAEDALUS_AGENT_BACKEND=auto
 DAEDALUS_AGENT_WORKERS=4
 DAEDALUS_MARKET_BACKEND=auto
 DAEDALUS_MARKET_WORKERS=4
-DAEDALUS_PROFILE_PHASES=true
 ```
 
-On Windows PowerShell, the equivalent temporary market setting is:
+Both backend settings accept `auto` (default), `serial` (in-process), and
+`process` (spawned workers). In automatic mode one effective worker runs
+in-process; multiple effective workers use subprocesses. Explicit `process`
+mode also permits one subprocess. Worker counts must be positive integers
+and are capped by the available work.
+
+The agent and market pools are independent of the ensemble `--workers` setting,
+which controls whole simulation processes. Choose worker counts according to
+available CPU and memory. Changing worker counts does not change order
+priority, random streams or economic results for an otherwise identical run.
+
+For additional execution settings, see [`.env.example`](.env.example).
+Set `DAEDALUS_PROFILE_PHASES=true` to collect timing diagnostics in the run
+directory.
+
+## Reproducibility checks
+
+To benchmark worker counts with the frozen inputs of a completed simulation:
 
 ```powershell
-$env:DAEDALUS_MARKET_BACKEND = "auto"
-$env:DAEDALUS_MARKET_WORKERS = "4"
-python -m run.simulation_main --dataset wig20
+python -m run.benchmark_workers "output\run_YYYYMMDD_HHMMSS" --pairs 1/1 4/4
 ```
 
-| Market execution backend | Behaviour |
-| --- | --- |
-| `auto` (default) | One effective worker: in-process; more than one: spawned process pool |
-| `serial` | Always in-process; positive configured worker count is validated but ignored |
-| `process` | Always spawned for nonempty tradable rosters, including one worker |
+The benchmark runs the requested configurations and a checkpoint replay,
+enables profiling and full accounting reconciliation, and checks market,
+accounting and risk fingerprints. Specify the actual completed local DuckDB
+run directory.
 
-Process workers are capped by the number of active tradable markets at pool
-creation and persist across sessions. Non-tradable indices retain their local
-instrument lifecycle. Expiry finishes before observations; decisions finish
-before the global seal; matching finishes before the coordinator publishes
-traded prices and dependent marks, settles and values portfolios. Only the
-closed tick's unordered arrivals and its logical priority seed are transferred;
-future instructions remain in the coordinator's EventQueue. Workers send net
-resting-order changes, exact quotes and incremental audit receipts to the
-coordinator's read-only book replicas. Worker counts do not enter economic
-identity, order priority or RNG generation.
-
-The market pool, agent decision pool and ensemble pool remain separate. The
-existing single-market `MatchingBackend` is a distinct interface from the
-execution scheduler; both execution backends continue to use
-`PythonMatchingBackend`. See [Stage 5.b market execution backends](docs/stage5b_market_backends.md)
-for configuration, barriers, the Rust integration boundary and acceptance.
-Profiling still writes `market_ipc_timings.csv`; profile before expecting a speedup.
-
-## Stage 4.g worker-scaling acceptance
-
-Run the controlled worker matrix from an existing frozen-input simulation:
+To compare two already completed runs with identical scenario and source
+provenance, without repeating trading:
 
 ```powershell
-python -m run.benchmark_workers "output\run_20261221_193737"
+python -m marketsim.analysis.counterfactual "output\baseline" "output\candidate" --replay --full-replay
 ```
 
-The example directory must be replaced with your chosen completed run.
-The command runs 1/1, 4/1, 4/4, 4/8, 8/4 and 8/8 agent/market workers
-sequentially plus an EoD checkpoint replay from 8/8 to 1/1. It uses identical
-resolved inputs, enables profiling and full accounting reconciliation, and
-compares traded ledgers, all published marks, calibration and daily audit
-fingerprints. No fresh market-data preparation or .env edits are needed.
-See [Stage 4.g acceptance](docs/stage4g_acceptance.md) for the matrix,
-custom worker counts, interpretation and completion criteria.
+Full replay checks market observations, orders, executions, accounting,
+calibration, VaR, Greeks and portfolio performance. It requires the complete
+daily accounting audit; use `--replay --risk-replay` for risk validation without
+the full daily audit. Comparisons read the terminal checkpoints without
+modifying the runs.
 
 ## Parallel ensembles (independent processes)
 
@@ -538,8 +464,8 @@ member; standalone `EodVaR` construction retains its existing explicit seed API.
   updates while an ensemble is still running.**
 - Each member's saved YAML differs only in the root seed. The historical data
   and calibration settings must remain frozen for meaningful comparisons.
-- The current release supervises independent simulations; it does not yet
-  parallelize agents or matching inside an individual simulation.
+- In-simulation worker pools can also be enabled for each ensemble member;
+  choose their counts together with `--workers` to avoid oversubscribing the CPU.
 
 ## Developer commands
 
@@ -550,7 +476,7 @@ make lint
 make format
 ```
 
-The main application entry point is `python -m run.simulation_main`. Dataset-specific modules in `scenarios/` prepare market inputs; the simulator itself is shared.
+The main application entry point is `python -m run.simulation_main`. Dataset-specific modules in `marketsim/scenarios/` prepare market inputs; the simulator itself is shared.
 
 ## Core concepts
 
