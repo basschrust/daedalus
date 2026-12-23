@@ -1,8 +1,11 @@
+"""Actor-local Loguru sinks, with explicit ownership and lifetime."""
+
 from __future__ import annotations
 
 import sys
+import weakref
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
@@ -10,106 +13,93 @@ if TYPE_CHECKING:
     from marketsim.agent.agent import Agent
     from marketsim.market.instruments.security import Security
 
-# Keep reference to the real console for explicit simulation progress output.
-# Importing the logger must never change stdout for unrelated CLI commands.
+# Preserve ordinary CLI output and other application-installed handlers.
 terminal = sys.stdout
-
-# Remove the default Loguru console handler; run-specific file handlers are
-# configured explicitly in setup_logger/setup_subject_logger below.
-logger.remove()
-
-
-def setup_logger(
-    config, output_dir, subject: str = "market", subject_id: int | None = None
-) -> None:
-    Path(output_dir).mkdir(parents=True, exist_ok=True)
-    if subject == "market":
-        (Path(output_dir) / "market_logs").mkdir(parents=True, exist_ok=True)
-    if subject == "agent":
-        if subject_id is None:
-            raise ValueError("subject id is required for agent logger")
-
-        logger.add(
-            sink=f"{output_dir}/agent_logs/agent_{subject_id}.log",
-            format="{elapsed} | {message}",
-            level="DEBUG" if config.debug_logging else "INFO",
-            filter=lambda record, agent_id=subject_id: record["extra"].get("agent_id") == agent_id,
-        )
-    elif subject == "market":
-        if subject_id is None:
-            raise ValueError("subject id is required for market logger")
-        logger.add(
-            sink=Path(output_dir) / "market_logs" / f"market_{subject_id}.log",
-            format="{elapsed} | {message}",
-            level="DEBUG" if config.debug_logging else "INFO",
-            filter=lambda record, market_id=subject_id: (
-                record["extra"].get("market_id") == market_id
-            ),
-        )
-    else:
-        logger.add(
-            sink=output_dir / "main.log",
-            format="{elapsed} | {message}",
-            level="DEBUG" if config.debug_logging else "INFO",
-        )
+try:
+    logger.remove(0)  # Only Loguru's default stderr sink, never other handlers.
+except ValueError:
+    pass
 
 
-def setup_subject_logger(output_dir: Path = Path("tmp")) -> None:
-    (Path(output_dir) / "market_logs").mkdir(parents=True, exist_ok=True)
-    logger.add(
-        sink=Path(output_dir) / "market_logs" / "market_{extra[market_id]}.log",
-        format="{elapsed} | {message}",
-        level="DEBUG",
-        filter=lambda record: "market_id" in record["extra"],
+class SubjectLogger:
+    """Own one file sink, scoped to this actor instance rather than its numeric ID.
+
+    The token and handler are diagnostic runtime state, never economic state.
+    The filter must not retain the actor or this wrapper: doing so prevents
+    finalization when a standalone participant goes out of scope.
+    """
+
+    def __init__(self, *, path: Path | None, subject: str, subject_id: int) -> None:
+        token = object()
+        self._logger = logger.bind(**{subject: subject_id}, _daedalus_log_owner=token)
+        self._finalizer: weakref.finalize | None = None
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handler = logger.add(
+                path,
+                format="{elapsed} | {message}",
+                level="DEBUG",
+                filter=lambda record: record["extra"].get("_daedalus_log_owner") is token,
+            )
+            self._finalizer = weakref.finalize(self, self._remove_handler, handler)
+
+    @staticmethod
+    def _remove_handler(handler: int) -> None:
+        try:
+            logger.remove(handler)
+        except ValueError:
+            # An embedding application may already have removed this sink.
+            pass
+
+    @property
+    def has_open_sink(self) -> bool:
+        return self._finalizer is not None and self._finalizer.alive
+
+    def close(self) -> None:
+        """Release only this sink. Repeated calls are safe."""
+        if self._finalizer is not None:
+            self._finalizer()
+
+    def __getattr__(self, name: str) -> Any:
+        # Preserve Loguru's formatting, call-site attribution, and public
+        # logging methods (including brace-formatted debug from HBL).
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._logger, name)
+
+    @staticmethod
+    def close_actor(*, actor: object) -> None:
+        """Mocks, worker log buffers and detached checkpoints have no file sink."""
+        owned = getattr(actor, "logger", None)
+        if isinstance(owned, SubjectLogger):
+            owned.close()
+
+
+def setup_market_logger(*, market: Security, output_dir: Path | str = "tmp") -> SubjectLogger:
+    path = (
+        None
+        if output_dir == "tmp"
+        else Path(output_dir) / "market_logs" / f"market_{market.asset_id}_{market.short_name}.log"
     )
+    return SubjectLogger(path=path, subject="market_id", subject_id=market.asset_id)
 
-    logger.add(
-        sink=output_dir / "agent_{extra[agent_id]}.log",
-        format="{elapsed} | {message}",
-        level="DEBUG",
-        filter=lambda record: "agent_id" in record["extra"],
+
+def setup_agent_logger(*, agent: Agent, output_dir: Path | str = "tmp") -> SubjectLogger:
+    path = (
+        None
+        if output_dir == "tmp"
+        else Path(output_dir) / "agent_logs" / f"agent_{agent.agent_id}_{agent.group}.log"
     )
-
-
-def setup_market_logger(*, market: Security, output_dir: Path | str = "tmp"):
-    if output_dir == "tmp":
-        return logger.bind(market_id=market.asset_id)
-    output_dir = Path(output_dir)
-    (output_dir / "market_logs").mkdir(parents=True, exist_ok=True)
-
-    logger.add(
-        output_dir / "market_logs" / f"market_{market.asset_id}_{market.short_name}.log",
-        format="{elapsed} | {message}",
-        level="DEBUG",
-        filter=lambda record: record["extra"].get("market_id") == market.asset_id,
-    )
-
-    return logger.bind(market_id=market.asset_id)
-
-
-def setup_agent_logger(*, agent: Agent, output_dir: Path | str = "tmp"):
-    if output_dir == "tmp":
-        return logger.bind(agent_id=agent.agent_id)
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    logger.add(
-        output_dir / f"agent_logs/agent_{agent.agent_id}_{agent.group}.log",
-        format="{elapsed} | {message}",
-        level="DEBUG",
-        filter=lambda record: record["extra"].get("agent_id") == agent.agent_id,
-    )
-
-    return logger.bind(agent_id=agent.agent_id)
+    return SubjectLogger(path=path, subject="agent_id", subject_id=agent.agent_id)
 
 
 class StreamToLogger:
     """Optional explicit adapter; never installed globally during module import."""
 
-    def write(self, log):
+    def write(self, log: str) -> None:
         log = log.strip()
         if log:
             logger.info(log)
 
-    def flush(self):
+    def flush(self) -> None:
         pass

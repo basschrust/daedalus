@@ -12,10 +12,15 @@ import pytest
 
 from marketsim.agent.helpers.rng import current_logical_time, random_value
 from marketsim.market.fourheap.event_queue import EventQueue
+from marketsim.market.gateway.router import MarketMessageRouter
 from marketsim.market.instruments.security import Security
 from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
 from marketsim.market.price import Price
-from marketsim.simulator.decision_executor import AgentDecisionExecutor
+from marketsim.simulator.decision_backend import (
+    AgentDecisionBackendFactory,
+    SerialDecisionBackend,
+)
+from marketsim.simulator.decision_executor import ProcessDecisionBackend
 from marketsim.simulator.simulator import Simulator
 from marketsim.utils.distributed_ids import MarketChildIds, OwnedOrderIds, order_owner
 from marketsim.utils.phase_timings import PhaseTimings
@@ -238,11 +243,12 @@ def test_workers_overlap_and_commit_in_registration_order(
     sim._close_agent_decisions()
 
 
-@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize(("backend", "workers"), [("serial", 4), ("process", 1), ("auto", 2)])
 @pytest.mark.parametrize("profile", [False, True])
 def test_failed_strategy_never_routes_any_outbox(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: int, profile: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, workers: int, profile: bool
 ) -> None:
+    monkeypatch.setenv("DAEDALUS_AGENT_BACKEND", backend)
     monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", str(workers))
     sim = build_scenario(tmp_path, enabled=profile)
     sim._session_state = "ready"
@@ -261,9 +267,9 @@ def test_failed_strategy_never_routes_any_outbox(
 
 @pytest.mark.parametrize("value", ["", "0", "-1", "2.5", "invalid"])
 def test_invalid_worker_count_rejected(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
-    monkeypatch.setenv(AgentDecisionExecutor.ENV_VAR, value)
+    monkeypatch.setenv(AgentDecisionBackendFactory.WORKERS_ENV, value)
     with pytest.raises(ValueError, match="positive integer"):
-        AgentDecisionExecutor.configured_workers()
+        AgentDecisionBackendFactory.configured_workers()
 
 
 @pytest.mark.parametrize("profile", [False, True])
@@ -280,3 +286,113 @@ def test_worker_crash_never_routes_and_closes_pool(
     assert sim._agent_decision_executor is None
     assert not sim.markets[7]._submitted_order_records
     assert sim.current_time == 0
+
+
+@pytest.mark.parametrize(
+    ("backend", "workers", "participants", "expected", "count"),
+    [
+        (None, None, 10, SerialDecisionBackend, 1),
+        (None, "4", 10, ProcessDecisionBackend, 4),
+        ("auto", "4", 1, SerialDecisionBackend, 1),
+        ("auto", "4", 0, SerialDecisionBackend, 1),
+        ("serial", "9", 10, SerialDecisionBackend, 1),
+        ("process", "1", 10, ProcessDecisionBackend, 1),
+        ("process", "9", 2, ProcessDecisionBackend, 2),
+        ("process", "9", 1, ProcessDecisionBackend, 1),
+        ("process", "9", 0, ProcessDecisionBackend, 1),
+    ],
+)
+def test_backend_selection(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str | None,
+    workers: str | None,
+    participants: int,
+    expected: type[SerialDecisionBackend] | type[ProcessDecisionBackend],
+    count: int,
+) -> None:
+    for key, value in (("DAEDALUS_AGENT_BACKEND", backend), ("DAEDALUS_AGENT_WORKERS", workers)):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    executor = AgentDecisionBackendFactory.create(participant_count=participants)
+    assert type(executor) is expected
+    assert executor.workers == count
+    assert executor.worker_pids == ()
+    assert executor.decide(jobs=[], timings=PhaseTimings(enabled=False)) == []
+    executor.close()
+    executor.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        executor.decide(jobs=[], timings=PhaseTimings(enabled=False))
+
+
+@pytest.mark.parametrize("backend", ["", "threads", "rust", "typo"])
+def test_invalid_backend_rejected(monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
+    monkeypatch.setenv("DAEDALUS_AGENT_BACKEND", backend)
+    with pytest.raises(ValueError, match="DAEDALUS_AGENT_BACKEND"):
+        AgentDecisionBackendFactory.create(participant_count=2)
+
+
+def test_backend_stays_selected_until_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DAEDALUS_AGENT_BACKEND", "process")
+    monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "1")
+    sim = build_scenario(tmp_path, enabled=True)
+    try:
+        sim.step()
+        executor = sim._agent_decision_executor
+        assert isinstance(executor, ProcessDecisionBackend)
+        (pid,) = executor.worker_pids
+        assert pid != getpid()
+        assert {agent.pid for agent in sim.agents.values()} == {pid}
+        monkeypatch.setenv("DAEDALUS_AGENT_BACKEND", "serial")
+        monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "8")
+        sim.step()
+        assert {agent.pid for agent in sim.agents.values()} == {pid}
+        assert sim._agent_decision_executor is None
+        assert executor.worker_pids == ()
+    finally:
+        sim._close_workers()
+
+
+@pytest.mark.parametrize("outbox_count", [1, 3])
+def test_invalid_backend_batch_never_routes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outbox_count: int
+) -> None:
+    sim = build_scenario(tmp_path, enabled=False)
+    sim._session_state = "ready"
+    backend = Mock()
+    route = Mock()
+    monkeypatch.setattr(MarketMessageRouter, "route", route)
+    backend.decide.return_value = [()] * outbox_count
+    sim._agent_decision_executor = backend
+    with pytest.raises(ValueError, match="Decision backend returned"):
+        sim.step()
+    assert not sim.markets[7]._submitted_order_records
+    assert sim._session_state == "failed"
+    assert sim._agent_decision_executor is None
+    backend.close.assert_called_once_with()
+    route.assert_not_called()
+
+
+def test_explicit_process_with_one_registered_participant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DAEDALUS_AGENT_BACKEND", "process")
+    monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "4")
+    sim = build_scenario(tmp_path, enabled=False)
+    sim.agents.pop(2)
+    sim.markets[7].agents.pop(2)
+    try:
+        sim.step()
+        executor = sim._agent_decision_executor
+        assert isinstance(executor, ProcessDecisionBackend)
+        (pid,) = executor.worker_pids
+        assert pid != getpid()
+        assert sim.agents[1].pid == pid
+        sim.step()
+        assert sim.agents[1].calls == 2
+        assert executor.worker_pids == ()
+    finally:
+        sim._close_workers()

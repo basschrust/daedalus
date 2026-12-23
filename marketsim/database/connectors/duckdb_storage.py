@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 import duckdb
 import pandas as pd
 
+from marketsim.database.connectors.duckdb_batch import DuckDBBatch
 from marketsim.database.order_flow_check_schema import (
     CHECK_SPECS,
     columns as check_columns,
@@ -29,6 +30,7 @@ from marketsim.database.risk.risk_queries import (
     publish_daily_calibration,
     uses_local_greek_calibration,
 )
+from marketsim.utils.eod_mode import EodMode
 
 if TYPE_CHECKING:
     from marketsim.agent import Agent
@@ -1132,28 +1134,8 @@ class Repository:
             self.connection.execute("ROLLBACK")
             raise
 
-    def save_eod_agent_var_parametric(self, rows):
-        self.connection.executemany(
-            "INSERT INTO eod_agent_var_parametric VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                tuple(
-                    row[k]
-                    for k in (
-                        "day",
-                        "agent_id",
-                        "confidence_level",
-                        "horizon_days",
-                        "var_amount",
-                        "portfolio_value",
-                        "base_currency",
-                        "covered_exposure",
-                        "excluded_exposure",
-                        "calibration_id",
-                    )
-                )
-                for row in rows
-            ],
-        ) if rows else None
+    def save_eod_agent_var_parametric(self, rows: list[dict]) -> None:
+        self._save_eod_agent_var_rows("eod_agent_var_parametric", rows)
 
     def _save_eod_agent_var_rows(self, table: str, rows: list[dict]) -> None:
         if not rows:
@@ -1170,10 +1152,16 @@ class Repository:
             "excluded_exposure",
             "calibration_id",
         )
+        records = [tuple(row[column] for column in columns) for row in rows]
+        if EodMode.optimized() and DuckDBBatch.supports_rows(rows=records):
+            DuckDBBatch.insert_rows(
+                connection=self.connection, table=table, columns=columns, rows=records
+            )
+            return
         placeholders = ", ".join("?" for _ in columns)
         self.connection.executemany(
             f'INSERT INTO "{table}" ({", ".join(columns)}) VALUES ({placeholders})',
-            [tuple(row[column] for column in columns) for row in rows],
+            records,
         )
 
     def save_eod_agent_var_historical(self, rows: list[dict]) -> None:

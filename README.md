@@ -254,55 +254,106 @@ $env:DAEDALUS_AGENT_WORKERS = "4"
 python -m run.simulation_main --dataset wig20
 ```
 
-Or set `DAEDALUS_AGENT_WORKERS=4` in the local `.env`. Set it back to `1`
-for sequential decisions. Observations, order routing and accounting remain
-coordinator-owned; every decision completes before routing begins. Matching
-can independently be assigned to market workers (see below).
-The existing ensemble `--workers` option continues to control independent
-simulation processes, not the in-simulation decision pool.
+Or set `DAEDALUS_AGENT_WORKERS=4` in the local `.env`. The stage 5.a
+`DAEDALUS_AGENT_BACKEND` setting optionally selects the implementation:
 
-With more than one agent worker, CPU-bound decisions use independent spawned
-processes that remain alive across trading sessions. Each session refreshes
+| Backend | Behaviour |
+| --- | --- |
+| `auto` (default) | One effective worker: in-process; more than one: spawned process pool |
+| `serial` | Always in-process, even when the configured worker count exceeds one |
+| `process` | Always spawned; a count of one starts one subprocess for nonempty batches |
+
+Worker counts must be positive integers and process workers are capped by the
+number of registered actors. The backend is selected once per run/restore.
+Observations, order routing and accounting remain coordinator-owned; every
+decision completes before routing begins. Matching can independently be
+assigned to market workers (see below). The existing ensemble `--workers`
+option continues to control independent simulation processes, not the
+in-simulation decision pool.
+
+Spawned processes remain alive across trading sessions. Each session refreshes
 detached strategy replicas and observation caches from authoritative state.
 Profile before enabling multiple workers in production. See
-[the decision concurrency design](docs/parallel_agent_decisions.md).
+[Stage 5.a agent execution backends](docs/stage5a_agent_backends.md).
+
+## Shared public observations (Stage 5.c)
+
+Spawned agent workers can receive the same immutable incremental public frame
+through a reusable, coordinator-owned shared-memory slot, instead of embedding
+the entire public payload in every request. Private participant observations,
+strategy state, and outboxes continue to use addressed pipes. Set
+`DAEDALUS_PUBLIC_OBSERVATION_TRANSPORT=auto` (default: shared for multiple
+effective subprocess workers; pipe for one), `shared`, or `pipe` (the Stage 5.b
+transport). Serial decisions do not need IPC. With phase profiling enabled,
+`decision_ipc_timings.csv` records public payload copies, actual pipe request
+bytes, and peak shared allocation by session. See
+[Stage 5.c shared public observations](docs/stage5c_shared_public_observations.md)
+for lifecycle, limitations and the frozen-input A/B acceptance procedure.
+
+## Scalable end-of-day processing (Stage 5.d)
+
+`DAEDALUS_EOD_MODE=optimized` (default) groups managed DuckDB market and
+participant persistence into single-writer transactions, uses bulk inserts for
+risk results, and reuses daily VaR scenario revaluations across portfolios.
+Detailed order-flow audit retains its independently committed market path.
+The economic phases, portfolio arithmetic, calibration and random streams are
+unchanged. Set `DAEDALUS_EOD_MODE=legacy` for frozen-input comparisons.
+See [Stage 5.d EoD scalability](docs/stage5d_eod_scalability.md) for boundaries,
+timing instrumentation and acceptance tests.
+
+## Risk reproducibility validation (Stage 5.e)
+
+Strict replay and worker matrices validate canonical fingerprints of persisted
+calibration, VaR, Greeks, scenario exposures and portfolio performance. The
+existing economic hashes remain unchanged. Completed runs can be compared
+read-only, without simulating again. See
+[Stage 5.e risk reproducibility](docs/stage5e_risk_reproducibility.md) for
+coverage rules, retrospective commands and passive-control validation.
 
 ## Concurrent market matching (within a simulation)
 
-The default remains the sequential Python matching path. Independently of the
-agent setting, choose a positive number of market workers in the local `.env`:
+The default remains the sequential Python matching path. The market execution
+backend and worker count are independent of the agent backend and worker count:
 
 ```dotenv
+DAEDALUS_AGENT_BACKEND=auto
 DAEDALUS_AGENT_WORKERS=4
+DAEDALUS_MARKET_BACKEND=auto
 DAEDALUS_MARKET_WORKERS=4
 DAEDALUS_PROFILE_PHASES=true
 ```
 
-On Windows PowerShell, the equivalent temporary setting is:
+On Windows PowerShell, the equivalent temporary market setting is:
 
 ```powershell
+$env:DAEDALUS_MARKET_BACKEND = "auto"
 $env:DAEDALUS_MARKET_WORKERS = "4"
 python -m run.simulation_main --dataset wig20
 ```
 
-With more than one tradable market, persistent spawned processes own distinct
-market books, run expiry before observations, then order and match sealed
-batches after decisions. Only the closed tick's unordered arrivals and its
-logical priority seed are transferred; future instructions remain in the
-coordinator's EventQueue. The worker sends only net resting-order additions,
-updates and removals, plus exact quotes and its incremental audit; the master
-maintains a persistent read-only replica in the original book traversal order.
-The coordinator validates every market delta before applying results in the
-original market traversal order, publishes all traded prices and dependent
-marks, then settles and values portfolios. Non-tradable indices remain in the coordinator. Worker
-counts do not enter economic identity, order priority or RNG generation.
+| Market execution backend | Behaviour |
+| --- | --- |
+| `auto` (default) | One effective worker: in-process; more than one: spawned process pool |
+| `serial` | Always in-process; positive configured worker count is validated but ignored |
+| `process` | Always spawned for nonempty tradable rosters, including one worker |
 
-Set `DAEDALUS_MARKET_WORKERS=1` for the original sequential path. The market
-pool, decision pool and ensemble pool are separate; consider the combined
-CPU and memory budget. Profiling also writes `market_ipc_timings.csv` with
-daily request/response payload volumes and full-equivalent versus incremental
-resting-order counts. Profile before expecting a speedup. See
-[the market concurrency design](docs/parallel_market_execution.md).
+Process workers are capped by the number of active tradable markets at pool
+creation and persist across sessions. Non-tradable indices retain their local
+instrument lifecycle. Expiry finishes before observations; decisions finish
+before the global seal; matching finishes before the coordinator publishes
+traded prices and dependent marks, settles and values portfolios. Only the
+closed tick's unordered arrivals and its logical priority seed are transferred;
+future instructions remain in the coordinator's EventQueue. Workers send net
+resting-order changes, exact quotes and incremental audit receipts to the
+coordinator's read-only book replicas. Worker counts do not enter economic
+identity, order priority or RNG generation.
+
+The market pool, agent decision pool and ensemble pool remain separate. The
+existing single-market `MatchingBackend` is a distinct interface from the
+execution scheduler; both execution backends continue to use
+`PythonMatchingBackend`. See [Stage 5.b market execution backends](docs/stage5b_market_backends.md)
+for configuration, barriers, the Rust integration boundary and acceptance.
+Profiling still writes `market_ipc_timings.csv`; profile before expecting a speedup.
 
 ## Stage 4.g worker-scaling acceptance
 

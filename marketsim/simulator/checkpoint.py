@@ -28,7 +28,7 @@ from loguru import logger
 
 from marketsim.database.checkpoint_storage import close_local_repository
 from marketsim.database.repositories.factory import create_repository
-from marketsim.loggers.basic import setup_agent_logger, setup_market_logger, terminal
+from marketsim.loggers.basic import SubjectLogger, setup_agent_logger, setup_market_logger, terminal
 from marketsim.utils.id_generator import id_generator
 
 if TYPE_CHECKING:
@@ -320,7 +320,23 @@ def _load_manifest(run_dir: Path) -> tuple[Path, dict[str, Any], str]:
     return directory, manifest, status
 
 
+def _close_checkpoint_loggers(*, simulator: DailyCalibratedSimulator) -> None:
+    for actor in simulator.agents.values():
+        SubjectLogger.close_actor(actor=actor)
+    for market in _all_markets(simulator):
+        SubjectLogger.close_actor(actor=market)
+
+
+def _close_checkpoint_runtime(*, simulator: DailyCalibratedSimulator) -> None:
+    try:
+        _close_checkpoint_loggers(simulator=simulator)
+    finally:
+        if simulator.repository is not None:
+            close_local_repository(repository=simulator.repository)
+
+
 def _bind_live_repository(*, simulator: DailyCalibratedSimulator, run_dir: Path) -> None:
+    _close_checkpoint_loggers(simulator=simulator)
     repository = create_repository(driver="duckdb", output_dir=run_dir)
     simulator.repository = repository
     simulator.output_dir = run_dir
@@ -385,9 +401,16 @@ def load_checkpoint(
     next_day = int(payload["next_day"])
     if next_day != manifest["next_day"] or simulator.days != manifest["total_days"]:
         raise CheckpointError("Serialized runtime disagrees with EoD manifest")
-    _bind_live_repository(simulator=simulator, run_dir=run_dir)
-    _restore_random_state(payload["rng"], simulator)
-    _check_eod(simulator, next_day)
+    try:
+        _bind_live_repository(simulator=simulator, run_dir=run_dir)
+        _restore_random_state(payload["rng"], simulator)
+        _check_eod(simulator, next_day)
+    except BaseException as error:
+        try:
+            _close_checkpoint_runtime(simulator=simulator)
+        except Exception as cleanup_error:
+            error.add_note(f"Checkpoint cleanup also failed: {cleanup_error}")
+        raise
     return simulator, next_day
 
 
@@ -406,20 +429,19 @@ def _finish_checkpointed_run(
 ) -> None:
     """Report from the persisted EoD graph; never reuse an invalidated live DB handle."""
     simulator, next_day = load_checkpoint(run_dir=run_dir, allow_complete=True)
-    terminal_checkpoint = next_day == simulator.days
-    if not terminal_checkpoint and not allow_intermediate:
-        close_local_repository(repository=simulator.repository)
-        raise CheckpointError("Normal completion reports require a terminal EoD checkpoint")
-    if not terminal_checkpoint:
-        # A report of an intermediate pause is a snapshot *through that day*.
-        # Plot routines that align candles with session dates must not see the
-        # sessions that have not yet been simulated.
-        simulator.days = next_day
-        if simulator.simulation_dates is not None:
-            simulator.simulation_dates = simulator.simulation_dates[:next_day]
-            for market in _all_markets(simulator):
-                market.simulation_dates = simulator.simulation_dates
     try:
+        terminal_checkpoint = next_day == simulator.days
+        if not terminal_checkpoint and not allow_intermediate:
+            raise CheckpointError("Normal completion reports require a terminal EoD checkpoint")
+        if not terminal_checkpoint:
+            # A report of an intermediate pause is a snapshot *through that day*.
+            # Plot routines that align candles with session dates must not see the
+            # sessions that have not yet been simulated.
+            simulator.days = next_day
+            if simulator.simulation_dates is not None:
+                simulator.simulation_dates = simulator.simulation_dates[:next_day]
+                for market in _all_markets(simulator):
+                    market.simulation_dates = simulator.simulation_dates
         if agent_only:
             for agent in simulator.agents.values():
                 agent.show_summary()
@@ -430,7 +452,7 @@ def _finish_checkpointed_run(
                 report = realism.generate(simulator, run_dir)
                 terminal.write(f"\nMarket realism report: {report['symbol'].nunique()} assets\n")
     finally:
-        close_local_repository(repository=simulator.repository)
+        _close_checkpoint_runtime(simulator=simulator)
     if terminal_checkpoint:
         mark_complete(run_dir=run_dir)
 
@@ -574,11 +596,15 @@ def run_days(
         )
         _trim_periodic_checkpoints(run_dir)
         terminal.write("\nSimulation complete. Preparing summary from final checkpoint...\n")
+        _close_checkpoint_loggers(simulator=simulator)
         _finish_checkpointed_run(run_dir=run_dir)
         terminal.write("\nSummary complete.\n")
         return True
     finally:
-        simulator._close_workers()
+        try:
+            simulator._close_workers()
+        finally:
+            _close_checkpoint_loggers(simulator=simulator)
 
 
 def resume_run(
@@ -596,25 +622,27 @@ def resume_run(
     _, _, checkpoint_status = _load_manifest(run_dir)
     if checkpoint_status == "terminal" and os.environ.get("DAEDALUS_ENSEMBLE_WORKER") == "1":
         restored, _ = load_checkpoint(run_dir=run_dir, recover=recover, allow_complete=True)
-        close_local_repository(repository=restored.repository)
+        _close_checkpoint_runtime(simulator=restored)
         _finish_checkpointed_run(run_dir=run_dir)
         return True
     simulator, next_day = load_checkpoint(run_dir=run_dir, recover=recover)
-    if os.environ.get("DAEDALUS_ENSEMBLE_WORKER") == "1":
-        # Timings beyond the restored EoD belong to discarded trading work.
-        timings = run_dir / "ensemble_timings.jsonl"
-        if timings.is_file():
-            previous = timings.read_text(encoding="utf-8").splitlines()
-            retained = []
-            for line in previous:
-                row = json.loads(line)
-                if int(row["day"]) <= next_day:
-                    retained.append(line)
-            timings.write_text("\n".join(retained) + ("\n" if retained else ""), encoding="utf-8")
     try:
+        if os.environ.get("DAEDALUS_ENSEMBLE_WORKER") == "1":
+            # Timings beyond the restored EoD belong to discarded trading work.
+            timings = run_dir / "ensemble_timings.jsonl"
+            if timings.is_file():
+                previous = timings.read_text(encoding="utf-8").splitlines()
+                retained = []
+                for line in previous:
+                    row = json.loads(line)
+                    if int(row["day"]) <= next_day:
+                        retained.append(line)
+                timings.write_text(
+                    "\n".join(retained) + ("\n" if retained else ""), encoding="utf-8"
+                )
         return run_days(simulator=simulator, start_day=next_day, stop_after_day=stop_after_day)
     finally:
-        close_local_repository(repository=simulator.repository)
+        _close_checkpoint_runtime(simulator=simulator)
 
 
 def _root_and_source(run_dir: Path, *, allow_incomplete: bool = False) -> tuple[Path, Path]:
@@ -786,13 +814,13 @@ def extend_run(*, run_dir: Path, additional_days: int) -> Path:
         shutil.rmtree(boundary_dir)
         save_checkpoint(simulator=simulator, next_day=old_days)
         committed = True
-        close_local_repository(repository=simulator.repository)
+        _close_checkpoint_runtime(simulator=simulator)
         simulator, next_day = load_checkpoint(run_dir=target)
         run_days(simulator=simulator, start_day=next_day)
         return target
     finally:
         if simulator is not None:
-            close_local_repository(repository=simulator.repository)
+            _close_checkpoint_runtime(simulator=simulator)
         if not committed and target.exists():
             # Calendar/FX/preflight errors happen before the extension can be
             # resumed; never leave a phantom newest stage hiding older runs.

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from contextlib import nullcontext
 from contextvars import Context, copy_context
 from datetime import date
 from decimal import getcontext
@@ -29,9 +30,11 @@ from marketsim.agent import (
 from marketsim.agent.helpers.rng import logical_tick
 from marketsim.agent.regime_trader import RegimeTraderAgent
 from marketsim.analysis.report import MarketRealismReport
+from marketsim.database.connectors.duckdb_batch import DuckDBBatch
+from marketsim.database.connectors.duckdb_storage import Repository as DuckDBRepository
 from marketsim.database.market_fingerprint import market_outcome_fingerprints
 from marketsim.database.repositories.factory import create_repository
-from marketsim.loggers.basic import terminal
+from marketsim.loggers.basic import SubjectLogger, terminal
 from marketsim.market import Future, FXRateProvider, Index, Option, Price, Security, Stock
 from marketsim.market.gateway.router import MarketMessageRouter, PreparedDecision
 from marketsim.market.knowledge import HistoricalMarketData, MarketKnowledge
@@ -50,13 +53,18 @@ from marketsim.risk.eod_greeks import write_eod_greeks
 from marketsim.settlement.engine import SettlementEngine
 from marketsim.settlement.execution import SettlementBatch
 from marketsim.settlement.reconciliation import AccountingReconciliation, AccountingReports
-from marketsim.simulator.decision_executor import AgentDecisionExecutor
-from marketsim.simulator.market_executor import MarketExecutor
+from marketsim.simulator.decision_backend import AgentDecisionBackend, AgentDecisionBackendFactory
+from marketsim.simulator.market_backend import (
+    MarketExecutionBackend,
+    MarketExecutionBackendFactory,
+    SerialMarketExecutionBackend,
+)
 from marketsim.utils.distributed_ids import (
     agent_group_keys,
     plan_from_scenario,
     scenario_market_keys,
 )
+from marketsim.utils.eod_mode import EodMode
 from marketsim.utils.id_generator import (
     initialize_simulation_ids,
     simulation_ids,
@@ -125,6 +133,8 @@ class Simulator:
         self.current_time = 0  # TODO: needed in Market, here probably not?
         self.markets = {}  # [] # each market serves single security, keys are asset_ids
         self._session_state = "not_started"
+        self._agent_decision_executor: AgentDecisionBackend | None = None
+        self._market_execution_executor: MarketExecutionBackend | None = None
         self._market_views: dict[int, MarketView] = {}
         self._gateway_final_reports: dict[int, ParticipantReports] = {}
         self.market_map = {}  # { yaml_id: asset_id }
@@ -854,16 +864,23 @@ class Simulator:
         return MappingProxyType(getattr(self, "_market_views", {}))
 
     def _close_agent_decisions(self) -> None:
-        executor = getattr(self, "_agent_decision_executor", None)
+        executor: AgentDecisionBackend | None = getattr(self, "_agent_decision_executor", None)
         if executor is not None:
             executor.close()
             self._agent_decision_executor = None
 
     def _close_market_execution(self) -> None:
-        executor = getattr(self, "_market_execution_executor", None)
+        executor: MarketExecutionBackend | None = getattr(self, "_market_execution_executor", None)
         if executor is not None:
             executor.close()
             self._market_execution_executor = None
+
+    def close_loggers(self) -> None:
+        """Release actor-local diagnostic sinks, not worker or economic state."""
+        for actor in self.agents.values():
+            SubjectLogger.close_actor(actor=actor)
+        for market in self.markets.values():
+            SubjectLogger.close_actor(actor=market)
 
     def _close_workers(self) -> None:
         try:
@@ -871,19 +888,19 @@ class Simulator:
         finally:
             self._close_market_execution()
 
-    def _market_executor(self, *, markets: list[Security]) -> MarketExecutor | None:
-        """Only managed trading sessions may transfer their book ownership."""
+    def _market_executor(self, *, markets: list[Security]) -> MarketExecutionBackend:
+        """Select a run-local backend for managed, nonempty tradable rosters."""
         if getattr(self, "_session_state", None) != "ready":
-            return None
-        executor = getattr(self, "_market_execution_executor", None)
+            # Standalone/unmanaged fixtures cannot transfer book ownership.
+            return SerialMarketExecutionBackend()
+        executor: MarketExecutionBackend | None = getattr(self, "_market_execution_executor", None)
         if not markets:
             self._close_market_execution()
-            return None
+            # There are no matching jobs to dispatch, but local non-tradable
+            # instrument lifecycle still runs under the same phase contract.
+            return SerialMarketExecutionBackend()
         if executor is None:
-            workers = min(MarketExecutor.configured_workers(), len(markets))
-            if workers <= 1:
-                return None
-            executor = MarketExecutor(workers=workers)
+            executor = MarketExecutionBackendFactory.create(tradable_count=len(markets))
             self._market_execution_executor = executor
         return executor
 
@@ -896,10 +913,9 @@ class Simulator:
         public_views: Mapping[int, MarketView],
     ) -> None:
         # Coordinator alone captures all observations and owns the venue registry.
-        executor = getattr(self, "_agent_decision_executor", None)
+        executor: AgentDecisionBackend | None = getattr(self, "_agent_decision_executor", None)
         if executor is None:
-            workers = AgentDecisionExecutor.configured_workers()
-            executor = AgentDecisionExecutor(workers=min(workers, max(1, len(self.agents))))
+            executor = AgentDecisionBackendFactory.create(participant_count=len(self.agents))
             self._agent_decision_executor = executor
         jobs: list[tuple[Context, PreparedDecision]] = []
         getcontext()  # Initialize the caller's Decimal context before copying it.
@@ -924,6 +940,8 @@ class Simulator:
                     )
                     jobs.append((copy_context(), decision))
             outboxes = executor.decide(jobs=jobs, timings=timings)
+            if len(outboxes) != len(jobs):
+                raise ValueError("Decision backend returned an incomplete or oversized batch")
         except BaseException:
             for _, decision in jobs:
                 decision.gateway._close()
@@ -996,13 +1014,10 @@ class Simulator:
             with timings.measure("preparation"), controller.phase(TickPhase.PREPARATION):
                 with logical_tick(day=self.day, tick=tick):
                     with timings.measure("preparation.venue_state"):
-                        if market_executor is not None:
-                            market_executor.prepare(
-                                markets=tradable, day=self.day, tick=tick, timings=timings
-                            )
+                        market_executor.prepare(
+                            markets=active_markets, day=self.day, tick=tick, timings=timings
+                        )
                         for market in active_markets:
-                            if market_executor is None or not market.is_tradable:
-                                market.prepare_tick(current_time=tick)
                             StrategyInputsPublisher.prepare_market_sentiment(
                                 market=market,
                                 participants=tuple(self.agents[i] for i in market.agents),
@@ -1040,51 +1055,17 @@ class Simulator:
             # Match every sealed venue before publishing any tick-t prices.
             # Worker completion order must never become information order.
             batches: dict[int, SettlementBatch] = {}
-            matched = {}
             with timings.measure("execution"):
-                replies = {}
-                if market_executor is not None:
-                    sealed_batches = {}
-                    for market in tradable:
-                        with controller.execution_input(asset_id=market.asset_id):
-                            if tick > 0 and tick % self.lob_plot_interval == 0:
-                                with timings.measure("execution.lob_plot"):
-                                    market.plot_lob(tick)
-                            sealed_batches[market.asset_id] = market.prepare_sealed_matching_batch(
-                                current_time=tick, timings=timings
-                            )
-                    replies = market_executor.match(
-                        markets=tradable,
-                        batches=sealed_batches,
-                        day=self.day,
-                        tick=tick,
-                        timings=timings,
+                matched = market_executor.execute_markets(
+                    markets=active_markets,
+                    controller=controller,
+                    timings=timings,
+                    lob_plot_interval=self.lob_plot_interval if active_markets else None,
+                )
+                if tuple(matched) != tuple(market.asset_id for market in active_markets):
+                    raise ValueError(
+                        "Market execution backend returned an incomplete or unordered batch"
                     )
-                for market in active_markets:
-                    with controller.phase(TickPhase.EXECUTION, asset_id=market.asset_id):
-                        if market_executor is not None and market.is_tradable:
-                            with timings.measure("execution.market_step"):
-                                result = market_executor.apply(
-                                    market=market,
-                                    reply=replies[market.asset_id],
-                                    tick=tick,
-                                    timings=timings,
-                                )
-                                matched[market.asset_id] = market.apply_matching_result(
-                                    result=result, current_time=tick, timings=timings
-                                )
-                        else:
-                            if (
-                                tick > 0
-                                and tick % self.lob_plot_interval == 0
-                                and market.is_tradable
-                            ):
-                                with timings.measure("execution.lob_plot"):
-                                    market.plot_lob(tick)
-                            with timings.measure("execution.market_step"):
-                                matched[market.asset_id] = market.step(
-                                    current_time=tick, timings=timings
-                                )
 
                 with controller.phase(TickPhase.PUBLICATION):
                     # Traded prices first, in the original canonical venue order.
@@ -1395,6 +1376,15 @@ class Simulator:
             timings.begin_day(day)
         controller = SessionController(day=day, opening=False)
         accounting = getattr(self, "_accounting_audit", None)
+        batch_persistence = EodMode.optimized() and isinstance(
+            getattr(self, "repository", None), DuckDBRepository
+        )
+        # Detailed order-flow checks independently verify committed execution
+        # records and persist failing facts on their own cursor. Keep this
+        # diagnostic path unchanged, even when other EoD optimizations are on.
+        batch_markets = batch_persistence and not any(
+            getattr(market, "reconcile_order_flow", False) for market in self.markets.values()
+        )
         self._session_state = "closing"
         try:
             with timings.measure("end_of_day.total"):
@@ -1471,6 +1461,9 @@ class Simulator:
                 with (
                     timings.measure("eod.market_persistence"),
                     controller.phase(SessionPhase.MARKET_PERSISTENCE),
+                    DuckDBBatch.transaction(connection=self.repository.connection)
+                    if batch_markets
+                    else nullcontext(),
                 ):
                     for asset_id in market_order:
                         market = self.markets[asset_id]
@@ -1506,6 +1499,9 @@ class Simulator:
                 with (
                     timings.measure("eod.participant_persistence"),
                     controller.phase(SessionPhase.PARTICIPANT_PERSISTENCE),
+                    DuckDBBatch.transaction(connection=self.repository.connection)
+                    if batch_persistence
+                    else nullcontext(),
                 ):
                     for agent in self.agents.values():
                         agent.persist_eod()
@@ -1588,13 +1584,16 @@ class Simulator:
                 if self.market_realism_report is not None:
                     self.market_realism_report.collect_day(self, day)
 
-        finally:
             self._close_workers()
-
-        terminal.write("\nSimulation complete.")
-        terminal.write("\nPreparing summary...\n")
-        self.end_sim()
-        terminal.write("\nSummary complete.")
+            terminal.write("\nSimulation complete.")
+            terminal.write("\nPreparing summary...\n")
+            self.end_sim()
+            terminal.write("\nSummary complete.")
+        finally:
+            try:
+                self._close_workers()
+            finally:
+                self.close_loggers()
 
     def assign_noise_stocks(
         self,

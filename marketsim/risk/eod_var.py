@@ -10,6 +10,7 @@ FX is frozen at the EoD exchange rate (currency-translation risk is not modeled)
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from math import ceil, isfinite, sqrt
@@ -20,6 +21,8 @@ import numpy as np
 
 from marketsim.market.valuation_libs.BlackScholes import BSCall, BSPut
 from marketsim.risk.shared_montecarlo import SharedGaussianPaths
+from marketsim.utils.eod_mode import EodMode
+from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.seed import derive_seed
 
 if TYPE_CHECKING:
@@ -56,12 +59,41 @@ class Position:
     call: bool = True
 
 
+class ScenarioRevaluationCache:
+    """Daily model-local cache of read-only, per-unit scenario price changes."""
+
+    def __init__(self, *, capacity_bytes: int = 64 * 1024 * 1024) -> None:
+        self.capacity_bytes = capacity_bytes
+        self.bytes = 0
+        self._values: OrderedDict[tuple, np.ndarray] = OrderedDict()
+
+    def get(self, *, key: tuple) -> np.ndarray | None:
+        value = self._values.get(key)
+        if value is not None:
+            self._values.move_to_end(key)
+        return value
+
+    def put(self, *, key: tuple, values: np.ndarray) -> None:
+        if values.nbytes > self.capacity_bytes:
+            return
+        if key in self._values:
+            self.bytes -= self._values.pop(key).nbytes
+        while self.bytes + values.nbytes > self.capacity_bytes:
+            _, removed = self._values.popitem(last=False)
+            self.bytes -= removed.nbytes
+        values.setflags(write=False)
+        self._values[key] = values
+        self.bytes += values.nbytes
+
+
 class EodVaR:
     """One calibrated model, one EoD portfolio, all confidence/horizon combinations."""
 
     def __init__(
         self, calibration: DailyRiskCalibration, config: dict, *, greeks_config: dict | None = None
     ) -> None:
+        self._optimized = EodMode.optimized()
+        self._scenario_cache = ScenarioRevaluationCache()
         self.calibration = calibration
         self.calibration_id = calibration.latest_calibration_id
         self.symbols = tuple(sorted(calibration.series))
@@ -281,41 +313,76 @@ class EodVaR:
         self._paths[horizon] = historical, self._montecarlo.window(horizon)
         return self._paths[horizon]
 
+    def _scenario_change(
+        self, *, position: Position, paths: Mapping[int, np.ndarray], stop: int
+    ) -> np.ndarray:
+        change = np.exp(paths[stop][:, position.index])
+        if position.kind in {"spot", "future"}:
+            return change - 1
+        if position.kind != "option":
+            raise ValueError(f"Unknown position kind: {position.kind}")
+        model = BSCall if position.call else BSPut
+        current = model(
+            S=position.spot,
+            K=position.strike,
+            r=position.rate,
+            volatility=position.sigma,
+            Time=position.maturity / TRADING_DAYS,
+            d=0.0,
+        )["price"]
+        new_price = model(
+            S=position.spot * change,
+            K=position.strike,
+            r=position.rate,
+            volatility=position.sigma,
+            Time=(position.maturity - stop) / TRADING_DAYS,
+            d=0.0,
+        )["price"]
+        return new_price - current
+
     def _pnl(
         self, positions: list[Position], paths: Mapping[int, np.ndarray], horizon: int
     ) -> np.ndarray:
+        # Only cache internal, immutable daily scenario windows. Callers with
+        # their own paths (including scenario tests) always revalue them.
+        internal = self._paths.get(horizon)
+        source = None
+        if self._optimized and internal is not None:
+            if paths is internal[0]:
+                source = "historical"
+            elif paths is internal[1]:
+                source = "montecarlo"
         result = np.zeros(next(iter(paths.values())).shape[0], dtype=float)
         for position in positions:
             stop = min(horizon, position.maturity or horizon)
-            change = np.exp(paths[stop][:, position.index])
+            values = None
+            if source is not None:
+                key = (source, horizon, stop, position.index, position.kind)
+                if position.kind == "option":
+                    key += (
+                        position.maturity,
+                        position.call,
+                        float(position.spot).hex(),
+                        float(position.strike).hex(),
+                        float(position.sigma).hex(),
+                        float(position.rate).hex(),
+                    )
+                values = self._scenario_cache.get(key=key)
+            if values is None:
+                values = self._scenario_change(position=position, paths=paths, stop=stop)
+                if source is not None:
+                    self._scenario_cache.put(key=key, values=values)
+            # Preserve the original operation and accumulation order (including
+            # the units * spot multiplication before applying the return).
             if position.kind in {"spot", "future"}:
-                result += position.units * position.spot * (change - 1)
-            elif position.kind == "option":
-                model = BSCall if position.call else BSPut
-                current = model(
-                    S=position.spot,
-                    K=position.strike,
-                    r=position.rate,
-                    volatility=position.sigma,
-                    Time=position.maturity / TRADING_DAYS,
-                    d=0.0,
-                )["price"]
-                new_price = model(
-                    S=position.spot * change,
-                    K=position.strike,
-                    r=position.rate,
-                    volatility=position.sigma,
-                    Time=(position.maturity - stop) / TRADING_DAYS,
-                    d=0.0,
-                )["price"]
-                result += position.units * (new_price - current)
+                result += position.units * position.spot * values
             else:
-                raise ValueError(f"Unknown position kind: {position.kind}")
+                result += position.units * values
         if not np.isfinite(result).all():
             raise ValueError("Nonfinite scenario PnL")
         return result
 
-    def _normal(self, positions: list[Position], horizon: int, confidence: float) -> float:
+    def _normal_moments(self, *, positions: list[Position], horizon: int) -> tuple[float, float]:
         # Linear approximation and deterministic option theta-to-expiry.
         durations = [min(horizon, p.maturity or horizon) for p in positions]
         exposures = np.asarray([p.exposure for p in positions], dtype=float)
@@ -359,7 +426,15 @@ class EodVaR:
         tolerance = max(1e-8, 1e-9 * total_absolute)
         if variance < -tolerance:
             raise ValueError("Negative parametric portfolio variance")
+        return drift, variance
+
+    @staticmethod
+    def _normal_from_moments(*, drift: float, variance: float, confidence: float) -> float:
         return max(0.0, float(NormalDist().inv_cdf(confidence) * sqrt(max(variance, 0)) - drift))
+
+    def _normal(self, positions: list[Position], horizon: int, confidence: float) -> float:
+        drift, variance = self._normal_moments(positions=positions, horizon=horizon)
+        return self._normal_from_moments(drift=drift, variance=variance, confidence=confidence)
 
     def rows_for_agent(self, agent: Agent, day: int) -> dict[str, list[dict]]:
         output: dict[str, list[dict]] = {
@@ -367,11 +442,16 @@ class EodVaR:
             "historical": [],
             "montecarlo": [],
         }
+        if self._optimized:
+            positions, covered, excluded = self._portfolio(agent, day, self.horizons[0])
         for horizon in self.horizons:
-            positions, covered, excluded = self._portfolio(agent, day, horizon)
+            if not self._optimized:
+                positions, covered, excluded = self._portfolio(agent, day, horizon)
             hist_paths, mc_paths = self._generate(horizon)
             historical_losses = -self._pnl(positions, hist_paths, horizon)
             montecarlo_losses = -self._pnl(positions, mc_paths, horizon)
+            if self._optimized:
+                drift, variance = self._normal_moments(positions=positions, horizon=horizon)
             for confidence in self.levels:
                 params = dict(
                     day=day,
@@ -387,7 +467,11 @@ class EodVaR:
                 output["parametric"].append(
                     dict(
                         params,
-                        var_amount=self._normal(positions, horizon, confidence),
+                        var_amount=self._normal_from_moments(
+                            drift=drift, variance=variance, confidence=confidence
+                        )
+                        if self._optimized
+                        else self._normal(positions, horizon, confidence),
                     )
                 )
                 output["historical"].append(
@@ -434,16 +518,20 @@ def write_eod_var(
         "risk_var_montecarlo",
         int(config.get("montecarlo_seed", 67)),
     )
-    engine = EodVaR(
-        calibration,
-        {**config, "montecarlo_seed": stream_seed},
-        greeks_config=simulator.risk_greeks,
-    )
+    timings = PhaseTimings.for_simulator(simulator)
+    with timings.measure("end_of_day.var.prepare"):
+        engine = EodVaR(
+            calibration,
+            {**config, "montecarlo_seed": stream_seed},
+            greeks_config=simulator.risk_greeks,
+        )
     rows: dict[str, list[dict]] = {"parametric": [], "historical": [], "montecarlo": []}
-    for agent in simulator.agents.values():
-        agent_rows = engine.rows_for_agent(agent, day)
-        for method in rows:
-            rows[method].extend(agent_rows[method])
-    simulator.repository.save_eod_agent_var_parametric(rows["parametric"])
-    simulator.repository.save_eod_agent_var_historical(rows["historical"])
-    simulator.repository.save_eod_agent_var_montecarlo(rows["montecarlo"])
+    with timings.measure("end_of_day.var.compute"):
+        for agent in simulator.agents.values():
+            agent_rows = engine.rows_for_agent(agent, day)
+            for method in rows:
+                rows[method].extend(agent_rows[method])
+    with timings.measure("end_of_day.var.persist"):
+        simulator.repository.save_eod_agent_var_parametric(rows["parametric"])
+        simulator.repository.save_eod_agent_var_historical(rows["historical"])
+        simulator.repository.save_eod_agent_var_montecarlo(rows["montecarlo"])

@@ -9,6 +9,7 @@ import pytest
 from marketsim.market.market_data.market_view import BarView, InstrumentView, MarketView, TradeView
 from marketsim.market.market_data.order_book_view import OrderBookView, PriceLevel
 from marketsim.simulator.decision_public_transport import PublicObservationTransport
+from marketsim.simulator.shared_public_frame import SharedPublicFrameReader, SharedPublicFrameWriter
 
 
 def bar(*, tick: int, price: str = "10.00") -> BarView:
@@ -98,3 +99,30 @@ def test_public_transport_rejects_missing_frame() -> None:
     payload = encoder.encode(public={0: view(asset_id=0, tick=1)}, day=0, tick=1)
     with pytest.raises(ValueError, match="worker clock"):
         decoder.decode(payload=payload, day=0, tick=1)
+
+
+def test_shared_and_pipe_decode_identical_values() -> None:
+    writer, reader = SharedPublicFrameWriter(), SharedPublicFrameReader()
+    encoder = PublicObservationTransport()
+    pipe, shared = PublicObservationTransport(), PublicObservationTransport()
+    try:
+        for tick in range(4):
+            expected = {
+                0: replace(
+                    view(asset_id=0, tick=tick),
+                    last_traded_price=Decimal("-0.0000"),
+                    recent_bars=(bar(tick=tick, price="10.000"),),
+                    recent_trades=tuple(trade(tick=t) for t in range(tick + 1)),
+                ),
+                1: view(asset_id=1, tick=tick),
+            }
+            payload = encoder.encode(public=expected, day=0, tick=tick)
+            frame = writer.publish(payload=payload, day=0, tick=tick)
+            with reader.read(frame=frame, day=0, tick=tick) as borrowed:
+                actual = shared.decode(payload=borrowed, day=0, tick=tick)
+            reference = pipe.decode(payload=payload, day=0, tick=tick)
+            assert repr(actual) == repr(reference) == repr(expected)
+            writer.complete(frame=frame)
+    finally:
+        reader.close()
+        writer.close()

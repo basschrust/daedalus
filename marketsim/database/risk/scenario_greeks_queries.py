@@ -13,6 +13,9 @@ from typing import Any
 
 import pandas as pd
 
+from marketsim.database.connectors.duckdb_batch import DuckDBBatch
+from marketsim.utils.eod_mode import EodMode
+
 _OPTION_COLUMNS = (
     "day",
     "asset_id",
@@ -115,7 +118,16 @@ def persist_scenario_greek_results(
                     f"DELETE FROM {table} WHERE day={marker} AND calibration_id={marker}",
                     (day, calibration_id),
                 )
-                if rows:
+                if (
+                    rows
+                    and marker == "?"
+                    and EodMode.optimized()
+                    and DuckDBBatch.supports_rows(rows=rows)
+                ):
+                    DuckDBBatch.insert_rows(
+                        connection=cursor, table=table, columns=columns, rows=rows
+                    )
+                elif rows:
                     colnames = ", ".join(columns)
                     placeholders = ", ".join([marker] * len(columns))
                     cursor.executemany(

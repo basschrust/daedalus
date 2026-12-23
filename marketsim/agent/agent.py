@@ -564,7 +564,8 @@ class Agent(ABC):
                 day=self.current_day - 1,
             )
 
-            # Persist performance only after EoD equity and positions are committed.
+            # EoD equity and positions must already be visible on this connection.
+            # Managed EoD may commit the whole participant phase together.
             performance_store.record_performance(self, day=self.current_day - 1)
 
             self.logger.info(

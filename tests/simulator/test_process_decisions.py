@@ -2,7 +2,9 @@
 
 import json
 from collections import Counter
+from dataclasses import replace
 from datetime import date
+from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 
 import cloudpickle
@@ -11,8 +13,13 @@ import pytest
 
 from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
 from marketsim.simulator.checkpoint import _serialize_state, load_checkpoint, save_checkpoint
+from marketsim.simulator.decision_backend import SerialDecisionBackend
+from marketsim.simulator.decision_executor import ProcessDecisionBackend
 from marketsim.simulator.decision_replica import DecisionReplica
 from marketsim.simulator.decision_workload import DecisionWorkloadPlanner, DecisionWorkloadSchedule
+from marketsim.simulator.market_backend import SerialMarketExecutionBackend
+from marketsim.simulator.market_executor import ProcessMarketExecutionBackend
+from marketsim.simulator.shared_public_frame import SharedPublicFrame, SharedPublicFrameWriter
 from marketsim.simulator.simulator import Simulator
 
 
@@ -209,12 +216,22 @@ def experiment(
     workers: int,
     monkeypatch: pytest.MonkeyPatch,
     profile: bool = True,
+    backend: str = "auto",
+    public_transport: str = "auto",
     force_rebalance: bool = False,
     market_workers: int = 1,
+    market_backend: str = "auto",
     resume_market_workers: int | None = None,
 ) -> tuple:
+    monkeypatch.setenv("DAEDALUS_AGENT_BACKEND", backend)
+    monkeypatch.setenv("DAEDALUS_PUBLIC_OBSERVATION_TRANSPORT", public_transport)
     monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", str(workers))
+    spawned = backend == "process" or (backend == "auto" and workers > 1)
+    monkeypatch.setenv("DAEDALUS_MARKET_BACKEND", market_backend)
     monkeypatch.setenv("DAEDALUS_MARKET_WORKERS", str(market_workers))
+    market_spawned = market_backend == "process" or (
+        market_backend == "auto" and market_workers > 1
+    )
     monkeypatch.setenv("DAEDALUS_PROFILE_PHASES", str(profile).lower())
     sim = mixed_simulator(output_dir=root)
     try:
@@ -236,8 +253,12 @@ def experiment(
             sim.sod(day=day)
             for tick in range(10):
                 sim.step()
-                if market_workers > 1 and tick == 0:
+                if tick == 0 and not market_spawned:
+                    assert isinstance(sim._market_execution_executor, SerialMarketExecutionBackend)
+                    assert sim._market_execution_executor.worker_pids == ()
+                if market_spawned and tick == 0:
                     current_market = sim._market_execution_executor
+                    assert isinstance(current_market, ProcessMarketExecutionBackend)
                     if day == 0 or resume_market_workers is not None:
                         market_executor = current_market
                         market_pids = current_market.worker_pids
@@ -256,8 +277,12 @@ def experiment(
                         for m in sim.markets.values()
                         if m.status == "active" and m.is_tradable
                     }
-                if workers > 1 and tick == 0:
+                if tick == 0 and not spawned:
+                    assert isinstance(sim._agent_decision_executor, SerialDecisionBackend)
+                    assert sim._agent_decision_executor.worker_pids == ()
+                if spawned and tick == 0:
                     current = sim._agent_decision_executor
+                    assert isinstance(current, ProcessDecisionBackend)
                     if day == 0:
                         executor = current
                         pids = current.worker_pids
@@ -272,7 +297,7 @@ def experiment(
                     ) == set(sim.agents)
                     if day == 1 and force_rebalance:
                         assert current._schedule.shards != schedules[0].shards
-                if workers > 1:
+                if spawned:
                     # Ownership cannot change halfway through a trading session.
                     assert (
                         sim._agent_decision_executor is None
@@ -281,7 +306,7 @@ def experiment(
                 for identity, agent in sim.agents.items():
                     assert agent.order_ids is sim.id_generator.root_ids_for(identity)
             sim.eod(day=day)
-            if day == 0 and workers > 1:
+            if day == 0 and spawned:
                 assert sim._agent_decision_executor is executor
                 assert executor.worker_pids == pids
                 assert set(executor._work_totals) == set(sim.agents)
@@ -303,7 +328,7 @@ def experiment(
                 assert state["simulator"]._agent_decision_executor is None
                 assert sim._agent_decision_executor is executor
                 assert executor.worker_pids == pids
-            if day == 0 and market_workers > 1:
+            if day == 0 and market_spawned:
                 checkpoint = cloudpickle.loads(_serialize_state(sim, next_day=1))
                 assert checkpoint["simulator"]._market_execution_executor is None
                 assert sim._market_execution_executor is market_executor
@@ -311,19 +336,20 @@ def experiment(
                 if resume_market_workers is not None:
                     save_checkpoint(simulator=sim, next_day=1)
                     sim._close_workers()
+                    sim.close_loggers()
                     assert market_executor.worker_pids == ()
                     monkeypatch.setenv("DAEDALUS_MARKET_WORKERS", str(resume_market_workers))
                     sim, next_day = load_checkpoint(run_dir=root)
                     assert next_day == 1
                     assert sim._market_execution_executor is None
             if day == 1:
-                if market_workers > 1:
+                if market_spawned:
                     assert sim._market_execution_executor is None
                     assert market_executor.worker_pids == ()
                 assert sim._agent_decision_executor is None
-                if workers > 1:
+                if spawned:
                     assert executor.worker_pids == ()
-            if workers > 1 and profile:
+            if spawned and profile:
                 rows = {row["stage"]: row for row in sim._phase_timings.rows()}
                 assert ("decision.worker_startup" in rows) == (day == 0)
                 assert rows["decision.worker_balance"]["calls"] == 1
@@ -332,10 +358,32 @@ def experiment(
                 assert rows["decision.worker_session_refresh"]["calls"] == workers
         worker_path = root / "worker_timings.csv"
         tick_path = root / "worker_tick_timings.csv"
-        if workers > 1 and profile:
+        if spawned and profile:
             daily = pd.read_csv(worker_path)
             ticks = pd.read_csv(tick_path)
             phase = pd.read_csv(root / "phase_timings.csv")
+            ipc = pd.read_csv(root / "decision_ipc_timings.csv")
+            mode = (
+                "shared"
+                if public_transport == "shared" or (public_transport == "auto" and workers > 1)
+                else "pipe"
+            )
+            assert ipc.transport.eq(mode).all()
+            assert ipc.barriers.eq(sim.sim_time).all()
+            assert ipc.requests.eq(sim.sim_time * workers).all()
+            assert (
+                ipc.request_bytes == ipc.day.map(ticks.groupby("day").request_bytes.sum())
+            ).all()
+            assert ipc.public_payload_bytes.gt(0).all()
+            repeated = ipc.public_payload_bytes * workers
+            assert ipc.pipe_public_payload_bytes.eq(repeated if mode == "pipe" else 0).all()
+            assert ipc.avoided_pipe_public_payload_bytes.eq(
+                repeated if mode == "shared" else 0
+            ).all()
+            assert ipc.shared_public_payload_bytes.eq(
+                ipc.public_payload_bytes if mode == "shared" else 0
+            ).all()
+            assert ipc.shared_capacity_peak_bytes.gt(0).eq(mode == "shared").all()
             assert len(ticks) == 2 * sim.sim_time * workers
             assert not ticks.duplicated(["day", "tick", "worker_id"]).any()
             assert set(ticks["pid"]) == set(pids)
@@ -404,6 +452,7 @@ def experiment(
         else:
             assert not worker_path.exists()
             assert not tick_path.exists()
+            assert not (root / "decision_ipc_timings.csv").exists()
         if not profile:
             assert not (root / "phase_timings.csv").exists()
         connection = sim.repository.connection
@@ -426,6 +475,7 @@ def experiment(
         return data, state, (root / "accounting_reconciliation.csv").read_bytes(), market_ids
     finally:
         sim._close_workers()
+        sim.close_loggers()
         sim.repository.connection.close()
 
 
@@ -445,6 +495,45 @@ def test_spawn_all_builtin_strategies_match_sequential(
         profile=False,
     )
     assert unprofiled == sequential
+
+
+def test_explicit_backends_match_all_builtin_strategies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RECONCILE_ACCOUNTING", "true")
+    serial = experiment(
+        root=tmp_path / "explicit_serial", workers=4, backend="serial", monkeypatch=monkeypatch
+    )
+    spawned = experiment(
+        root=tmp_path / "explicit_process",
+        workers=1,
+        backend="process",
+        public_transport="shared",
+        monkeypatch=monkeypatch,
+    )
+    assert spawned == serial
+
+
+def test_shared_public_transport_reduces_actual_request_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RECONCILE_ACCOUNTING", "true")
+    results = {}
+    for mode in ("pipe", "shared"):
+        root = tmp_path / mode
+        results[mode] = experiment(
+            root=root,
+            workers=4,
+            market_workers=3,
+            monkeypatch=monkeypatch,
+            public_transport=mode,
+            force_rebalance=True,
+        )
+    assert results["pipe"] == results["shared"]
+    pipe = pd.read_csv(tmp_path / "pipe" / "decision_ipc_timings.csv")
+    shared = pd.read_csv(tmp_path / "shared" / "decision_ipc_timings.csv")
+    assert pipe.public_payload_bytes.equals(shared.public_payload_bytes)
+    assert shared.request_bytes.sum() < pipe.request_bytes.sum()
 
 
 def test_spawn_market_workers_match_sequential(
@@ -472,6 +561,27 @@ def test_spawn_market_workers_match_sequential(
     assert restored == sequential
 
 
+def test_explicit_market_backends_match_all_builtin_strategies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RECONCILE_ACCOUNTING", "true")
+    serial = experiment(
+        root=tmp_path / "serial_markets",
+        workers=1,
+        market_workers=4,
+        market_backend="serial",
+        monkeypatch=monkeypatch,
+    )
+    spawned = experiment(
+        root=tmp_path / "process_markets",
+        workers=1,
+        market_workers=1,
+        market_backend="process",
+        monkeypatch=monkeypatch,
+    )
+    assert spawned == serial
+
+
 def test_failed_sod_closes_idle_workers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "2")
     sim = mixed_simulator(output_dir=tmp_path)
@@ -494,6 +604,7 @@ def test_failed_sod_closes_idle_workers(tmp_path: Path, monkeypatch: pytest.Monk
         assert executor.worker_pids == ()
     finally:
         sim._close_agent_decisions()
+        sim.close_loggers()
         sim.repository.connection.close()
 
 
@@ -509,6 +620,8 @@ def test_worker_exit_between_sessions_aborts_next_decision(
             sim.step()
         sim.eod(day=0)
         executor = sim._agent_decision_executor
+        assert executor._shared_public is not None
+        segment_name = executor._shared_public._segment.name
         process = executor._processes[0]
         process.terminate()
         process.join(timeout=5)
@@ -521,6 +634,8 @@ def test_worker_exit_between_sessions_aborts_next_decision(
         assert sim._session_state == "failed"
         assert sim._agent_decision_executor is None
         assert executor.worker_pids == ()
+        with pytest.raises(FileNotFoundError):
+            SharedMemory(name=segment_name)
         assert all(
             not market._submitted_order_records
             for market in sim.markets.values()
@@ -528,4 +643,40 @@ def test_worker_exit_between_sessions_aborts_next_decision(
         )
     finally:
         sim._close_agent_decisions()
+        sim.close_loggers()
+        sim.repository.connection.close()
+
+
+def test_invalid_shared_frame_aborts_before_market_routing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DAEDALUS_AGENT_BACKEND", "process")
+    monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "2")
+    monkeypatch.setenv("DAEDALUS_PUBLIC_OBSERVATION_TRANSPORT", "shared")
+    publish = SharedPublicFrameWriter.publish
+    names: list[str] = []
+
+    def invalid(
+        self: SharedPublicFrameWriter, *, payload: bytes, day: int, tick: int
+    ) -> SharedPublicFrame:
+        frame = publish(self, payload=payload, day=day, tick=tick)
+        names.append(frame.name)
+        return replace(frame, size=frame.size + 1)
+
+    monkeypatch.setattr(SharedPublicFrameWriter, "publish", invalid)
+    sim = mixed_simulator(output_dir=tmp_path)
+    try:
+        sim.sod(day=0)
+        with pytest.raises(ValueError, match="Invalid shared public frame header or bounds"):
+            sim.step()
+        assert sim.current_time == 0
+        assert sim._session_state == "failed"
+        assert sim._agent_decision_executor is None
+        assert all(not market._submitted_order_records for market in sim.markets.values())
+        assert len(names) == 1
+        with pytest.raises(FileNotFoundError):
+            SharedMemory(name=names[0])
+    finally:
+        sim._close_workers()
+        sim.close_loggers()
         sim.repository.connection.close()

@@ -31,6 +31,11 @@ from marketsim.simulator.decision_workload import (
     DecisionWorkloadPlanner,
     DecisionWorkloadSchedule,
 )
+from marketsim.simulator.shared_public_frame import (
+    SharedPublicFrame,
+    SharedPublicFrameReader,
+    SharedPublicFrameWriter,
+)
 from marketsim.simulator.worker_diagnostics import (
     WorkerDispatchTiming,
     WorkerReceiptTiming,
@@ -54,7 +59,7 @@ class DecisionTask:
 class DecisionRequest:
     day: int
     tick: int
-    public: bytes
+    public: bytes | SharedPublicFrame
     tasks: tuple[DecisionTask, ...]
     decimal: DecimalContext
     profile: bool
@@ -89,6 +94,7 @@ class DecisionWorker:
 
     @staticmethod
     def serve(*, connection: Connection) -> None:
+        shared_reader = SharedPublicFrameReader()
         try:
             session_day: int | None = None
             membership: tuple[int, ...] = ()
@@ -154,11 +160,20 @@ class DecisionWorker:
                             "Decision shard membership or initialization changed within a session"
                         )
                     with timings.measure("decision.worker_decode_public"):
-                        views = MappingProxyType(
-                            public_transport.decode(
+                        if isinstance(request.public, SharedPublicFrame):
+                            with shared_reader.read(
+                                frame=request.public, day=request.day, tick=request.tick
+                            ) as public:
+                                decoded = public_transport.decode(
+                                    payload=public, day=request.day, tick=request.tick
+                                )
+                        elif isinstance(request.public, bytes):
+                            decoded = public_transport.decode(
                                 payload=request.public, day=request.day, tick=request.tick
                             )
-                        )
+                        else:
+                            raise ValueError("Unknown decision public frame transport")
+                        views = MappingProxyType(decoded)
                     results = []
                     for task in request.tasks:
                         identity = task.gateway.agent_id
@@ -253,16 +268,30 @@ class DecisionWorker:
             except (BrokenPipeError, OSError):
                 pass
         finally:
-            connection.close()
+            try:
+                shared_reader.close()
+            finally:
+                connection.close()
 
 
-class AgentDecisionExecutor:
-    ENV_VAR = "DAEDALUS_AGENT_WORKERS"
+class ProcessDecisionBackend:
+    """Persistent spawned decision workers; deliberately no serial fallback."""
+
+    PUBLIC_TRANSPORT_ENV = "DAEDALUS_PUBLIC_OBSERVATION_TRANSPORT"
 
     def __init__(self, *, workers: int) -> None:
         if type(workers) is not int or workers < 1:
-            raise ValueError(f"{self.ENV_VAR} must be a positive integer")
+            raise ValueError("DAEDALUS_AGENT_WORKERS must be a positive integer")
         self.workers = workers
+        transport = os.environ.get(self.PUBLIC_TRANSPORT_ENV, "auto").strip().lower()
+        if transport not in ("auto", "pipe", "shared"):
+            raise ValueError(f"{self.PUBLIC_TRANSPORT_ENV} must be auto, pipe or shared")
+        self.public_transport = (
+            ("shared" if workers > 1 else "pipe") if transport == "auto" else transport
+        )
+        self._shared_public = (
+            SharedPublicFrameWriter() if self.public_transport == "shared" else None
+        )
         # Always exercise Windows-compatible spawn, even on Linux.
         self._context = get_context("spawn")
         self._processes: list[BaseProcess] = []
@@ -273,23 +302,6 @@ class AgentDecisionExecutor:
         self._session_day: int | None = None
         self._public_transport = PublicObservationTransport()
         self._private_transports: dict[int, PrivateObservationTransport] = {}
-
-    @staticmethod
-    def configured_workers() -> int:
-        try:
-            workers = int(os.environ.get(AgentDecisionExecutor.ENV_VAR, "1"))
-        except ValueError as exc:
-            raise ValueError("DAEDALUS_AGENT_WORKERS must be a positive integer") from exc
-        if workers < 1:
-            raise ValueError("DAEDALUS_AGENT_WORKERS must be a positive integer")
-        return workers
-
-    @staticmethod
-    def _execute(
-        *, decision: PreparedDecision, timings: PhaseTimings | None = None
-    ) -> tuple[Instruction, ...]:
-        with localcontext():
-            return decision.run_strategy(timings=timings)
 
     @property
     def worker_pids(self) -> tuple[int, ...]:
@@ -322,14 +334,11 @@ class AgentDecisionExecutor:
     ) -> list[tuple[Instruction, ...]]:
         if self._closed:
             raise RuntimeError("Decision executor is closed")
-        if self._processes and len(jobs) <= 1:
-            self.close(abort=True)
-            raise ValueError("Decision membership changed within a run")
-        if self.workers == 1 or len(jobs) <= 1:
-            return [
-                context.run(self._execute, decision=decision, timings=timings)
-                for context, decision in jobs
-            ]
+        if not jobs:
+            if self._processes:
+                self.close(abort=True)
+                raise ValueError("Decision membership changed within a run")
+            return []
         decisions = [decision for _, decision in jobs]
         by_id = {decision.gateway.agent_id: decision for decision in decisions}
         day, tick = decisions[0].gateway.day, decisions[0].gateway.tick
@@ -395,9 +404,17 @@ class AgentDecisionExecutor:
                     initializations = {}
                 with timings.measure("decision.worker_send"):
                     with timings.measure("decision.worker_send.public_encode"):
-                        public = self._public_transport.encode(
+                        encoded_public = self._public_transport.encode(
                             public=dict(decisions[0].market_views), day=day, tick=tick
                         )
+                    public: bytes | SharedPublicFrame = encoded_public
+                    public_size = len(encoded_public)
+                    if self._shared_public is not None:
+                        with timings.measure("decision.worker_send.public_publish"):
+                            public = self._shared_public.publish(
+                                payload=encoded_public, day=day, tick=tick
+                            )
+                    del encoded_public
                     for worker_id in self._schedule.dispatch_order:
                         connection = self._connections[worker_id]
                         shard = self._schedule.shards[worker_id]
@@ -553,6 +570,19 @@ class AgentDecisionExecutor:
                 with timings.measure("decision.worker_workload_update"):
                     for identity, result in results.items():
                         self._work_totals[identity] += result.work_ns
+                if isinstance(public, SharedPublicFrame):
+                    assert self._shared_public is not None
+                    self._shared_public.complete(frame=public)
+                if profile:
+                    timings.record_decision_traffic(
+                        transport=self.public_transport,
+                        requests=len(dispatches),
+                        public_payload_bytes=public_size,
+                        request_bytes=sum(item.request_bytes for item in dispatches.values()),
+                        shared_capacity_bytes=(
+                            self._shared_public.capacity if self._shared_public is not None else 0
+                        ),
+                    )
                 return [results[identity].messages for identity in by_id]
             except BaseException:
                 self.close(abort=True)
@@ -582,3 +612,5 @@ class AgentDecisionExecutor:
         self._private_transports.clear()
         self._work_totals.clear()
         self._public_transport = PublicObservationTransport()
+        if self._shared_public is not None:
+            self._shared_public.close()
