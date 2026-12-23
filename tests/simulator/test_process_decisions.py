@@ -497,6 +497,47 @@ def test_spawn_all_builtin_strategies_match_sequential(
     assert unprofiled == sequential
 
 
+def test_native_component_profile_preserves_economics_and_worker_scopes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RECONCILE_ACCOUNTING", "true")
+    monkeypatch.setenv("DAEDALUS_PROFILE_NATIVE", "false")
+    reference = experiment(root=tmp_path / "reference", workers=1, monkeypatch=monkeypatch)
+    assert not (tmp_path / "reference" / "native_component_timings.csv").exists()
+    monkeypatch.setenv("DAEDALUS_PROFILE_NATIVE", "true")
+    root = tmp_path / "native_profile"
+    result = experiment(
+        root=root,
+        workers=2,
+        market_workers=2,
+        public_transport="shared",
+        monkeypatch=monkeypatch,
+    )
+    assert result == reference
+    rows = pd.read_csv(root / "native_component_timings.csv")
+    assert set(rows.scope) == {
+        "coordinator.tick",
+        "coordinator.sod",
+        "coordinator.eod",
+        "agent_worker.decision",
+        "market_worker.prepare",
+        "market_worker.match",
+    }
+    assert set(rows.day) == {0, 1}
+    assert (rows.calls > 0).all()
+    assert (rows.self_cpu_seconds >= 0).all()
+    assert (
+        rows.loc[rows.scope == "market_worker.match", "function"]
+        .str.contains("PythonMatchingBackend.match", regex=False)
+        .any()
+    )
+    assert (
+        rows.loc[rows.scope == "agent_worker.decision", "function"]
+        .str.contains("HBLAgent.take_action", regex=False)
+        .any()
+    )
+
+
 def test_explicit_backends_match_all_builtin_strategies(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

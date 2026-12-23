@@ -984,7 +984,10 @@ class Simulator:
         timings = PhaseTimings.for_simulator(self)
         if timings.day != self.day:
             timings.begin_day(self.day)
-        with timings.measure("tick.total"):
+        with (
+            timings.measure("tick.total"),
+            timings.profile_native(scope="coordinator.tick"),
+        ):
             tick = self.current_time
             accounting = getattr(self, "_accounting_audit", None)
             observations = ObservationService(
@@ -1300,7 +1303,10 @@ class Simulator:
         controller = SessionController(day=day, opening=True)
         self._session_state = "opening"
         try:
-            with timings.measure("start_of_day"):
+            with (
+                timings.measure("start_of_day"),
+                timings.profile_native(scope="coordinator.sod"),
+            ):
                 with (
                     timings.measure("sod.session_initialization"),
                     controller.phase(SessionPhase.SESSION_INITIALIZATION),
@@ -1387,7 +1393,10 @@ class Simulator:
         )
         self._session_state = "closing"
         try:
-            with timings.measure("end_of_day.total"):
+            with (
+                timings.measure("end_of_day.total"),
+                timings.profile_native(scope="coordinator.eod"),
+            ):
                 with (
                     timings.measure("eod.market_close"),
                     controller.phase(SessionPhase.MARKET_CLOSE),
