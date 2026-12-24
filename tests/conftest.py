@@ -24,8 +24,6 @@ from tests.runtime_environment import TestRuntimeEnvironment
 BUY = 1
 SELL = -1
 
-tmp_path = Path("tmp")
-
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:

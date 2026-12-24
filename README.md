@@ -471,10 +471,23 @@ member; standalone `EodVaR` construction retains its existing explicit seed API.
 
 ```powershell
 make test
+make test TEST_WORKERS=4
+make test-serial
 make lint-check
 make lint
 make format
 ```
+
+`make test` runs the full suite with two independent pytest workers by default.
+Set `TEST_WORKERS` to a positive integer to adjust concurrency; `make test-serial`
+runs the same suite in one process. Tests that launch simulation workers retain their
+own explicit worker settings. Test-file affinity preserves shared module fixtures,
+and managed test commands limit native numerical-library threads to one per process.
+
+Without Make, use `python -m tools.run_tests --workers 2` (or `--workers 1`).
+For timing comparisons, run `python -m tools.profile_tests --workers 1` and
+`python -m tools.profile_tests --workers 2` separately. Use the elapsed wall time
+in each `summary.json`, not summed test durations, to compare parallel speed.
 
 The main application entry point is `python -m run.simulation_main`. Dataset-specific modules in `marketsim/scenarios/` prepare market inputs; the simulator itself is shared.
 

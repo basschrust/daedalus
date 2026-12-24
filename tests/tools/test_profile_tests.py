@@ -52,10 +52,13 @@ def test_analyze_existing_xml_without_running_pytest(tmp_path: Path) -> None:
 def test_full_suite_profile_preserves_exit_code(tmp_path: Path) -> None:
     output = tmp_path / "run"
 
-    def run(command: list[str], *, cwd: Path, check: bool) -> subprocess.CompletedProcess:
+    def run(
+        command: list[str], *, cwd: Path, env: dict[str, str], check: bool
+    ) -> subprocess.CompletedProcess:
         assert command[1:4] == ["-m", "pytest", "tests"]
         assert "junit_duration_report=total" in command
         assert check is False
+        assert env["OPENBLAS_NUM_THREADS"] == "1"
         (output / "pytest_timings.xml").write_text(XML, encoding="utf-8")
         return subprocess.CompletedProcess(command, 1)
 
@@ -64,6 +67,8 @@ def test_full_suite_profile_preserves_exit_code(tmp_path: Path) -> None:
     summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
     assert summary["pytest_exit_code"] == 1
     assert summary["duration_mode"] == "total"
+    assert summary["test_workers"] == 1
+    assert summary["scheduler"] == "serial"
     assert summary["test_runtime_defaults"]["DAEDALUS_PROFILE_NATIVE"] == "false"
     assert summary["test_runtime_defaults"]["DAEDALUS_AGENT_WORKERS"] == "1"
 
@@ -82,3 +87,24 @@ def test_no_report_does_not_hide_pytest_error(tmp_path: Path) -> None:
         return_value=subprocess.CompletedProcess([], 4),
     ):
         assert main(["--output-dir", str(tmp_path / "run")]) == 4
+
+
+def test_parallel_profile_records_worker_count_and_preserves_exit_code(tmp_path: Path) -> None:
+    output = tmp_path / "parallel"
+
+    def run(
+        command: list[str], *, cwd: Path, env: dict[str, str], check: bool
+    ) -> subprocess.CompletedProcess:
+        assert command[command.index("-n") + 1] == "4"
+        assert command[command.index("--dist") + 1] == "loadfile"
+        assert env["OMP_NUM_THREADS"] == "1"
+        (output / "pytest_timings.xml").write_text(XML, encoding="utf-8")
+        return subprocess.CompletedProcess(command, 1)
+
+    with patch("tools.profile_tests.subprocess.run", side_effect=run):
+        assert main(["--workers", "4", "--output-dir", str(output)]) == 1
+    summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
+    assert summary["test_workers"] == 4
+    assert summary["scheduler"] == "loadfile"
+    assert summary["testcase_records"] == 4
+    assert summary["pytest_exit_code"] == 1
