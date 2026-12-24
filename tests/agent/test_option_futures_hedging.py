@@ -11,7 +11,7 @@ from marketsim.market.fourheap.order import Order
 from marketsim.market.instruments.security import Security
 from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.portfolio.account import Portfolio
-from marketsim.simulator import Simulator
+from marketsim.simulator.simulator import Simulator
 
 
 class Market:

@@ -8,7 +8,11 @@ from unittest.mock import Mock
 import pytest
 
 from marketsim.agent.passive_agent import PassiveAgent
-from marketsim.market import Future, FXRateProvider, Index, Option, Price, Security
+from marketsim.market import FXRateProvider, Price
+from marketsim.market.instruments.future import Future
+from marketsim.market.instruments.index import Index
+from marketsim.market.instruments.option import Option
+from marketsim.market.instruments.security import Security
 from marketsim.portfolio.account import Portfolio, PortfolioMark
 from marketsim.settlement.daily import ExpiryBatch, VariationMarginBatch
 from marketsim.settlement.engine import SettlementEngine

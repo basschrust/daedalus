@@ -59,8 +59,8 @@ from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
     from marketsim.database.connectors.duckdb_storage import Repository
-    from marketsim.market import Index
     from marketsim.market.fourheap import MatchedOrder, Order
+    from marketsim.market.instruments.index import Index
 
 
 @dataclass(frozen=True, slots=True)

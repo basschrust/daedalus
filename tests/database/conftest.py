@@ -1,6 +1,6 @@
 import pytest
 
-from marketsim.agent import Agent
+from marketsim.agent.agent import Agent
 from marketsim.database.connectors.duckdb_storage import Repository
 
 # for testing data extraction:

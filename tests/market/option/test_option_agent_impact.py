@@ -1,7 +1,8 @@
 from decimal import Decimal
 
-from marketsim.agent import Agent
-from marketsim.market import Option, Price
+from marketsim.agent.agent import Agent
+from marketsim.market import Price
+from marketsim.market.instruments.option import Option
 from tests.market_test_session import MarketTestSession
 
 ######## test functions  ######

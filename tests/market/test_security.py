@@ -1,4 +1,4 @@
-from marketsim.market import Security
+from marketsim.market.instruments.security import Security
 from tests.market_test_session import MarketTestSession
 
 ############  test functions  ##################

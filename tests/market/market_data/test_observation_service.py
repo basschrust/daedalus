@@ -6,20 +6,18 @@ from unittest.mock import Mock
 
 import pytest
 
-from marketsim.agent import (
-    HBLAgent,
-    IndexFuturesArbitrageAgent,
-    MMZOHAgent,
-    MomentumAgent,
-    NoiseAgent,
-    OptionMMZOHAgent,
-    PassiveAgent,
-    RelativeMomentumAgent,
-    SpoofingAgent,
-    WashTradingAgent,
-    ZIAgentNotInformed,
-)
+from marketsim.agent.arbitrageur import IndexFuturesArbitrageAgent
+from marketsim.agent.hbl_agent import HBLAgent
+from marketsim.agent.market_maker_zoh import MMZOHAgent
+from marketsim.agent.momentum import MomentumAgent
+from marketsim.agent.noise_agent import NoiseAgent
+from marketsim.agent.option_market_maker_zoh import OptionMMZOHAgent
+from marketsim.agent.passive_agent import PassiveAgent
 from marketsim.agent.regime_trader import RegimeTraderAgent
+from marketsim.agent.relative_momentum_agent import RelativeMomentumAgent
+from marketsim.agent.spoofing import SpoofingAgent
+from marketsim.agent.washtrading import WashTradingAgent
+from marketsim.agent.zi_not_informed import ZIAgentNotInformed
 from marketsim.market.market_data.observation_requirements import (
     ObservationChannel,
     ObservationRequest,

@@ -10,16 +10,17 @@ from typing import TYPE_CHECKING
 from marketsim.agent.agent import Agent
 from marketsim.agent.helpers.mm_instrument_limits import InstrumentLimitMixin
 from marketsim.agent.helpers.option_liquidity import otm_penalty
-from marketsim.market import FXRateProvider, Price, Security
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.exchange_events import CancelAllOrders, OwnOrderObservation
 from marketsim.market.fourheap.order import Order
+from marketsim.market.fx_rate_provider import FXRateProvider
 from marketsim.market.historical_volume import historical_volume
 from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.observation_requirements import (
     ObservationChannel,
     ObservationRequest,
 )
+from marketsim.market.price import Price
 from marketsim.market.valuation_libs.BlackScholes import BSCall, BSPut
 from marketsim.utils.tick_phases import TickContext
 
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
     from database.connectors.duckdb_storage import Repository
 
     from marketsim.market.gateway.market_gateway import MarketGateway
+    from marketsim.market.instruments.security import Security
     from marketsim.market.market_data.market_view import MarketView
     from marketsim.market.market_data.participant_view import (
         OptionMakerInputsView,

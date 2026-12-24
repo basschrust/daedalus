@@ -8,7 +8,7 @@ from decimal import localcontext
 from typing import Protocol
 
 from marketsim.market.gateway.messages import Instruction
-from marketsim.market.gateway.router import PreparedDecision
+from marketsim.market.gateway.prepared_decision import PreparedDecision
 from marketsim.simulator.decision_executor import ProcessDecisionBackend
 from marketsim.utils.phase_timings import PhaseTimings
 

@@ -11,8 +11,8 @@ import pandas as pd
 from marketsim.agent.agent import Agent
 from marketsim.agent.helpers.mm_instrument_limits import InstrumentLimitMixin
 from marketsim.agent.helpers.quote_ladder import quote_ladder_prices
-from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
+from marketsim.market.fx_rate_provider import FXRateProvider
 from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.observation_requirements import (
     ObservationChannel,

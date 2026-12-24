@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import nullcontext
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from marketsim.market.fourheap.exchange_events import ModifyOrder
 from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.market_gateway import MarketGateway
 from marketsim.market.gateway.messages import Instruction, OrderInstruction
+from marketsim.market.gateway.prepared_decision import PreparedDecision
 from marketsim.market.market_data.market_view import MarketView
 from marketsim.market.market_data.observation_service import ObservationService
-from marketsim.market.market_data.participant_view import ParticipantReports, ParticipantView
+from marketsim.market.market_data.participant_view import ParticipantReports
 from marketsim.market.price import Price
 from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.tick_phases import TickContext
@@ -21,35 +20,6 @@ from marketsim.utils.tick_phases import TickContext
 if TYPE_CHECKING:
     from marketsim.agent.agent import Agent
     from marketsim.market.instruments.security import Security
-
-
-@dataclass(frozen=True, slots=True)
-class PreparedDecision:
-    """One actor and its detached inputs; no exchange or observation service."""
-
-    agent: Agent
-    market_views: Mapping[int, MarketView]
-    participant: ParticipantView
-    gateway: MarketGateway
-
-    def run_strategy(self, *, timings: PhaseTimings | None = None) -> tuple[Instruction, ...]:
-        """Run exactly one strategy and close its outbox, even on failure."""
-        try:
-            with timings.measure("decision.strategy") if timings else nullcontext():
-                with (
-                    timings.measure(f"decision.strategy.{type(self.agent).__name__}")
-                    if timings
-                    else nullcontext()
-                ):
-                    self.agent.take_action(
-                        market_views=self.market_views,
-                        participant_view=self.participant,
-                        gateway=self.gateway,
-                    )
-        finally:
-            with timings.measure("decision.outbox_close") if timings else nullcontext():
-                messages = self.gateway._close()
-        return messages
 
 
 class MarketMessageRouter:

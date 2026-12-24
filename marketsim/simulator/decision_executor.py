@@ -20,7 +20,7 @@ import cloudpickle
 
 from marketsim.market.gateway.market_gateway import MarketGateway
 from marketsim.market.gateway.messages import Instruction
-from marketsim.market.gateway.router import PreparedDecision
+from marketsim.market.gateway.prepared_decision import PreparedDecision
 from marketsim.simulator.decision_private_transport import (
     ParticipantFrame,
     PrivateObservationTransport,
@@ -120,7 +120,10 @@ class DecisionWorker:
                         cpu_ns=decode_cpu_ns,
                     )
                 compute_started_ns = perf_counter_ns() if request.profile else 0
-                with timings.measure("decision.worker_compute"):
+                with (
+                    timings.measure("decision.worker_compute"),
+                    timings.profile_native(scope="agent_worker.decision"),
+                ):
                     task_ids = tuple(task.gateway.agent_id for task in request.tasks)
                     if session_day != request.day:
                         if request.initialization is None or (

@@ -185,7 +185,10 @@ class MarketWorker:
                     return
                 timings = PhaseTimings(enabled=request.profile)
                 timings.begin_day(request.day)
-                with localcontext(request.decimal):
+                with (
+                    localcontext(request.decimal),
+                    timings.profile_native(scope=f"market_worker.{request.operation}"),
+                ):
                     if request.initialization is not None:
                         if request.operation != "prepare" or request.tick != 0:
                             raise ValueError("Market initialization requires the first preparation")

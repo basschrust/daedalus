@@ -1,6 +1,6 @@
 """Profile the complete pytest suite, or analyze an existing pytest JUnit report.
 
-No application imports, additional pytest plugins or worker configuration changes.
+No application imports. Reports test runtime defaults and execution settings.
 """
 
 from __future__ import annotations
@@ -21,6 +21,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+from tools.run_tests import PytestExecution
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,8 +137,15 @@ def main(argv: list[str] | None = None) -> int:
         "--from-xml", type=Path, help="Analyze existing JUnit XML; do not run tests"
     )
     parser.add_argument("--output-dir", type=Path, help="New directory for all profiling artifacts")
+    parser.add_argument("--workers", type=int, default=1, help="Pytest workers (1 = serial)")
     parser.add_argument("--top", type=int, default=20, help="Number of slowest cases to print")
     args = parser.parse_args(argv)
+    try:
+        execution = PytestExecution(workers=args.workers)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.from_xml is not None and args.workers != 1:
+        parser.error("--workers applies only when running tests")
     if args.top < 1:
         parser.error("--top must be positive")
     if args.from_xml is not None and not args.from_xml.is_file():
@@ -159,30 +168,34 @@ def main(argv: list[str] | None = None) -> int:
     if args.from_xml is not None:
         shutil.copyfile(args.from_xml, xml)
     else:
-        command = [
-            sys.executable,
-            "-m",
-            "pytest",
-            "tests",
-            "-o",
-            "junit_duration_report=total",
-            f"--junitxml={xml}",
-            f"--durations={args.top}",
-        ]
+        command = execution.command(
+            extra=(
+                "-o",
+                "junit_duration_report=total",
+                f"--junitxml={xml}",
+                f"--durations={args.top}",
+            )
+        )
+        environment = execution.environment()
         started = time.perf_counter()
-        completed = subprocess.run(command, cwd=root, check=False)
+        completed = subprocess.run(command, cwd=root, env=environment, check=False)
         exit_code = completed.returncode
         metadata = {
             "mode": "pytest",
             "elapsed_seconds": time.perf_counter() - started,
             "pytest_exit_code": exit_code,
             "command": command,
+            "test_workers": execution.workers,
+            "scheduler": execution.scheduler,
             "python": platform.python_version(),
             "platform": f"{platform.system()} {platform.release()} {platform.machine()}",
             "logical_cpus": os.cpu_count(),
             "duration_mode": "total",
+            "test_runtime_defaults": json.loads(
+                (root / "tests" / "runtime_environment.json").read_text(encoding="utf-8")
+            ),
             "execution_environment": {
-                key: os.environ[key]
+                key: environment[key]
                 for key in (
                     "DAEDALUS_AGENT_WORKERS",
                     "DAEDALUS_MARKET_WORKERS",
@@ -191,15 +204,15 @@ def main(argv: list[str] | None = None) -> int:
                     "DAEDALUS_EOD_MODE",
                     "DAEDALUS_PUBLIC_OBSERVATION_TRANSPORT",
                     "DAEDALUS_PROFILE_PHASES",
+                    "DAEDALUS_PROFILE_NATIVE",
                     "DAEDALUS_CHECKPOINT_EVERY",
                     "RECONCILE_ACCOUNTING",
                     "RECONCILE_ORDER_FLOW",
-                    "OMP_NUM_THREADS",
-                    "OPENBLAS_NUM_THREADS",
-                    "MKL_NUM_THREADS",
+                    *execution.THREAD_LIMITS,
+                    "MPLBACKEND",
                     "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
                 )
-                if key in os.environ
+                if key in environment
             },
         }
     try:
