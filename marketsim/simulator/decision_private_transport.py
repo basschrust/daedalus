@@ -8,13 +8,34 @@ from operator import attrgetter
 from struct import pack
 from typing import Any
 
-from marketsim.market.market_data.order_flow_view import OrderFlowOrder, OrderFlowView
+from marketsim.market.market_data.order_flow_view import (
+    OrderFlowCancellation,
+    OrderFlowFill,
+    OrderFlowOrder,
+    OrderFlowView,
+)
 from marketsim.market.market_data.participant_view import (
     ArbitrageInputsView,
+    CashBalanceView,
+    CommandAcknowledgement,
+    DailyMomentumBar,
+    DailyMomentumHistory,
+    FuturesReplicationView,
     MarketMakerInputsView,
+    MarketMakerParametersView,
+    MomentumParametersView,
     OptionMakerInputsView,
+    OptionSeriesParametersView,
+    OrderArrivalView,
+    OwnExecutionView,
+    OwnOrderView,
+    ParticipantReports,
     ParticipantView,
+    PendingCommandView,
+    PositionView,
     RelativeMomentumHistoryView,
+    StrategyInputsView,
+    TradingParametersView,
 )
 
 
@@ -84,6 +105,48 @@ class PrivateObservationTransport:
     }
     _CLOCK_FIELDS = frozenset({"agent_id", "day", "tick"})
 
+    # Prebind field readers once for the known immutable observation schemas.
+    # Only types are shared, never participant values or comparison results.
+    # Derive the fields from the existing record contract, so an added field
+    # cannot silently disappear from an exact comparison.
+    _RECORD_READERS = {
+        record: attrgetter(*record.__match_args__)
+        for record in (
+            ParticipantView,
+            PositionView,
+            CashBalanceView,
+            OwnOrderView,
+            PendingCommandView,
+            ParticipantReports,
+            OrderArrivalView,
+            OwnExecutionView,
+            CommandAcknowledgement,
+            TradingParametersView,
+            MomentumParametersView,
+            DailyMomentumBar,
+            DailyMomentumHistory,
+            RelativeMomentumHistoryView,
+            StrategyInputsView,
+            MarketMakerParametersView,
+            MarketMakerInputsView,
+            OptionSeriesParametersView,
+            OptionMakerInputsView,
+            FuturesReplicationView,
+            ArbitrageInputsView,
+            OrderFlowView,
+            OrderFlowOrder,
+            OrderFlowFill,
+            OrderFlowCancellation,
+        )
+        # A multi-attribute getter returns a tuple; retain the generic path
+        # for any future zero- or one-field observation record.
+        if len(record.__match_args__) > 1
+    }
+    _CONTAINER_FIELDS = {
+        record: tuple(field.name for field in fields(record)) for record in _CONTAINERS
+    }
+    _PLAIN_TYPES = frozenset({int, str, bool, bytes, type(None)})
+
     def __init__(self, *, agent_id: int) -> None:
         self.agent_id = agent_id
         self._previous: ParticipantView | None = None
@@ -95,38 +158,73 @@ class PrivateObservationTransport:
         kind = type(left)
         if kind is not type(right):
             return False
-        if kind in (int, str, bool, bytes, type(None)):
+        if kind in cls._PLAIN_TYPES:
             return left == right
         if isinstance(left, Decimal):
             # Preserve scale, sign of zero and any special representations.
             return left.compare_total(right) == 0
         if isinstance(left, float):
+            # Only builtin, equal nonzero floats have a unique bit pattern.
+            # For zero, NaN and subclasses retain the binary comparison.
+            if kind is float and left == right and left != 0.0:
+                return True
             return pack("!d", left) == pack("!d", right)
-        if isinstance(left, tuple):
-            return len(left) == len(right) and all(
-                cls._exact_equal(a, b) for a, b in zip(left, right, strict=True)
-            )
-        if is_dataclass(left):
-            # These frozen DTOs have generated field order in __match_args__.
-            # Compare every leaf; numerical equality alone is insufficient.
-            return all(
-                cls._exact_equal(getattr(left, name), getattr(right, name))
-                for name in type(left).__match_args__
-            )
-        return left == right
+        if kind is tuple:
+            if len(left) != len(right):
+                return False
+        else:
+            reader = cls._RECORD_READERS.get(kind)
+            if reader is not None:
+                left, right = reader(left), reader(right)
+            elif isinstance(left, tuple):
+                # Preserve the generic semantics for custom tuple subclasses.
+                return len(left) == len(right) and all(
+                    cls._exact_equal(a, b) for a, b in zip(left, right, strict=True)
+                )
+            elif is_dataclass(left):
+                return all(
+                    cls._exact_equal(getattr(left, name), getattr(right, name))
+                    for name in kind.__match_args__
+                )
+            else:
+                return left == right
+
+        # Most fields of a known DTO are shared or scalar. Compare them in
+        # one pass instead of recursively dispatching on every scalar leaf.
+        # Check the actual runtime type, not just the declared annotation.
+        for before, after in zip(left, right, strict=True):
+            if before is after:
+                continue
+            kind = type(before)
+            if kind is not type(after):
+                return False
+            if kind in cls._PLAIN_TYPES:
+                if before != after:
+                    return False
+            elif kind is Decimal:
+                if before.compare_total(after) != 0:
+                    return False
+            elif kind is float:
+                if before == after and before != 0.0:
+                    continue
+                if pack("!d", before) != pack("!d", after):
+                    return False
+            elif not cls._exact_equal(before, after):
+                return False
+        return True
 
     @classmethod
     def _record_delta(cls, *, old: Any, new: Any) -> RecordDelta:
         changes = []
-        keys = cls._KEYED_FIELDS.get(type(new), {})
-        for field in fields(new):
-            name = field.name
-            if type(new) is ParticipantView and name in cls._CLOCK_FIELDS:
+        kind = type(new)
+        keys = cls._KEYED_FIELDS.get(kind, {})
+        for name in cls._CONTAINER_FIELDS[kind]:
+            if kind is ParticipantView and name in cls._CLOCK_FIELDS:
                 continue
             before, after = getattr(old, name), getattr(new, name)
             if before is after:
                 continue
-            if type(new) is OrderFlowView and name == "orders":
+            if kind is OrderFlowView and name == "orders":
                 changed, value = cls._order_flow_delta(old=before, new=after)
             elif name in keys and isinstance(before, tuple) and isinstance(after, tuple):
                 changed, value = cls._sequence_delta(old=before, new=after, key=keys[name])
@@ -198,6 +296,14 @@ class PrivateObservationTransport:
     ) -> tuple[bool, tuple | SequenceDelta]:
         if not old or not new:
             return bool(old or new), new
+        # The incremental publisher can retain all records while constructing
+        # a new tuple. Identical immutable records need no key tables or patch.
+        if type(old) is tuple and type(new) is tuple and len(old) == len(new):
+            for before, after in zip(old, new, strict=True):
+                if before is not after:
+                    break
+            else:
+                return False, new
         old_indices = {key(record): index for index, record in enumerate(old)}
         new_keys = tuple(key(record) for record in new)
         # Ambiguous logical keys are not safe for references; transmit a full
@@ -216,7 +322,9 @@ class PrivateObservationTransport:
             same = False
             if index is not None:
                 previous = old[index]
-                if type(previous) is type(record) and type(record) in cls._CONTAINERS:
+                if previous is record:
+                    same = True
+                elif type(previous) is type(record) and type(record) in cls._CONTAINERS:
                     patch = cls._record_delta(old=previous, new=record)
                     same = not patch.changes
                 else:

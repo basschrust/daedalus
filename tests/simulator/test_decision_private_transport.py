@@ -1,9 +1,10 @@
 """Private observation deltas remain exact, owner-scoped and session-local."""
 
-from dataclasses import replace
+from dataclasses import dataclass, fields, is_dataclass, replace
 from decimal import Decimal
 from pickle import dumps, loads
-from struct import pack
+from struct import pack, unpack
+from typing import Any
 
 import pytest
 
@@ -16,6 +17,7 @@ from marketsim.market.market_data.order_flow_view import (
 from marketsim.market.market_data.participant_view import (
     ArbitrageInputsView,
     CashBalanceView,
+    CommandAcknowledgement,
     DailyMomentumBar,
     DailyMomentumHistory,
     FuturesReplicationView,
@@ -24,6 +26,8 @@ from marketsim.market.market_data.participant_view import (
     MomentumParametersView,
     OptionMakerInputsView,
     OptionSeriesParametersView,
+    OrderArrivalView,
+    OwnExecutionView,
     OwnOrderView,
     ParticipantReports,
     ParticipantView,
@@ -39,6 +43,47 @@ from marketsim.simulator.decision_private_transport import (
     RetainedRecords,
     SequenceDelta,
 )
+
+
+class ReferenceComparison(PrivateObservationTransport):
+    """Independent 6.b.1 comparison oracle, including unusual scalar values."""
+
+    @classmethod
+    def _exact_equal(cls, left: Any, right: Any) -> bool:
+        if left is right:
+            return True
+        kind = type(left)
+        if kind is not type(right):
+            return False
+        if kind in (int, str, bool, bytes, type(None)):
+            return left == right
+        if isinstance(left, Decimal):
+            return left.compare_total(right) == 0
+        if isinstance(left, float):
+            return pack("!d", left) == pack("!d", right)
+        if isinstance(left, tuple):
+            return len(left) == len(right) and all(
+                cls._exact_equal(a, b) for a, b in zip(left, right, strict=True)
+            )
+        if is_dataclass(left):
+            return all(
+                cls._exact_equal(getattr(left, name), getattr(right, name))
+                for name in kind.__match_args__
+            )
+        return left == right
+
+
+@dataclass(frozen=True)
+class CustomRecord:
+    value: Any
+
+
+class CustomFloat(float):
+    pass
+
+
+class CustomTuple(tuple):
+    pass
 
 
 def participant(*, owner: int, day: int = 0, tick: int = 0) -> ParticipantView:
@@ -190,9 +235,11 @@ def test_large_rolling_order_flow_keeps_delta_small() -> None:
     )
     decoder.decode(frame=encoder.encode(view=first, day=0, tick=0), day=0, tick=0)
     orders = tuple(
-        replace(order(sequence=i), cancellations=(OrderFlowCancellation(0, 2),))
-        if i == 250
-        else order(sequence=i)
+        (
+            replace(order(sequence=i), cancellations=(OrderFlowCancellation(0, 2),))
+            if i == 250
+            else order(sequence=i)
+        )
         for i in range(20, 520)
     )
     second = replace(
@@ -224,3 +271,155 @@ def test_dense_flow_fast_path_matches_generic_delta_including_exact_prices() -> 
         )
         assert changed_flag
         assert repr(actual) == repr(new)
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "same"),
+    [
+        (Decimal("1.0"), Decimal("1.00"), False),
+        (Decimal("-0.00"), Decimal("0.00"), False),
+        (Decimal("-0.00"), Decimal("-0.00"), True),
+        (Decimal("NaN17"), Decimal("NaN17"), True),
+        (Decimal("NaN17"), Decimal("NaN18"), False),
+        (Decimal("sNaN17"), Decimal("NaN17"), False),
+        (Decimal("sNaN17"), Decimal("sNaN17"), True),
+        (Decimal("Infinity"), Decimal("-Infinity"), False),
+        (0.0, -0.0, False),
+        (1.25, 1.25, True),
+        (1.25, 1.5, False),
+        (float("inf"), float("inf"), True),
+        (float("inf"), float("-inf"), False),
+        (
+            unpack("!d", bytes.fromhex("7ff8000000000041"))[0],
+            unpack("!d", bytes.fromhex("7ff8000000000041"))[0],
+            True,
+        ),
+        (
+            unpack("!d", bytes.fromhex("7ff8000000000041"))[0],
+            unpack("!d", bytes.fromhex("7ff8000000000042"))[0],
+            False,
+        ),
+        (
+            unpack("!d", bytes.fromhex("7ff0000000000041"))[0],
+            unpack("!d", bytes.fromhex("7ff8000000000041"))[0],
+            False,
+        ),
+        (True, 1, False),
+        (1, 1.0, False),
+        (1.0, Decimal("1.0"), False),
+        (None, 0, False),
+        (CustomFloat(1), 1.0, False),
+        (CustomFloat(0.0), CustomFloat(-0.0), False),
+        (CustomTuple((0.0,)), CustomTuple((-0.0,)), False),
+        (CustomTuple((1,)), (1,), False),
+        (CustomRecord(Decimal("1.00")), CustomRecord(Decimal("1.0")), False),
+        ((1, (0.0,)), (1, (-0.0,)), False),
+        ((1,), (1, 2), False),
+    ],
+)
+def test_exact_scalar_and_fallback_comparisons(left: Any, right: Any, same: bool) -> None:
+    # Test the root dispatcher and the inlined scalar loop of a known record,
+    # even with unusual runtime types (annotations do not coerce values).
+    for before, after in (
+        (left, right),
+        ((left,), (right,)),
+        (CashBalanceView("PLN", left), CashBalanceView("PLN", right)),
+    ):
+        assert ReferenceComparison._exact_equal(before, after) is same
+        assert PrivateObservationTransport._exact_equal(before, after) is same
+        assert PrivateObservationTransport._exact_equal(after, before) is same
+
+
+def test_known_record_readers_cover_every_field() -> None:
+    view = replace(
+        participant(owner=3),
+        reports=ParticipantReports(
+            3,
+            0,
+            0,
+            (OrderArrivalView(1, 0, 0, 1, 7, 1, Decimal("10.00"), 10),),
+            (OwnExecutionView(1, 0, 0, 2, 7, 7, 1, Decimal("10.00"), 2),),
+            (CommandAcknowledgement(1, 0, 0, "r", "cancel", "ok", "", (7,), 2, None, 0, 3),),
+        ),
+        order_flow=(
+            OrderFlowView(
+                1,
+                0,
+                1,
+                0,
+                1,
+                (
+                    replace(
+                        order(sequence=1),
+                        fills=(OrderFlowFill(0, Decimal("10.00"), 2),),
+                        cancellations=(OrderFlowCancellation(0, 3),),
+                    ),
+                ),
+            ),
+        ),
+    )
+    stack = [view]
+    covered = set()
+    while stack:
+        record = stack.pop()
+        if isinstance(record, tuple):
+            stack.extend(record)
+            continue
+        if not is_dataclass(record):
+            continue
+        covered.add(type(record))
+        copied = loads(dumps(record, protocol=5))
+        assert copied is not record
+        assert ReferenceComparison._exact_equal(record, copied)
+        assert PrivateObservationTransport._exact_equal(record, copied)
+        for field in fields(record):
+            value = getattr(record, field.name)
+            stack.append(value)
+            # Force each leaf/child to differ, including optional and tuple
+            # fields. The oracle must reject every changed observation field.
+            changed = replace(copied, **{field.name: 0 if value is None else None})
+            assert not ReferenceComparison._exact_equal(record, changed), field.name
+            assert not PrivateObservationTransport._exact_equal(record, changed), field.name
+    assert set(PrivateObservationTransport._RECORD_READERS) <= covered
+
+
+def test_retained_identity_and_nested_changes_match_reference_frames() -> None:
+    encoder = PrivateObservationTransport(agent_id=3)
+    reference = ReferenceComparison(agent_id=3)
+    decoder = PrivateObservationTransport(agent_id=3)
+    base = participant(owner=3)
+    flow = tuple(order(sequence=i) for i in range(10, 30))
+    orders = tuple(replace(base.open_orders[0], order_id=i) for i in (1, 2, 3))
+    first = replace(base, open_orders=orders, order_flow=(OrderFlowView(1, 0, 0, 0, 0, flow),))
+    identical = replace(
+        first,
+        tick=1,
+        open_orders=tuple(list(orders)),
+        positions=tuple(list(first.positions)),
+        order_flow=tuple(list(first.order_flow)),
+    )
+    changed = replace(
+        identical,
+        tick=2,
+        cash_balances=(CashBalanceView("PLN", Decimal("100.0")),),
+        trading_parameters=(replace(base.trading_parameters[0], volume_factor=-0.0),),
+        open_orders=(orders[2], replace(orders[0], price=Decimal("9.0"))),
+        order_flow=(
+            replace(
+                first.order_flow[0],
+                tick=2,
+                orders=flow[1:4] + (replace(flow[4], price=Decimal("10.0")),) + flow[5:],
+            ),
+        ),
+    )
+    duplicate = replace(changed, tick=3, open_orders=(orders[0], orders[0]))
+    duplicate_same = replace(duplicate, tick=4, open_orders=tuple(list(duplicate.open_orders)))
+    fresh_day = participant(owner=3, day=1, tick=0)
+    for view in (first, identical, changed, duplicate, duplicate_same, fresh_day):
+        frame = encoder.encode(view=view, day=view.day, tick=view.tick)
+        expected = reference.encode(view=view, day=view.day, tick=view.tick)
+        assert ReferenceComparison._exact_equal(frame, expected)
+        if view is identical or view is duplicate_same:
+            assert frame.delta == RecordDelta(())
+        actual = decoder.decode(frame=loads(dumps(frame, protocol=5)), day=view.day, tick=view.tick)
+        assert ReferenceComparison._exact_equal(actual, view)
