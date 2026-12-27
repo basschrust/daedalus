@@ -21,6 +21,7 @@ from marketsim.market.market_data.lifecycle_view import (
 from marketsim.risk.daily_calibration import DailyCalibratedSimulator
 from marketsim.simulator import simulator as simulator_module
 from marketsim.simulator.checkpoint import resume_run, run_days
+from run.profile_native import NativeProfileReport
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,3 +291,38 @@ def test_counterfactual_checkpoint_replay(
     )
     assert replay.inputs == baseline.inputs
     assert compare_runs(baseline.directory, replay.directory, mode="replay").passed
+
+
+def test_sampled_passive_checkpoint_control(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    counterfactual_reference: CounterfactualReference,
+) -> None:
+    """Sampling cannot change common-agent RNG, risk or economics on resume."""
+    monkeypatch.setenv("DAEDALUS_PROFILE_PHASES", "true")
+    monkeypatch.setenv("DAEDALUS_PROFILE_NATIVE", "true")
+    monkeypatch.setenv("DAEDALUS_PROFILE_NATIVE_EVERY", "4")
+    candidate = counterfactual_reference.scenario.run(
+        directory=tmp_path / "sampled_passive",
+        added={"agent_class": "PassiveAgent", "number": 1, "markets": "ALL"},
+        pause=True,
+        workers=3,
+        market_workers=2,
+        resume_backend="serial",
+        resume_market_backend="serial",
+    )
+    baseline = counterfactual_reference.baseline
+    assert candidate.inputs == baseline.inputs
+    result = compare_runs(
+        baseline.directory, candidate.directory, mode="passive", require_risk_replay=True
+    )
+    assert result.passed and result.added_agents == 1 and result.added_orders == 0
+    assert result.risk is not None and result.risk.matches
+    coverage = NativeProfileReport.build(source=candidate.directory)["function_coverage"]
+    assert coverage["coordinator.tick"]["sampled_invocations"] == 6
+    assert coverage["coordinator.tick"]["total_invocations"] == 24
+    for scope, workers in (("agent_worker.decision", 3), ("market_worker.match", 2)):
+        data = coverage[scope]
+        assert data["sampled_invocations"] == 3 * workers
+        assert data["total_invocations"] == 12 * workers
+        assert [row["day"] for row in data["days"]] == [0]

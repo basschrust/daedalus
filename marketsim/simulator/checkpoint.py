@@ -176,6 +176,7 @@ def _serialize_state(simulator: DailyCalibratedSimulator, next_day: int) -> byte
         # serializing so periodic checkpoints need not restart the pool.
         detach(simulator, "_agent_decision_executor")
         detach(simulator, "_market_execution_executor")
+        detach(simulator, "_phase_timings")  # Completed CSVs own diagnostic state.
         detach(simulator, "repository")
         detach(simulator, "logger")
         calibration = getattr(simulator, "daily_risk_calibration", None)

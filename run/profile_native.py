@@ -59,6 +59,39 @@ class NativeProfileReport:
             raise ValueError(f"Invalid measured duration: {value}")
         return seconds
 
+    @staticmethod
+    def _read_coverage(*, path: Path, days: set[int]) -> dict[str, dict[int, dict]]:
+        coverage: dict[str, dict[int, dict]] = defaultdict(dict)
+        if not path.exists():
+            return coverage  # Legacy profile, or profiling was disabled.
+        with path.open(newline="", encoding="utf-8") as stream:
+            reader = csv.DictReader(stream)
+            if tuple(reader.fieldnames or ()) != NativeComponentProfile.COVERAGE_COLUMNS:
+                raise ValueError(f"Unsupported native coverage schema: {path}")
+            for row in reader:
+                day, scope = int(row["day"]), row["scope"]
+                total, sampled = int(row["total_invocations"]), int(row["sampled_invocations"])
+                every, selected = int(row["sample_every"]), int(row["selected"])
+                if (
+                    day not in days
+                    or day in coverage[scope]
+                    or total < 1
+                    or not 0 <= sampled <= total
+                    or every < 1
+                    or selected not in (0, 1)
+                    or (not selected and sampled != 0)
+                    or (selected and every == 1 and sampled != total)
+                ):
+                    raise ValueError(f"Invalid or duplicate native coverage: {day}, {scope}")
+                coverage[scope][day] = {
+                    "day": day,
+                    "total_invocations": total,
+                    "sampled_invocations": sampled,
+                    "sample_every": every,
+                    "selected": bool(selected),
+                }
+        return coverage
+
     @classmethod
     def build(cls, *, source: Path, limit: int = 20) -> dict:
         if limit < 1:
@@ -127,6 +160,30 @@ class NativeProfileReport:
                     )
                     total["calls"] += int(row["calls"])
                     total["self_cpu_seconds"] += cls._number(value=row["self_cpu_seconds"])
+        coverage = cls._read_coverage(
+            path=phase_path.parent / NativeComponentProfile.COVERAGE_FILENAME, days=days
+        )
+        # Both files are replaced by day. Detect an incomplete/inconsistent
+        # write rather than presenting sampled data as a full measurement.
+        for scope, records in coverage.items():
+            for day, record in records.items():
+                if bool(record["sampled_invocations"]) != (day in scope_days.get(scope, set())):
+                    raise ValueError(f"Native function data and coverage disagree: {day}, {scope}")
+        function_coverage = {}
+        for scope in sorted(set(coverage) | set(scope_days)):
+            records = coverage.get(scope, {})
+            function_coverage[scope] = {
+                "total_invocations": (
+                    sum(row["total_invocations"] for row in records.values()) if records else None
+                ),
+                "sampled_invocations": (
+                    sum(row["sampled_invocations"] for row in records.values()) if records else None
+                ),
+                "days": [records[day] for day in sorted(records)],
+                "function_days_without_coverage": sorted(
+                    scope_days.get(scope, set()) - records.keys()
+                ),
+            }
         scopes = {}
         for scope, covered_days in sorted(scope_days.items()):
             ranked = sorted(
@@ -167,6 +224,7 @@ class NativeProfileReport:
                 if stage.startswith(cls.CANDIDATE_PREFIXES)
             },
             "function_scopes": scopes,
+            "function_coverage": function_coverage,
         }
 
     @staticmethod
@@ -185,13 +243,29 @@ class NativeProfileReport:
             cpu = row["cpu_seconds"]
             value = "unavailable" if cpu is None else f"{cpu:.3f} s"
             print(f"  {stage:65} {value:>12}")
+        if report["function_coverage"]:
+            print("\nFunction profiling coverage (worker invocations count each shard request):")
+            for scope, data in report["function_coverage"].items():
+                if data["days"]:
+                    print(
+                        f"  {scope}: captured {data['sampled_invocations']}/"
+                        f"{data['total_invocations']} invocations across recorded coverage days"
+                    )
+                    for row in data["days"]:
+                        mode = f"every {row['sample_every']}" if row["selected"] else "excluded"
+                        print(
+                            f"    day {row['day']}: {row['sampled_invocations']}/"
+                            f"{row['total_invocations']} ({mode})"
+                        )
+                if data["function_days_without_coverage"]:
+                    print(
+                        f"  {scope}: coverage unknown on days {data['function_days_without_coverage']}"
+                    )
         if not report["function_scopes"]:
-            print(
-                "\nNo function profile. Enable DAEDALUS_PROFILE_NATIVE and DAEDALUS_PROFILE_PHASES for a diagnostic run."
-            )
+            print("\nNo captured functions. Check native profiling enablement and selected scopes.")
         for scope, data in report["function_scopes"].items():
             print(
-                f"\n{scope} | captured days={data['days']} | self CPU={data['self_cpu_seconds']:.3f} s"
+                f"\n{scope} | captured days={data['days']} | sampled self CPU={data['self_cpu_seconds']:.3f} s"
             )
             print("  Highest exclusive function CPU:")
             for entry in data["top_functions"]:
@@ -199,7 +273,7 @@ class NativeProfileReport:
                     f"    {entry['self_cpu_seconds']:10.3f} s  {entry['calls']:10d}  {entry['module']}:{entry['line']} {entry['function']}"
                 )
         print(
-            "\nWorker CPU is aggregate work, not coordinator latency. Function profiling is intrusive; do not use it as a speed benchmark."
+            "\nWorker CPU is aggregate work, not coordinator latency. Function CPU and calls describe captured invocations only; no extrapolation. Profiling is intrusive; do not use it as a speed benchmark."
         )
 
 

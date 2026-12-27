@@ -991,7 +991,7 @@ class Simulator:
             timings.begin_day(self.day)
         with (
             timings.measure("tick.total"),
-            timings.profile_native(scope="coordinator.tick"),
+            timings.profile_native(scope="coordinator.tick", tick=self.current_time),
         ):
             tick = self.current_time
             accounting = getattr(self, "_accounting_audit", None)

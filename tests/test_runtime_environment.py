@@ -17,6 +17,8 @@ def test_runtime_defaults_take_precedence_over_dotenv(tmp_path: Path) -> None:
         "DAEDALUS_MARKET_WORKERS=16\n"
         "DAEDALUS_PROFILE_PHASES=true\n"
         "DAEDALUS_PROFILE_NATIVE=true\n"
+        "DAEDALUS_PROFILE_NATIVE_EVERY=99\n"
+        "DAEDALUS_PROFILE_NATIVE_SCOPES=coordinator.tick\n"
         "RECONCILE_ACCOUNTING=true\n",
         encoding="utf-8",
     )

@@ -24,6 +24,7 @@ from marketsim.market.fourheap.event_queue import QueueOrdering
 from marketsim.market.fourheap.exchange_events import COMMAND_TYPES
 from marketsim.market.fourheap.order import MatchedOrder
 from marketsim.utils.distributed_ids import MarketChildIds
+from marketsim.utils.native_component_profile import NativeProfileSettings
 from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.tick_phases import TickContext, TickController, TickPhase
 
@@ -57,6 +58,7 @@ class MarketRequest:
     decimal: Context
     profile: bool
     initialization: tuple[MarketSeed, ...] | None = None
+    native_settings: NativeProfileSettings | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,11 +185,15 @@ class MarketWorker:
                 request: MarketRequest | None = connection.recv()
                 if request is None:
                     return
-                timings = PhaseTimings(enabled=request.profile)
+                timings = PhaseTimings(
+                    enabled=request.profile, native_settings=request.native_settings
+                )
                 timings.begin_day(request.day)
                 with (
                     localcontext(request.decimal),
-                    timings.profile_native(scope=f"market_worker.{request.operation}"),
+                    timings.profile_native(
+                        scope=f"market_worker.{request.operation}", tick=request.tick
+                    ),
                 ):
                     if request.initialization is not None:
                         if request.operation != "prepare" or request.tick != 0:
@@ -303,6 +309,7 @@ class ProcessMarketExecutionBackend:
                                     tasks=tuple(tasks[identity] for identity in shard),
                                     decimal=getcontext().copy(),
                                     profile=timings.enabled,
+                                    native_settings=timings.native_settings,
                                     initialization=(
                                         tuple(seeds[identity] for identity in shard)
                                         if seeds is not None

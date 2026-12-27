@@ -43,6 +43,7 @@ from marketsim.simulator.worker_diagnostics import (
     WorkerTickDiagnostics,
 )
 from marketsim.utils.logical_time import logical_tick
+from marketsim.utils.native_component_profile import NativeProfileSettings
 from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.tick_phases import TickContext
 
@@ -64,6 +65,7 @@ class DecisionRequest:
     decimal: DecimalContext
     profile: bool
     initialization: bytes | None = None
+    native_settings: NativeProfileSettings | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,7 +113,9 @@ class DecisionWorker:
                     return
                 if request is None:
                     return
-                timings = PhaseTimings(enabled=request.profile)
+                timings = PhaseTimings(
+                    enabled=request.profile, native_settings=request.native_settings
+                )
                 timings.begin_day(request.day)
                 if request.profile:
                     timings.add_sample(
@@ -122,7 +126,7 @@ class DecisionWorker:
                 compute_started_ns = perf_counter_ns() if request.profile else 0
                 with (
                     timings.measure("decision.worker_compute"),
-                    timings.profile_native(scope="agent_worker.decision"),
+                    timings.profile_native(scope="agent_worker.decision", tick=request.tick),
                 ):
                     task_ids = tuple(task.gateway.agent_id for task in request.tasks)
                     if session_day != request.day:
@@ -445,6 +449,7 @@ class ProcessDecisionBackend:
                                     getcontext().copy(),
                                     timings.enabled,
                                     initialization=initializations.get(shard),
+                                    native_settings=timings.native_settings,
                                 ),
                                 protocol=5,
                             )
