@@ -48,6 +48,7 @@ from marketsim.market.market_data.lifecycle_view import (
     MarketClosingMetrics,
 )
 from marketsim.market.market_data.observation_service import ObservationService
+from marketsim.market.market_data.participant_publisher import ParticipantOrderViewCache
 from marketsim.market.market_data.price_publication import MarketPricePublisher
 from marketsim.market.market_data.strategy_inputs_publisher import StrategyInputsPublisher
 from marketsim.market.price import Price
@@ -995,11 +996,17 @@ class Simulator:
         ):
             tick = self.current_time
             accounting = getattr(self, "_accounting_audit", None)
+            order_cache = getattr(self, "_participant_order_view_cache", None)
+            if order_cache is None or order_cache.day != self.day:
+                order_cache = self._participant_order_view_cache = ParticipantOrderViewCache(
+                    day=self.day
+                )
             observations = ObservationService(
                 day=self.day,
                 tick=tick,
                 timings=timings,
                 pool_positions=self._pool_positions(),
+                order_cache=order_cache,
             )
             active_markets = [
                 market for market in self.markets.values() if market.status == "active"
@@ -1320,6 +1327,7 @@ class Simulator:
                     self.day = day
                     self.current_time = 0
                     self._market_views = {}
+                    self._participant_order_view_cache = None
                     market_order = SessionMarketOrder.ordered(self.markets)
                     self._market_publication_order = market_order
 
@@ -1408,6 +1416,7 @@ class Simulator:
                 ):
                     self.logger.info(f"\nStarting End-of-Day procedure day: {day} ...")
                     self._market_views = {}
+                    self._participant_order_view_cache = None
                     market_order = SessionMarketOrder.ordered(self.markets)
                     for market in self.markets.values():
                         market.close_session()

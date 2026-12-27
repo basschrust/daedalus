@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from multiprocessing.reduction import ForkingPickler
+from unittest.mock import Mock
 
 import pytest
 
@@ -10,7 +11,9 @@ from marketsim.market.execution.remote_book import RemoteBook
 from marketsim.market.fourheap.fourheap import FourHeap
 from marketsim.market.fourheap.order import Order
 from marketsim.market.fourheap.order_queue import OrderQueue
+from marketsim.market.market_data.resting_observations import RestingObservationIndex
 from marketsim.market.price import Price
+from marketsim.utils.tick_phases import TickContext
 
 
 def order(*, identity: int, side: int = 1, quantity: int = 4) -> Order:
@@ -168,3 +171,47 @@ def test_replica_rejects_bad_deltas_before_changing_state() -> None:
     assert_equivalent(replica=replica, book=book)
     with pytest.raises(ValueError, match="clock"):
         replica.validate(delta=update)
+
+
+def test_remote_observation_index_coalesces_match_and_preparation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    book = FourHeap(market_id=7)
+    book.start_resting_replication()
+    replica = RemoteBook(market_id=7, day=0)
+    replicate(replica=replica, delta=capture(book=book, tick=0, phase="prepare"))
+    index = RestingObservationIndex(book=replica, day=0)
+    with TickContext.worker_decision(day=0, tick=0, agent_id=0):
+        assert index.for_owner(agent_id=0, tick=0) == ()
+    for identity in range(1, 2001):
+        book.insert(order(identity=identity))
+    replicate(replica=replica, delta=capture(book=book, tick=0, phase="match"))
+    replicate(replica=replica, delta=capture(book=book, tick=1, phase="prepare"))
+    with TickContext.worker_decision(day=0, tick=1, agent_id=0):
+        first = index.for_owner(agent_id=0, tick=1)
+        assert len(first) == 2000
+
+    # Changed quantity, removed order, and a transient order in the next
+    # preparation. No book scan and no fresh DTOs for the other 1998 entries.
+    book.buy_unmatched.add_order(order(identity=2, quantity=3))
+    book.remove(3)
+    book.insert(order(identity=2001))
+    replicate(replica=replica, delta=capture(book=book, tick=1, phase="match"))
+    book.remove(2001)
+    replicate(replica=replica, delta=capture(book=book, tick=2, phase="prepare"))
+    monkeypatch.setattr(
+        replica, "resting_orders", Mock(side_effect=AssertionError("unexpected full book scan"))
+    )
+    with TickContext.worker_decision(day=0, tick=2, agent_id=0):
+        second = index.for_owner(agent_id=0, tick=2)
+        assert len(second) == 1999
+        original = {obs.order_id: obs for obs in first}
+        assert all(obs is original[obs.order_id] for obs in second if obs.order_id != 2)
+        assert second[1].quantity == 7 and first[1].quantity == 4
+        assert second[1] is not first[1]
+        with pytest.raises(RuntimeError):
+            index.for_owner(agent_id=1, tick=2)
+    replicate(replica=replica, delta=capture(book=book, tick=2, phase="match"))
+    replicate(replica=replica, delta=capture(book=book, tick=3, phase="prepare"))
+    with TickContext.worker_decision(day=0, tick=3, agent_id=0):
+        assert index.for_owner(agent_id=0, tick=3) is second

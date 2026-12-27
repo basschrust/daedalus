@@ -129,6 +129,10 @@ class EventQueue:
         # The unarrived inbox is private to the exchange.
         self._scheduled_activities = defaultdict(list)
         self._scheduled_commands: dict[int, dict[tuple[int, str], Command]] = {}
+        # Derived, bucket-local immutable observations. Only changed arrival
+        # buckets need rebuilding; the scheduled inbox remains authoritative.
+        self._pending_order_views: dict[int, dict[int, tuple[OwnOrderObservation, ...]]] = {}
+        self._pending_command_views: dict[int, dict[int, tuple[Command, ...]]] = {}
         self._closed_through = -1
         self._lock = Lock()
         # Smallest useful checkpoint/debug record: just the most recent batch.
@@ -139,6 +143,7 @@ class EventQueue:
         """Legacy standalone diagnostics; never an agent observation API."""
         if TickContext.current() is not None:
             raise RuntimeError("The unarrived exchange inbox is private during a managed tick")
+        self._pending_order_views.clear()
         return self._scheduled_activities
 
     @scheduled_activities.setter
@@ -146,6 +151,7 @@ class EventQueue:
         if TickContext.current() is not None:
             raise RuntimeError("The unarrived exchange inbox is private during a managed tick")
         self._scheduled_activities = value
+        self._pending_order_views.clear()
 
     def schedule_activity(self, order: Order | Command, *, _from_market: bool = False):
         if isinstance(order, COMMAND_TYPES):
@@ -162,6 +168,7 @@ class EventQueue:
                     f"for sealed tick {tick}; last sealed tick={self._closed_through}"
                 )
             self._scheduled_activities[tick].append(order)
+            self._pending_order_views.pop(tick, None)
 
     def schedule_command(self, command: Command, *, _from_market: bool = False) -> None:
         if not isinstance(command, COMMAND_TYPES):
@@ -176,6 +183,7 @@ class EventQueue:
             if command.identity in bucket:
                 raise ValueError(f"Duplicate exchange command identity: {command.identity}")
             bucket[command.identity] = command
+            self._pending_command_views.pop(command.time, None)
 
     def own_pending_orders(
         self, *, agent_id: int, current_time: int
@@ -187,28 +195,60 @@ class EventQueue:
         An unarrived instruction remains a potential exposure until the venue
         processes it; never infer that it has been cancelled from its validity.
         """
-        TickContext.require_owner(agent_id, tick=current_time)
+        context = TickContext.require_owner(agent_id, tick=current_time)
         with self._lock:
-            observations = tuple(
-                OwnOrderObservation.from_order(order, awaiting_arrival=True)
-                for tick, orders in self._scheduled_activities.items()
-                if tick >= current_time
-                for order in orders
-                if order.agent_id == agent_id and order.quantity > 0
-            )
+            if context is None:
+                # The standalone inbox exposes mutable objects for diagnostics.
+                observations = [
+                    OwnOrderObservation.from_order(order, awaiting_arrival=True)
+                    for tick, orders in self._scheduled_activities.items()
+                    if tick >= current_time
+                    for order in orders
+                    if order.agent_id == agent_id and order.quantity > 0
+                ]
+            else:
+                observations = []
+                for tick, orders in self._scheduled_activities.items():
+                    if tick < current_time:
+                        continue
+                    partition = self._pending_order_views.get(tick)
+                    if partition is None:
+                        by_owner: dict[int, list[OwnOrderObservation]] = defaultdict(list)
+                        for order in orders:
+                            if order.quantity > 0:
+                                by_owner[order.agent_id].append(
+                                    OwnOrderObservation.from_order(order, awaiting_arrival=True)
+                                )
+                        partition = {owner: tuple(rows) for owner, rows in by_owner.items()}
+                        self._pending_order_views[tick] = partition
+                    observations.extend(partition.get(agent_id, ()))
         return tuple(sorted(observations, key=lambda order: order.order_id))
 
     def own_pending_commands(self, *, agent_id: int, current_time: int) -> tuple[Command, ...]:
         """Owner-scoped copies of control requests awaiting exchange arrival."""
-        TickContext.require_owner(agent_id, tick=current_time)
+        context = TickContext.require_owner(agent_id, tick=current_time)
         with self._lock:
-            commands = tuple(
-                replace(command)
-                for tick, bucket in self._scheduled_commands.items()
-                if tick >= current_time
-                for command in bucket.values()
-                if command.agent_id == agent_id
-            )
+            if context is None:
+                commands = [
+                    replace(command)
+                    for tick, bucket in self._scheduled_commands.items()
+                    if tick >= current_time
+                    for command in bucket.values()
+                    if command.agent_id == agent_id
+                ]
+            else:
+                commands = []
+                for tick, bucket in self._scheduled_commands.items():
+                    if tick < current_time:
+                        continue
+                    partition = self._pending_command_views.get(tick)
+                    if partition is None:
+                        by_owner: dict[int, list[Command]] = defaultdict(list)
+                        for command in bucket.values():
+                            by_owner[command.agent_id].append(replace(command))
+                        partition = {owner: tuple(rows) for owner, rows in by_owner.items()}
+                        self._pending_command_views[tick] = partition
+                    commands.extend(partition.get(agent_id, ()))
         return tuple(sorted(commands, key=lambda command: (command.time, command.request_id)))
 
     def seal_tick(self, current_time: int) -> None:
@@ -272,6 +312,8 @@ class EventQueue:
             self._closed_through = max(self._closed_through, current_time)
             activities = self._scheduled_activities.pop(current_time, [])
             commands = list(self._scheduled_commands.pop(current_time, {}).values())
+            self._pending_order_views.pop(current_time, None)
+            self._pending_command_views.pop(current_time, None)
             seed = self._tick_seed(current_time)
         return SealedArrivals(self.asset_id, current_time, seed, tuple(activities), tuple(commands))
 
@@ -363,6 +405,8 @@ class EventQueue:
                 tick: dict(commands) for tick, commands in self._scheduled_commands.items()
             }
         state.pop("_lock", None)
+        state.pop("_pending_order_views", None)
+        state.pop("_pending_command_views", None)
         # Persist the seed explicitly for independently keyed per-tick streams.
         # The Philox state is serialized by its NumPy Generator.
         state["_saved_base_seed"] = self.rand.seed_value
@@ -377,6 +421,8 @@ class EventQueue:
             "_scheduled_activities", pending if pending is not None else defaultdict(list)
         )
         self.__dict__.setdefault("_scheduled_commands", {})
+        self._pending_order_views = {}
+        self._pending_command_views = {}
         if base_seed is not None:
             self.rand.seed_value = base_seed
         self._lock = Lock()

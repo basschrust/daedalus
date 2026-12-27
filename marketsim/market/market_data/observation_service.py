@@ -22,6 +22,7 @@ from marketsim.market.market_data.option_maker_publisher import OptionMakerInput
 from marketsim.market.market_data.order_flow_publisher import OrderFlowPublisher
 from marketsim.market.market_data.participant_publisher import (
     CompletedReportCache,
+    ParticipantOrderViewCache,
     ParticipantViewPublisher,
 )
 from marketsim.market.market_data.participant_view import ParticipantReports, ParticipantView
@@ -59,6 +60,7 @@ class ObservationService:
         timings: PhaseTimings | None = None,
         providers: Iterable[ObservationProvider] | None = None,
         pool_positions: Mapping[int, Mapping[int, int]] | None = None,
+        order_cache: ParticipantOrderViewCache | None = None,
     ) -> None:
         self.day = day
         self.tick = tick
@@ -66,6 +68,7 @@ class ObservationService:
         self._pool_positions = pool_positions or {}
         self._shared = SharedObservations(day=day, tick=tick)
         self._completed_reports = CompletedReportCache()
+        self._order_cache = order_cache
         self._providers: dict[ObservationChannel, ObservationProvider] = {}
         view_fields = {field.name for field in fields(ParticipantView)}
         registered = self.default_providers() if providers is None else providers
@@ -161,6 +164,7 @@ class ObservationService:
                     tick=self.tick,
                     previous_session_reports=previous_session_reports,
                     report_cache=self._completed_reports,
+                    order_cache=self._order_cache,
                     timings=self.timings,
                 )
             updates = {}
