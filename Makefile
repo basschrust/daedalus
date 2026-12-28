@@ -1,11 +1,17 @@
 
-.PHONY: test test-verbose format lint lint-check
+PYTHON ?= python
+TEST_WORKERS ?= 2
+
+.PHONY: test test-serial test-verbose format lint lint-check
 
 test:
-	pytest tests
+	$(PYTHON) -m tools.run_tests --workers $(TEST_WORKERS)
+
+test-serial:
+	$(PYTHON) -m tools.run_tests --workers 1
 
 test-verbose:
-	pytest tests -v
+	$(PYTHON) -m tools.run_tests --workers $(TEST_WORKERS) --verbose
 
 format:
 	ruff check --select I --fix .

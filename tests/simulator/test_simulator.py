@@ -148,6 +148,7 @@ def test_step_executes_agents_before_markets_and_valuation(simulator):
     market.traded_prices = {}
     market._executions = []
     market.own_open_orders.return_value = ()
+    market.private_observation_partitions.return_value = ({}, {})
     market.event_queue.own_pending_commands.return_value = ()
     market.agents = {1: agent}
     market.prepare_tick.side_effect = observe("prepare", TickPhase.PREPARATION)

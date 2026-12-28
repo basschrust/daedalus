@@ -5,8 +5,10 @@ from unittest.mock import MagicMock
 import numpy as np
 import pandas as pd
 
-from marketsim.agent import Agent, MomentumAgent
-from marketsim.market import Future, FXRateProvider
+from marketsim.agent.agent import Agent
+from marketsim.agent.momentum import MomentumAgent
+from marketsim.market import FXRateProvider
+from marketsim.market.instruments.future import Future
 from marketsim.market.price import Price
 
 

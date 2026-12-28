@@ -1,8 +1,12 @@
 import pytest
 
-from marketsim.agent import Agent, NoiseAgent
+from marketsim.agent.agent import Agent
+from marketsim.agent.noise_agent import NoiseAgent
 from marketsim.database.connectors.duckdb_storage import Repository
-from marketsim.market import Future, FXRateProvider, Index, Security
+from marketsim.market import FXRateProvider
+from marketsim.market.instruments.future import Future
+from marketsim.market.instruments.index import Index
+from marketsim.market.instruments.security import Security
 from tests.market_test_session import MarketTestSession
 
 

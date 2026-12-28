@@ -9,7 +9,8 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
-from marketsim.market import Price, Security, Stock
+from marketsim.market import Price
+from marketsim.market.instruments import Security, Stock
 from marketsim.market.instruments.stock import Stock as DirectStock
 
 

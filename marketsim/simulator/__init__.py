@@ -1,3 +1,1 @@
-from marketsim.simulator.simulator import Simulator
-
-__all__ = ["Simulator"]
+"""Simulation orchestration and independent execution backends."""

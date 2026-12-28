@@ -1,5 +1,6 @@
-from marketsim.agent import Agent
-from marketsim.market import Future, Index
+from marketsim.agent.agent import Agent
+from marketsim.market.instruments.future import Future
+from marketsim.market.instruments.index import Index
 
 ####################################################################
 ####    test functions

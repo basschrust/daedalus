@@ -2,17 +2,17 @@ from decimal import Decimal
 
 import pytest
 
-from marketsim.agent import (
-    Agent,
-    MomentumAgent,
-    NoiseAgent,
-    OptionMMZOHAgent,
-    SpoofingAgent,
-    WashTradingAgent,
-    ZIAgentNotInformed,
-)
+from marketsim.agent.agent import Agent
+from marketsim.agent.momentum import MomentumAgent
+from marketsim.agent.noise_agent import NoiseAgent
+from marketsim.agent.option_market_maker_zoh import OptionMMZOHAgent
+from marketsim.agent.spoofing import SpoofingAgent
+from marketsim.agent.washtrading import WashTradingAgent
+from marketsim.agent.zi_not_informed import ZIAgentNotInformed
 from marketsim.database.connectors.duckdb_storage import Repository
-from marketsim.market import FXRateProvider, Option, Price, Security
+from marketsim.market import FXRateProvider, Price
+from marketsim.market.instruments.option import Option
+from marketsim.market.instruments.security import Security
 
 BUY = 1
 SELL = -1

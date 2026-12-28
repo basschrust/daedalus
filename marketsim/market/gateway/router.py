@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import nullcontext
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from marketsim.market.fourheap.exchange_events import ModifyOrder
 from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.market_gateway import MarketGateway
 from marketsim.market.gateway.messages import Instruction, OrderInstruction
+from marketsim.market.gateway.prepared_decision import PreparedDecision
 from marketsim.market.market_data.market_view import MarketView
 from marketsim.market.market_data.observation_service import ObservationService
-from marketsim.market.market_data.participant_view import ParticipantReports, ParticipantView
+from marketsim.market.market_data.participant_view import ParticipantReports
 from marketsim.market.price import Price
 from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.tick_phases import TickContext
@@ -23,38 +22,11 @@ if TYPE_CHECKING:
     from marketsim.market.instruments.security import Security
 
 
-@dataclass(frozen=True, slots=True)
-class PreparedDecision:
-    """One actor and its detached inputs; no exchange or observation service."""
-
-    agent: Agent
-    market_views: Mapping[int, MarketView]
-    participant: ParticipantView
-    gateway: MarketGateway
-
-    def run_strategy(self, *, timings: PhaseTimings | None = None) -> tuple[Instruction, ...]:
-        """Run exactly one strategy and close its outbox, even on failure."""
-        try:
-            with timings.measure("decision.strategy") if timings else nullcontext():
-                with (
-                    timings.measure(f"decision.strategy.{type(self.agent).__name__}")
-                    if timings
-                    else nullcontext()
-                ):
-                    self.agent.take_action(
-                        market_views=self.market_views,
-                        participant_view=self.participant,
-                        gateway=self.gateway,
-                    )
-        finally:
-            with timings.measure("decision.outbox_close") if timings else nullcontext():
-                messages = self.gateway._close()
-        return messages
-
-
 class MarketMessageRouter:
     @staticmethod
-    def _authorized_assets(markets, *, agent_id: int, day: int) -> frozenset[int]:
+    def _authorized_assets(
+        markets: Mapping[int, Security], *, agent_id: int, day: int
+    ) -> frozenset[int]:
         return frozenset(
             asset_id
             for asset_id, market in markets.items()
@@ -67,7 +39,7 @@ class MarketMessageRouter:
     @classmethod
     def route(
         cls,
-        markets,
+        markets: Mapping[int, Security],
         messages: tuple[Instruction, ...],
         *,
         agent_id: int,
@@ -88,46 +60,14 @@ class MarketMessageRouter:
         validator = MarketGateway(
             agent_id=agent_id, day=day, tick=tick, asset_ids=allowed, session_ticks=session_ticks
         )
-        for message in messages:
-            validator.submit(message)
-        validated = validator._close()
+        validated = validator._validate_outbox(messages=messages)
         if not validated:
             return
-        pending_commands = {
-            (asset_id, command.time, command.request_id): command
-            for asset_id in allowed
-            for command in markets[asset_id].event_queue.own_pending_commands(
-                agent_id=agent_id, current_time=tick
-            )
-        }
-        reserved_roots = {
-            command.replacement_order_id
-            for command in pending_commands.values()
-            if isinstance(command, ModifyOrder)
-        }
-        for message in validated:
-            # A newly allocated root must not already have been submitted in any
-            # authorized market of the current session. Lifetime uniqueness is
-            # provided by the actor's existing OwnedOrderIds allocator.
-            new_root = (
-                message.order_id
-                if isinstance(message, OrderInstruction)
-                else (message.replacement_order_id if isinstance(message, ModifyOrder) else None)
-            )
-            if new_root is not None and (
-                new_root in reserved_roots
-                or any(
-                    new_root in markets[asset_id]._submitted_order_records for asset_id in allowed
-                )
-            ):
-                raise ValueError(
-                    "Root order ID has already been submitted or reserved in this session"
-                )
-            if (
-                not isinstance(message, OrderInstruction)
-                and (message.asset_id, message.time, message.request_id) in pending_commands
-            ):
-                raise ValueError("Duplicate pending exchange command identity")
+        cls._validate_venue_conflicts(
+            markets=markets, allowed=allowed, messages=validated, agent_id=agent_id, tick=tick
+        )
+        # Preserve the original outbox order and venue APIs. All conflicts
+        # are checked before the first instruction reaches a market.
         for message in validated:
             market = markets[message.asset_id]
             if isinstance(message, OrderInstruction):
@@ -148,6 +88,64 @@ class MarketMessageRouter:
                 )
             else:
                 market.submit_command(message)
+
+    @staticmethod
+    def _new_root(message: Instruction) -> int | None:
+        if isinstance(message, OrderInstruction):
+            return message.order_id
+        if isinstance(message, ModifyOrder):
+            return message.replacement_order_id
+        return None
+
+    @classmethod
+    def _validate_venue_conflicts(
+        cls,
+        *,
+        markets: Mapping[int, Security],
+        allowed: frozenset[int],
+        messages: tuple[Instruction, ...],
+        agent_id: int,
+        tick: int,
+    ) -> None:
+        # Probe each authorized ledger once with the complete candidate set.
+        # dict.keys() intersection uses the existing index without copying the
+        # full session ledger, and retains only actual collisions.
+        roots = tuple(cls._new_root(message) for message in messages)
+        root_ids = {root for root in roots if root is not None}
+        command_keys: dict[int, set[tuple[int, str]]] = {}
+        for message in messages:
+            if not isinstance(message, OrderInstruction):
+                command_keys.setdefault(message.asset_id, set()).add(
+                    (message.time, message.request_id)
+                )
+        root_conflicts: set[int] = set()
+        command_conflicts: set[tuple[int, int, str]] = set()
+        for asset_id in allowed:
+            market = markets[asset_id]
+            if root_ids:
+                root_conflicts.update(market._submitted_order_records.keys() & root_ids)
+            keys = command_keys.get(asset_id, ())
+            if root_ids or keys:
+                reserved, duplicates = market.event_queue.pending_routing_conflicts(
+                    agent_id=agent_id, current_time=tick, root_ids=root_ids, command_keys=keys
+                )
+                root_conflicts.update(reserved)
+                command_conflicts.update(
+                    (asset_id, time, request_id) for time, request_id in duplicates
+                )
+
+        # Report conflicts in the same original message order as before, with
+        # root conflicts taking precedence over command identity conflicts.
+        for message, new_root in zip(messages, roots, strict=True):
+            if new_root is not None and new_root in root_conflicts:
+                raise ValueError(
+                    "Root order ID has already been submitted or reserved in this session"
+                )
+            if (
+                not isinstance(message, OrderInstruction)
+                and (message.asset_id, message.time, message.request_id) in command_conflicts
+            ):
+                raise ValueError("Duplicate pending exchange command identity")
 
     @classmethod
     def prepare_decision(

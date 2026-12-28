@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections import defaultdict
 from decimal import Decimal
+from itertools import chain
 
+from marketsim.market.fourheap.exchange_events import Command, OwnOrderObservation
 from marketsim.market.market_data.participant_view import (
     CashBalanceView,
     CommandAcknowledgement,
@@ -36,11 +38,15 @@ class ParticipantViewPublisher:
         tick: int,
         previous_session_reports: ParticipantReports | None = None,
         report_cache: CompletedReportCache | None = None,
+        order_cache: ParticipantOrderViewCache | None = None,
+        order_batch: ParticipantOrderBatch | None = None,
         timings: PhaseTimings | None = None,
     ) -> ParticipantView:
         context = TickContext.require_owner(agent_id, tick=tick)
         if context is None or context.day != day or agent.agent_id != agent_id:
             raise RuntimeError("Private participant view requires its owner's decision context")
+        if order_cache is not None and order_cache.day != day:
+            raise RuntimeError("Participant order cache belongs to another session")
         timings = timings if timings is not None else PhaseTimings()
         positions = []
         with timings.measure("decision.observations.participant.positions"):
@@ -65,53 +71,42 @@ class ParticipantViewPublisher:
                         ),
                     )
                 )
-        orders = []
-        pending_commands = []
-        with timings.measure("decision.observations.participant.orders_and_pending"):
-            for asset_id, market in sorted(markets.items()):
-                if agent_id not in market.agents:
-                    continue
-                if market.status != "active" or market.current_day != day or not market.is_tradable:
-                    continue
-                with timings.measure("decision.observations.participant.open_orders"):
-                    for observation in market.own_open_orders(agent_id=agent_id, current_time=tick):
-                        # The root submission record contains the original immutable
-                        # limit price, including for all its split resting descendants.
-                        record = market._submitted_order_records[observation.root_order_id]
-                        if record["agent_id"] != agent_id:
-                            raise AssertionError("Own order observation references a foreign root")
-                        orders.append(
-                            OwnOrderView(
+        if order_batch is not None:
+            orders, pending_commands = order_batch.for_owner(agent_id=agent_id, day=day, tick=tick)
+        else:
+            orders = []
+            pending_commands = []
+            with timings.measure("decision.observations.participant.orders_and_pending"):
+                for asset_id, market in sorted(markets.items()):
+                    if agent_id not in market.agents:
+                        continue
+                    if (
+                        market.status != "active"
+                        or market.current_day != day
+                        or not market.is_tradable
+                    ):
+                        continue
+                    with timings.measure("decision.observations.participant.open_orders"):
+                        observations = market.own_open_orders(agent_id=agent_id, current_time=tick)
+                        orders.extend(
+                            cls._order_views(
+                                market=market,
                                 asset_id=asset_id,
-                                order_id=observation.order_id,
-                                root_order_id=observation.root_order_id,
-                                order_type=observation.order_type,
-                                price=cls._decimal(record["price"]),
-                                quantity=int(observation.quantity),
-                                arrival_tick=observation.time,
-                                valid_until=observation.valid_until,
-                                awaiting_arrival=observation.awaiting_arrival,
+                                agent_id=agent_id,
+                                observations=observations,
+                                cache=order_cache,
                             )
                         )
-                with timings.measure("decision.observations.participant.pending_commands"):
-                    for command in market.event_queue.own_pending_commands(
-                        agent_id=agent_id, current_time=tick
-                    ):
-                        new_price = getattr(command, "new_price", None)
-                        pending_commands.append(
-                            PendingCommandView(
+                    with timings.measure("decision.observations.participant.pending_commands"):
+                        commands = market.event_queue.own_pending_commands(
+                            agent_id=agent_id, current_time=tick
+                        )
+                        pending_commands.extend(
+                            cls._command_views(
                                 asset_id=asset_id,
-                                arrival_tick=command.time,
-                                request_id=command.request_id,
-                                command_type=type(command).__name__,
-                                root_order_id=getattr(command, "root_order_id", None),
-                                replacement_order_id=getattr(command, "replacement_order_id", None),
-                                new_price=cls._decimal(new_price)
-                                if new_price is not None
-                                else None,
-                                new_total_quantity=getattr(command, "new_total_quantity", None),
-                                resting_before_tick=getattr(command, "resting_before_tick", None),
-                                root_order_ids=getattr(command, "root_order_ids", None),
+                                agent_id=agent_id,
+                                commands=commands,
+                                cache=order_cache,
                             )
                         )
         with timings.measure("decision.observations.participant.completed_reports"):
@@ -139,6 +134,133 @@ class ParticipantViewPublisher:
             pending_commands=tuple(pending_commands),
             reports=reports,
         )
+
+    @classmethod
+    def _order_views(
+        cls,
+        *,
+        market,
+        asset_id: int,
+        agent_id: int,
+        observations: tuple[OwnOrderObservation, ...],
+        cache: ParticipantOrderViewCache | None,
+    ) -> tuple[OwnOrderView, ...]:
+        key = (asset_id, agent_id)
+        if not observations:
+            if cache is not None:
+                cache.orders.pop(key, None)
+                cache._order_images.pop(key, None)
+            return ()
+        records = market._submitted_order_records
+        previous = cache.orders.get(key, {}) if cache is not None else {}
+        image = cache._order_images.get(key) if cache is not None else None
+        if image is not None and cache._same_records(image[0], observations):
+            # The mutation index proves that membership/order fields did not
+            # change. Still verify the authoritative root ownership and exact
+            # original price, including in manually constructed fixtures.
+            for observation in observations:
+                record = records[observation.root_order_id]
+                if record["agent_id"] != agent_id:
+                    raise AssertionError("Own order observation references a foreign root")
+                if previous[observation.order_id][1] is not record["price"]:
+                    break
+            else:
+                return image[1]
+        current: dict[int, tuple[OwnOrderObservation, object, OwnOrderView]] = {}
+        views = []
+        for observation in observations:
+            # Always check the root owner. The observed price is the original
+            # limit, not a split descendant's price or an execution price.
+            record = records[observation.root_order_id]
+            if record["agent_id"] != agent_id:
+                raise AssertionError("Own order observation references a foreign root")
+            raw_price = record["price"]
+            old = previous.get(observation.order_id)
+            # Identity, not numeric equality: Decimal scale/sign and scalar
+            # representations must remain exact for the private transport.
+            if old is not None and old[0] is observation and old[1] is raw_price:
+                entry = old
+            else:
+                entry = (
+                    observation,
+                    raw_price,
+                    OwnOrderView(
+                        asset_id=asset_id,
+                        order_id=observation.order_id,
+                        root_order_id=observation.root_order_id,
+                        order_type=observation.order_type,
+                        price=cls._decimal(raw_price),
+                        quantity=int(observation.quantity),
+                        arrival_tick=observation.time,
+                        valid_until=observation.valid_until,
+                        awaiting_arrival=observation.awaiting_arrival,
+                    ),
+                )
+            if cache is not None:
+                current[observation.order_id] = entry
+            views.append(entry[2])
+        result = tuple(views)
+        if cache is not None:
+            # Drop no-longer-visible IDs rather than retaining session history.
+            cache.orders[key] = current
+            if image is not None and cache._same_records(image[1], result):
+                result = image[1]
+            cache._order_images[key] = (observations, result)
+        return result
+
+    @classmethod
+    def _command_views(
+        cls,
+        *,
+        asset_id: int,
+        agent_id: int,
+        commands: tuple[Command, ...],
+        cache: ParticipantOrderViewCache | None,
+    ) -> tuple[PendingCommandView, ...]:
+        partition_key = (asset_id, agent_id)
+        if not commands:
+            if cache is not None:
+                cache.commands.pop(partition_key, None)
+                cache._command_images.pop(partition_key, None)
+            return ()
+        previous = cache.commands.get(partition_key, {}) if cache is not None else {}
+        image = cache._command_images.get(partition_key) if cache is not None else None
+        if image is not None and cache._same_records(image[0], commands):
+            return image[1]
+        current: dict[tuple[int, str], tuple[Command, PendingCommandView]] = {}
+        views = []
+        for command in commands:
+            key = (command.time, command.request_id)
+            old = previous.get(key)
+            if old is not None and old[0] is command:
+                entry = old
+            else:
+                new_price = getattr(command, "new_price", None)
+                entry = (
+                    command,
+                    PendingCommandView(
+                        asset_id=asset_id,
+                        arrival_tick=command.time,
+                        request_id=command.request_id,
+                        command_type=type(command).__name__,
+                        root_order_id=getattr(command, "root_order_id", None),
+                        replacement_order_id=getattr(command, "replacement_order_id", None),
+                        new_price=cls._decimal(new_price) if new_price is not None else None,
+                        new_total_quantity=getattr(command, "new_total_quantity", None),
+                        resting_before_tick=getattr(command, "resting_before_tick", None),
+                        root_order_ids=getattr(command, "root_order_ids", None),
+                    ),
+                )
+            if cache is not None:
+                current[key] = entry
+            views.append(entry[1])
+        result = tuple(views)
+        if cache is not None:
+            cache.commands[partition_key] = current
+            if image is not None and cache._same_records(image[1], result):
+                result = image[1]
+            cache._command_images[partition_key] = (commands, result)
+        return result
 
     @classmethod
     def completed_reports(
@@ -282,6 +404,158 @@ class ParticipantViewPublisher:
             )
             for owner in arrivals.keys() | executions.keys() | acknowledgements.keys()
         }
+
+
+class ParticipantOrderBatch:
+    """One frozen-clock, coordinator-local publication; readers see only their own rows."""
+
+    def __init__(
+        self,
+        *,
+        day: int,
+        tick: int,
+        orders: dict[int, tuple[OwnOrderView, ...]],
+        commands: dict[int, tuple[PendingCommandView, ...]],
+    ) -> None:
+        self.day = day
+        self.tick = tick
+        self._orders = orders
+        self._commands = commands
+
+    def for_owner(
+        self, *, agent_id: int, day: int, tick: int
+    ) -> tuple[tuple[OwnOrderView, ...], tuple[PendingCommandView, ...]]:
+        context = TickContext.require_owner(agent_id, tick=tick)
+        if context is None or context.day != day or (day, tick) != (self.day, self.tick):
+            raise RuntimeError("Private order batch belongs to another decision clock")
+        return self._orders.get(agent_id, ()), self._commands.get(agent_id, ())
+
+
+class ParticipantOrderViewCache:
+    """Session-local immutable DTO reuse, scoped by venue and authenticated owner.
+
+    Source observations are themselves immutable. Retained references prove
+    identity without deep comparison, hashing, or reliance on mutable Orders.
+    The coordinator alone owns this cache; it is never sent to a worker.
+    """
+
+    def __init__(self, *, day: int) -> None:
+        self.day = day
+        self.orders: dict[
+            tuple[int, int], dict[int, tuple[OwnOrderObservation, object, OwnOrderView]]
+        ] = {}
+        self.commands: dict[
+            tuple[int, int], dict[tuple[int, str], tuple[Command, PendingCommandView]]
+        ] = {}
+
+        self._order_images: dict[
+            tuple[int, int], tuple[tuple[OwnOrderObservation, ...], tuple[OwnOrderView, ...]]
+        ] = {}
+        self._command_images: dict[
+            tuple[int, int], tuple[tuple[Command, ...], tuple[PendingCommandView, ...]]
+        ] = {}
+        self._owner_orders: dict[
+            int, tuple[tuple[tuple[OwnOrderView, ...], ...], tuple[OwnOrderView, ...]]
+        ] = {}
+        self._owner_commands: dict[
+            int, tuple[tuple[tuple[PendingCommandView, ...], ...], tuple[PendingCommandView, ...]]
+        ] = {}
+        self._published_tick: int | None = None
+
+    @staticmethod
+    def _same_records[T](before: tuple[T, ...], after: tuple[T, ...]) -> bool:
+        return before is after or (
+            len(before) == len(after) and all(a is b for a, b in zip(before, after, strict=True))
+        )
+
+    @classmethod
+    def _assemble[T](
+        cls,
+        groups: dict[int, list[tuple[T, ...]]],
+        previous: dict[int, tuple[tuple[tuple[T, ...], ...], tuple[T, ...]]],
+    ) -> dict[int, tuple[tuple[tuple[T, ...], ...], tuple[T, ...]]]:
+        result = {}
+        for owner, partitions in groups.items():
+            parts = tuple(partitions)
+            old = previous.get(owner)
+            if old is not None and cls._same_records(old[0], parts):
+                result[owner] = old
+            else:
+                rows = parts[0] if len(parts) == 1 else tuple(chain.from_iterable(parts))
+                result[owner] = (parts, rows)
+        return result
+
+    def publish(self, markets, *, tick: int, timings: PhaseTimings) -> ParticipantOrderBatch:
+        """Visit venues once, then only owners with nonempty order/command partitions.
+
+        All sources are derived from existing queue bucket invalidations and book
+        journals. Empty/disappearing partitions are dropped; registrations and
+        market eligibility are rechecked every barrier. Original asset ordering
+        is independent of journal, scheduling and worker order.
+        """
+        context = TickContext.require_coordinator_decision(tick=tick)
+        if context.day != self.day:
+            raise RuntimeError("Participant order cache belongs to another session")
+        if self._published_tick is not None and tick <= self._published_tick:
+            raise RuntimeError("Private orders must be published once per advancing tick")
+        order_groups: dict[int, list[tuple[OwnOrderView, ...]]] = defaultdict(list)
+        command_groups: dict[int, list[tuple[PendingCommandView, ...]]] = defaultdict(list)
+        seen_orders = set()
+        seen_commands = set()
+        for asset_id, market in sorted(markets.items()):
+            if (
+                market.status != "active"
+                or market.current_day != self.day
+                or not market.is_tradable
+                or not market.agents
+            ):
+                continue
+            orders, commands = market.private_observation_partitions(tick=tick)
+            with timings.measure("decision.observations.participant.open_orders"):
+                for owner, observations in orders.items():
+                    if owner not in market.agents:
+                        continue
+                    seen_orders.add((asset_id, owner))
+                    order_groups[owner].append(
+                        ParticipantViewPublisher._order_views(
+                            market=market,
+                            asset_id=asset_id,
+                            agent_id=owner,
+                            observations=observations,
+                            cache=self,
+                        )
+                    )
+            with timings.measure("decision.observations.participant.pending_commands"):
+                for owner, pending in commands.items():
+                    if owner not in market.agents:
+                        continue
+                    seen_commands.add((asset_id, owner))
+                    command_groups[owner].append(
+                        ParticipantViewPublisher._command_views(
+                            asset_id=asset_id,
+                            agent_id=owner,
+                            commands=pending,
+                            cache=self,
+                        )
+                    )
+
+        # Evict before assembling: expired/deregistered/closed partitions must
+        # not survive merely because they no longer occur in the sparse source.
+        for key in self.orders.keys() - seen_orders:
+            del self.orders[key]
+            self._order_images.pop(key, None)
+        for key in self.commands.keys() - seen_commands:
+            del self.commands[key]
+            self._command_images.pop(key, None)
+        self._owner_orders = self._assemble(order_groups, self._owner_orders)
+        self._owner_commands = self._assemble(command_groups, self._owner_commands)
+        self._published_tick = tick
+        return ParticipantOrderBatch(
+            day=self.day,
+            tick=tick,
+            orders={owner: image[1] for owner, image in self._owner_orders.items()},
+            commands={owner: image[1] for owner, image in self._owner_commands.items()},
+        )
 
 
 class CompletedReportCache:

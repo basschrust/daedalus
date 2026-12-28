@@ -10,16 +10,16 @@ import numpy as np  # noqa: F401 - legacy test patch target
 
 from marketsim.agent.agent import Agent
 from marketsim.agent.helpers.rng import choice, poisson, random_value
-from marketsim.market import FXRateProvider, Price
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
+from marketsim.market.fx_rate_provider import FXRateProvider
 from marketsim.market.gateway.messages import OrderInstruction
-from marketsim.market.instruments.security import Security
 from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.observation_requirements import (
     ObservationChannel,
     ObservationRequest,
 )
+from marketsim.market.price import Price
 from marketsim.market.private_values.private_values import PrivateValues
 
 if TYPE_CHECKING:
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from database.connectors.duckdb_storage import Repository
 
     from marketsim.market.gateway.market_gateway import MarketGateway
+    from marketsim.market.instruments.security import Security
     from marketsim.market.market_data.market_view import MarketView
     from marketsim.market.market_data.participant_view import ParticipantView
 

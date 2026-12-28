@@ -40,6 +40,7 @@ from marketsim.market.market_data.lifecycle_view import (
     MarketClosingMetrics,
     RegisteredParticipant,
 )
+from marketsim.market.market_data.resting_observations import RestingObservationIndex
 from marketsim.market.order_flow_reconciliation import reconcile_order_flow, summarize_failures
 from marketsim.market.price import Price, tick_for_price
 from marketsim.plot.candle import plot_candlestick
@@ -59,8 +60,8 @@ from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
     from marketsim.database.connectors.duckdb_storage import Repository
-    from marketsim.market import Index
     from marketsim.market.fourheap import MatchedOrder, Order
+    from marketsim.market.instruments.index import Index
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,36 +287,64 @@ class Security(ABC):
         context = TickContext.require_owner(agent_id, tick=current_time)
         if self.status != "active" or not self.is_tradable:
             return ()
-        # Pending instructions may change during standalone decision dispatch;
-        # always read the current authenticated owner's inbox.
-        pending = {
-            order.order_id: order
-            for order in self.event_queue.own_pending_orders(
-                agent_id=agent_id, current_time=current_time
-            )
-        }
+        pending = self.event_queue.own_pending_orders(agent_id=agent_id, current_time=current_time)
+        resting: tuple[OwnOrderObservation, ...] = ()
         if self.order_book is not None:
-            # The managed preparation/decision barrier freezes the resting
-            # book. Partition it once per tick, never return peer observations.
-            cache = getattr(self, "_resting_observation_cache", None)
-            clock = (context.day, current_time) if context is not None else None
-            if context is not None and cache is not None and cache[0] == clock:
-                resting = cache[1]
+            if context is not None:
+                # The matching and preparation barriers have completed. Read
+                # only net resting changes, once for this market/tick.
+                resting = self._resting_index(day=context.day).for_owner(
+                    agent_id=agent_id, tick=current_time
+                )
             else:
-                resting: dict[int, dict[int, OwnOrderObservation]] = defaultdict(dict)
-                for order in self.order_book.resting_orders():
-                    if (
-                        (context is not None or order.agent_id == agent_id)
-                        and order.quantity > 0
-                        and (order.valid_until is None or order.valid_until >= current_time)
-                    ):
-                        resting[order.agent_id][order.order_id] = OwnOrderObservation.from_order(
-                            order, awaiting_arrival=False
-                        )
-                if context is not None:
-                    self._resting_observation_cache = (clock, resting)
-            pending.update(resting.get(agent_id, {}))
-        return tuple(pending[order_id] for order_id in sorted(pending))
+                # Standalone books may be mutated directly by their owner.
+                resting = tuple(
+                    OwnOrderObservation.from_order(order, awaiting_arrival=False)
+                    for order in self.order_book.resting_orders()
+                    if order.agent_id == agent_id
+                    and order.quantity > 0
+                    and (order.valid_until is None or order.valid_until >= current_time)
+                )
+        if context is not None and not pending:
+            return resting
+        return Security._merge_open_orders(pending=pending, resting=resting)
+
+    def _resting_index(self, *, day: int) -> RestingObservationIndex:
+        cache = getattr(self, "_resting_observation_cache", None)
+        if cache is None or cache.book is not self.order_book:
+            cache = RestingObservationIndex(book=self.order_book, day=day)
+            self._resting_observation_cache = cache
+        if cache.day != day:
+            raise RuntimeError("Resting observation belongs to another session")
+        return cache
+
+    @staticmethod
+    def _merge_open_orders(
+        *, pending: tuple[OwnOrderObservation, ...], resting: tuple[OwnOrderObservation, ...]
+    ) -> tuple[OwnOrderObservation, ...]:
+        # Preserve the old sorted-ID union, including resting precedence.
+        orders = {order.order_id: order for order in pending}
+        orders.update((order.order_id, order) for order in resting)
+        return tuple(orders[identity] for identity in sorted(orders))
+
+    def private_observation_partitions(
+        self, *, tick: int
+    ) -> tuple[dict[int, tuple[OwnOrderObservation, ...]], dict[int, tuple[Command, ...]]]:
+        """Coordinator-only, sparse read after preparation and before any outbox routes."""
+        context = TickContext.require_coordinator_decision(tick=tick)
+        if self.status != "active" or not self.is_tradable or self.current_day != context.day:
+            return {}, {}
+        pending, commands = self.event_queue.pending_observation_partitions(tick=tick)
+        resting = (
+            self._resting_index(day=context.day).owner_partitions(tick=tick)
+            if self.order_book is not None
+            else {}
+        )
+        # The resting index already holds the sorted immutable tuple unchanged
+        # until that owner is affected by a book mutation.
+        for owner, rows in pending.items():
+            resting[owner] = self._merge_open_orders(pending=rows, resting=resting.get(owner, ()))
+        return resting, commands
 
     @property
     def _audit(self) -> ExchangeAudit:
@@ -662,7 +691,6 @@ class Security(ABC):
         self._audit.asset_id = self.asset_id
         self._audit.day = self.current_day
         self._audit.tick = current_time
-        self._resting_observation_cache = None
         if expire_orders and self.status == "active" and self.order_book is not None:
             self.cancel_outdated_orders(current_time=current_time)
 
@@ -809,6 +837,7 @@ class Security(ABC):
         self.logger.info("Resetting market...")
         self.order_book = self._create_order_book()
         self.event_queue = EventQueue(asset_id=self.asset_id)
+        self._resting_observation_cache = None
         self.matched_orders = []
 
     def record_volume_and_price(self, matched_order: MatchedOrder) -> None:

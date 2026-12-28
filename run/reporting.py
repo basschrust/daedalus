@@ -15,6 +15,21 @@ from marketsim.database.registry_metadata import (
     write_timing,
 )
 
+
+def _is_simulation_entrypoint() -> bool:
+    """Recognize the package CLI both during import and during execution."""
+    entry = Path(sys.argv[0])
+    if entry.name == "simulation_main.py" or (
+        entry.name == "__main__.py" and entry.parent.name == "simulation_main"
+    ):
+        return True
+    # runpy imports the package before setting argv[0] to its __main__.py.
+    return sys.argv[0] == "-m" and any(
+        flag == "-m" and module == "run.simulation_main"
+        for flag, module in zip(sys.orig_argv, sys.orig_argv[1:])
+    )
+
+
 _PROCESS_STARTED = perf_counter()
 _PROCESS_STARTED_AT = utc_now()
 _ROOT = Path(__file__).resolve().parents[1]
@@ -22,7 +37,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 # an old run. Ensemble workers use their parent's durable timing record instead.
 _SOURCE_COMMIT = (
     git_commit(_ROOT)
-    if Path(sys.argv[0]).name == "simulation_main.py"
+    if _is_simulation_entrypoint()
     and "DAEDALUS_ENSEMBLE_WORKER" not in os.environ
     and "DAEDALUS_BENCHMARK_WORKER" not in os.environ
     and "PYTEST_CURRENT_TEST" not in os.environ
@@ -32,7 +47,7 @@ _SOURCE_COMMIT = (
 
 def _source_scenario_from_command_line() -> str | None:
     """Use the selected source YAML rather than the frozen run-file name."""
-    if Path(sys.argv[0]).name != "simulation_main.py":
+    if not _is_simulation_entrypoint():
         return None
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("config", nargs="?")

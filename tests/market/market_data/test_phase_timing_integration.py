@@ -197,7 +197,11 @@ def test_phase_profiling_preserves_real_matching_and_records_phase_totals(
     for phase in ("preparation", "decision", "seal", "execution", "settlement", "valuation"):
         assert rows[phase]["calls"] == 2
     assert rows["tick.total"]["calls"] == 2
-    assert rows["decision.observations.participant"]["calls"] == 4
+    # Two participant captures per tick plus one coordinator-only order batch.
+    assert rows["decision.observations.participant"]["calls"] == 6
+    assert rows["decision.observations.participant.orders_and_pending"]["calls"] == 2
+    assert rows["decision.observations.participant.open_orders"]["calls"] == 2
+    assert rows["decision.observations.participant.pending_commands"]["calls"] == 2
     assert rows["decision.strategy"]["calls"] == 4
     assert rows["decision.strategy.Participant"]["calls"] == 4
     assert rows["decision.routing"]["calls"] == 4

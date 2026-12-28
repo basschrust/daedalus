@@ -21,6 +21,7 @@ from marketsim.simulator.market_backend import SerialMarketExecutionBackend
 from marketsim.simulator.market_executor import ProcessMarketExecutionBackend
 from marketsim.simulator.shared_public_frame import SharedPublicFrame, SharedPublicFrameWriter
 from marketsim.simulator.simulator import Simulator
+from tests.reference_snapshot import ReferenceSnapshot
 
 
 def mixed_simulator(*, output_dir: Path) -> Simulator:
@@ -222,6 +223,7 @@ def experiment(
     market_workers: int = 1,
     market_backend: str = "auto",
     resume_market_workers: int | None = None,
+    native_profile_by_day: tuple[tuple[int, str], ...] | None = None,
 ) -> tuple:
     monkeypatch.setenv("DAEDALUS_AGENT_BACKEND", backend)
     monkeypatch.setenv("DAEDALUS_PUBLIC_OBSERVATION_TRANSPORT", public_transport)
@@ -250,6 +252,10 @@ def experiment(
         schedules: dict[int, DecisionWorkloadSchedule] = {}
         next_schedule: DecisionWorkloadSchedule | None = None
         for day in range(2):
+            if native_profile_by_day is not None:
+                every, scopes = native_profile_by_day[day]
+                monkeypatch.setenv("DAEDALUS_PROFILE_NATIVE_EVERY", str(every))
+                monkeypatch.setenv("DAEDALUS_PROFILE_NATIVE_SCOPES", scopes)
             sim.sod(day=day)
             for tick in range(10):
                 sim.step()
@@ -326,6 +332,8 @@ def experiment(
                 # A periodic checkpoint must exclude it without stopping it.
                 state = cloudpickle.loads(_serialize_state(sim, next_day=1))
                 assert state["simulator"]._agent_decision_executor is None
+                assert state["simulator"]._phase_timings is None
+                assert sim._phase_timings is not None
                 assert sim._agent_decision_executor is executor
                 assert executor.worker_pids == pids
             if day == 0 and market_spawned:
@@ -479,11 +487,24 @@ def experiment(
         sim.repository.connection.close()
 
 
+@pytest.fixture(scope="module")
+def mixed_serial_reference(tmp_path_factory: pytest.TempPathFactory) -> ReferenceSnapshot[tuple]:
+    root = tmp_path_factory.mktemp("mixed_serial_reference")
+    with pytest.MonkeyPatch.context() as settings:
+        settings.setenv("RECONCILE_ACCOUNTING", "true")
+        settings.setenv("DAEDALUS_PROFILE_NATIVE", "false")
+        result = experiment(root=root, workers=1, monkeypatch=settings)
+    assert not (root / "native_component_timings.csv").exists()
+    return ReferenceSnapshot.capture(result=result)
+
+
 def test_spawn_all_builtin_strategies_match_sequential(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mixed_serial_reference: ReferenceSnapshot[tuple],
 ) -> None:
     monkeypatch.setenv("RECONCILE_ACCOUNTING", "true")
-    sequential = experiment(root=tmp_path / "serial", workers=1, monkeypatch=monkeypatch)
+    sequential = mixed_serial_reference.restore()
     parallel = experiment(
         root=tmp_path / "spawn", workers=4, monkeypatch=monkeypatch, force_rebalance=True
     )
@@ -495,6 +516,91 @@ def test_spawn_all_builtin_strategies_match_sequential(
         profile=False,
     )
     assert unprofiled == sequential
+
+
+def test_native_component_profile_preserves_economics_and_worker_scopes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mixed_serial_reference: ReferenceSnapshot[tuple],
+) -> None:
+    monkeypatch.setenv("RECONCILE_ACCOUNTING", "true")
+    reference = mixed_serial_reference.restore()
+    monkeypatch.setenv("DAEDALUS_PROFILE_NATIVE", "true")
+    root = tmp_path / "native_profile"
+    result = experiment(
+        root=root,
+        workers=2,
+        market_workers=2,
+        public_transport="shared",
+        monkeypatch=monkeypatch,
+    )
+    assert result == reference
+    rows = pd.read_csv(root / "native_component_timings.csv")
+    assert set(rows.scope) == {
+        "coordinator.tick",
+        "coordinator.sod",
+        "coordinator.eod",
+        "agent_worker.decision",
+        "market_worker.prepare",
+        "market_worker.match",
+    }
+    assert set(rows.day) == {0, 1}
+    assert (rows.calls > 0).all()
+    assert (rows.self_cpu_seconds >= 0).all()
+    assert (
+        rows.loc[rows.scope == "market_worker.match", "function"]
+        .str.contains("PythonMatchingBackend.match", regex=False)
+        .any()
+    )
+    assert (
+        rows.loc[rows.scope == "agent_worker.decision", "function"]
+        .str.contains("HBLAgent.take_action", regex=False)
+        .any()
+    )
+
+
+def test_sampled_native_profile_preserves_economics_and_refreshes_persistent_workers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mixed_serial_reference: ReferenceSnapshot[tuple],
+) -> None:
+    monkeypatch.setenv("RECONCILE_ACCOUNTING", "true")
+    monkeypatch.setenv("DAEDALUS_PROFILE_NATIVE", "true")
+    root = tmp_path / "sampled"
+    result = experiment(
+        root=root,
+        workers=3,
+        market_workers=2,
+        public_transport="shared",
+        force_rebalance=True,
+        native_profile_by_day=((3, "all"), (4, "coordinator.tick,market_worker.match")),
+        monkeypatch=monkeypatch,
+    )
+    assert result == mixed_serial_reference.restore()
+    coverage = pd.read_csv(root / "native_component_coverage.csv").set_index(["day", "scope"])
+    expected = {
+        "coordinator.tick": (10, 4, 3),
+        "coordinator.sod": (1, 1, 1),
+        "coordinator.eod": (1, 1, 1),
+        "agent_worker.decision": (30, 12, 3),
+        "market_worker.prepare": (20, 8, 3),
+        "market_worker.match": (20, 8, 3),
+    }
+    columns = ["total_invocations", "sampled_invocations", "sample_every"]
+    assert len(coverage) == 12
+    for scope, counts in expected.items():
+        assert tuple(coverage.loc[(0, scope), columns]) == counts
+        assert coverage.loc[(0, scope), "selected"] == 1
+        selected = scope in {"coordinator.tick", "market_worker.match"}
+        assert coverage.loc[(1, scope), "selected"] == int(selected)
+        assert tuple(coverage.loc[(1, scope), columns]) == (
+            counts[0],
+            counts[0] * 3 // 10 if selected else 0,
+            1 if scope in {"coordinator.sod", "coordinator.eod"} else 4,
+        )
+    rows = pd.read_csv(root / "native_component_timings.csv")
+    assert set(rows.loc[rows.day == 0, "scope"]) == set(expected)
+    assert set(rows.loc[rows.day == 1, "scope"]) == {"coordinator.tick", "market_worker.match"}
 
 
 def test_explicit_backends_match_all_builtin_strategies(
@@ -537,10 +643,12 @@ def test_shared_public_transport_reduces_actual_request_bytes(
 
 
 def test_spawn_market_workers_match_sequential(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mixed_serial_reference: ReferenceSnapshot[tuple],
 ) -> None:
     monkeypatch.setenv("RECONCILE_ACCOUNTING", "true")
-    sequential = experiment(root=tmp_path / "serial", workers=1, monkeypatch=monkeypatch)
+    sequential = mixed_serial_reference.restore()
     for count, agents in ((2, 1), (3, 2), (9, 1)):
         parallel = experiment(
             root=tmp_path / f"markets_{count}_agents_{agents}",

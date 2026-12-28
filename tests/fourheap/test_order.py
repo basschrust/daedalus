@@ -2,9 +2,11 @@ import math
 
 import pytest
 
-from marketsim.market import Price, Security, Stock
+from marketsim.market import Price
 from marketsim.market.fourheap import FourHeap
 from marketsim.market.fourheap.order import Order
+from marketsim.market.instruments.security import Security
+from marketsim.market.instruments.stock import Stock
 
 BUY = 1
 SELL = -1

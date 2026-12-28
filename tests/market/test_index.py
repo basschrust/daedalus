@@ -1,4 +1,5 @@
-from marketsim.market import Index, Price
+from marketsim.market import Price
+from marketsim.market.instruments.index import Index
 
 ################    test functions         ###################
 

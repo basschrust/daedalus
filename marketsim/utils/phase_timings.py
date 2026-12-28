@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter_ns, process_time_ns
 
+from marketsim.utils.native_component_profile import NativeComponentProfile, NativeProfileSettings
+
 
 @dataclass(slots=True)
 class _TimingStats:
@@ -141,9 +143,16 @@ class PhaseTimings:
         "phase_timing_report_context", default=None
     )
 
-    def __init__(self, *, enabled: bool = False) -> None:
+    def __init__(
+        self, *, enabled: bool = False, native_settings: NativeProfileSettings | None = None
+    ) -> None:
         self.enabled = enabled
         self.day: int | None = None
+        self._native = (
+            NativeComponentProfile(settings=native_settings)
+            if enabled and native_settings is not None
+            else None
+        )
         self._stats: dict[str, _TimingStats] = {}
         self._children: list[tuple[int, int]] = []
         self._worker_stats: dict[int, tuple[int, tuple[tuple[int, str], ...], PhaseTimings]] = {}
@@ -168,6 +177,7 @@ class PhaseTimings:
         self.__dict__.setdefault("_worker_ticks", [])
         self.__dict__.setdefault("_market_traffic", {})
         self.__dict__.setdefault("_decision_traffic", {})
+        self.__dict__.setdefault("_native", None)
 
     @classmethod
     def for_simulator(cls, simulator, *, refresh: bool = False) -> PhaseTimings:
@@ -176,7 +186,16 @@ class PhaseTimings:
             raw = os.environ.get(cls.ENV_VAR, "false").strip().lower()
             if raw not in {"1", "true", "yes", "on", "0", "false", "no", "off", ""}:
                 raise ValueError(f"{cls.ENV_VAR} must be a boolean")
-            timings = cls(enabled=raw in {"1", "true", "yes", "on"})
+            enabled = raw in {"1", "true", "yes", "on"}
+            native_requested = NativeComponentProfile.requested()
+            if not enabled and native_requested:
+                raise ValueError(f"{NativeComponentProfile.ENV_VAR} requires {cls.ENV_VAR}=true")
+            timings = cls(
+                enabled=enabled,
+                native_settings=(
+                    NativeComponentProfile.settings_from_environment() if native_requested else None
+                ),
+            )
             simulator._phase_timings = timings
         return timings
 
@@ -185,6 +204,8 @@ class PhaseTimings:
             raise RuntimeError("Cannot reset timings inside a measured operation")
         self.day = day
         self._stats.clear()
+        if self._native is not None:
+            self._native.clear()
         self._worker_stats = {}
         self._worker_ticks = []
         self._market_traffic = {}
@@ -203,6 +224,21 @@ class PhaseTimings:
     def report_measure(cls, stage: str) -> AbstractContextManager[None]:
         report = cls._report_context.get()
         return report[0].measure(f"{report[1]}.{stage}") if report else nullcontext()
+
+    @property
+    def native_settings(self) -> NativeProfileSettings | None:
+        """Send the coordinator's session settings, not the worker's environment."""
+        return self._native.settings if self._native is not None else None
+
+    def profile_native(
+        self, *, scope: str, tick: int | None = None
+    ) -> AbstractContextManager[None]:
+        """Capture a selected disjoint scope on its logical sampling clock."""
+        return (
+            self._native.capture(scope=scope, tick=tick)
+            if self._native is not None
+            else nullcontext()
+        )
 
     def measure(self, stage: str) -> AbstractContextManager[None]:
         return self._measure(stage) if self.enabled else nullcontext()
@@ -371,6 +407,8 @@ class PhaseTimings:
             return
         if self.day != worker.day or worker._children:
             raise ValueError("Worker timings must belong to the current completed tick")
+        if self._native is not None and worker._native is not None:
+            self._native.merge(worker=worker._native)
         for stage, source in worker._stats.items():
             target = self._stats.setdefault(stage, _TimingStats())
             target.calls += source.calls
@@ -421,8 +459,28 @@ class PhaseTimings:
         output_dir = Path(output_dir)
         files = [(self.FILENAME, self.rows(), self.COLUMNS, ("stage",), self.LEGACY_COLUMNS)]
         if self.day != -1:
+            files.append(
+                (
+                    NativeComponentProfile.FILENAME,
+                    self._native.rows(day=self.day) if self._native is not None else [],
+                    NativeComponentProfile.COLUMNS,
+                    NativeComponentProfile.SORT_FIELDS,
+                    None,
+                )
+            )
             files.extend(
                 (
+                    (
+                        NativeComponentProfile.COVERAGE_FILENAME,
+                        (
+                            self._native.coverage_rows(day=self.day)
+                            if self._native is not None
+                            else []
+                        ),
+                        NativeComponentProfile.COVERAGE_COLUMNS,
+                        ("scope",),
+                        None,
+                    ),
                     (
                         self.DECISION_IPC_FILENAME,
                         self.decision_traffic_rows(),
@@ -495,7 +553,11 @@ class PhaseTimings:
                 int(row["day"]) == -1,
                 int(row["day"]),
                 *(
-                    str(row[field]) if field in ("stage", "transport") else int(row[field])
+                    (
+                        str(row[field])
+                        if field in ("stage", "transport", "scope", "module", "function")
+                        else int(row[field])
+                    )
                     for field in sort_fields
                 ),
             )

@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING
 from marketsim.agent.agent import Agent
 from marketsim.agent.helpers.hbl_optimizer import HBLPriceOptimizer
 from marketsim.agent.helpers.rng import choice, random_value
-from marketsim.market import FXRateProvider
 from marketsim.market.fourheap.constants import BUY, SELL
+from marketsim.market.fx_rate_provider import FXRateProvider
 from marketsim.market.gateway.market_gateway import MarketGateway
 from marketsim.market.market_data.lifecycle_view import InstrumentLifecycleView
 from marketsim.market.market_data.market_view import MarketView

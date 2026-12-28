@@ -217,3 +217,97 @@ def test_capture_is_restricted_to_preparation_in_managed_ticks():
         with controller.actor(11):
             with pytest.raises(RuntimeError):
                 MarketViewPublisher.capture(market, day=0, tick=0)
+
+
+def test_incremental_capture_matches_fresh_capture_and_retains_only_exact_records():
+    market = market_fixture()
+    market.order_book.insert(order(1, 98, 3, 1))
+    market.order_book.insert(order(2, 99, 2, 1))
+    market.order_book.insert(order(3, 101, 4, -1))
+    for tick in range(65):
+        market._executions.extend(
+            {"day": 0, "time_tick": tick, "price": Decimal("100.00"), "quantity": 3}
+            for _ in range(2)
+        )
+        market.traded_prices[tick] = {
+            "open": Price(100),
+            "high": Price(101),
+            "low": Price(99),
+            "close": Decimal("100.00"),
+            "volume": 6,
+        }
+    previous = MarketViewPublisher.capture(market, day=0, tick=65)
+    original = repr(previous)
+    # Change one book level, keep another level while shifting its rank,
+    # and remove the ask. Update a retained print and bar by Decimal
+    # representation only, not numeric value.
+    market.order_book.buy_unmatched.remove(2)
+    market.order_book.insert(order(4, 97, 8, 1))
+    market.order_book.sell_unmatched.remove(3)
+    market._executions[-1]["price"] = Decimal("100.0")
+    market._executions.extend(
+        {"day": 0, "time_tick": 65, "price": Decimal("100.00"), "quantity": 3} for _ in range(2)
+    )
+    market.traded_prices[64]["close"] = Decimal("100.0")
+    market.traded_prices[65] = market.traded_prices[63].copy()
+    # A missing bar must never be restored from an old snapshot.
+    market.traded_prices.pop(62)
+    actual = MarketViewPublisher.capture(market, day=0, tick=66, previous=previous)
+    expected = MarketViewPublisher.capture(market, day=0, tick=66)
+    assert repr(actual) == repr(expected)
+    assert repr(previous) == original
+    assert actual.order_book.bids[0] is previous.order_book.bids[1]
+    assert actual.order_book.asks == ()
+    old_bars = {bar.tick: bar for bar in previous.recent_bars}
+    for bar in actual.recent_bars:
+        if bar.tick in old_bars and bar.tick != 64:
+            assert bar is old_bars[bar.tick]
+    assert actual.recent_bars[-2].close.as_tuple() == Decimal("100.0").as_tuple()
+    assert actual.recent_trades[0] is previous.recent_trades[2]
+    assert actual.recent_trades[-3].price.as_tuple() == Decimal("100.0").as_tuple()
+    assert_value_tree(actual)
+
+    # A deliberately reordered/corrected tape must remain lossless.
+    market._executions[-4:] = list(reversed(market._executions[-4:]))
+    market._executions[-2]["quantity"] = 9
+    actual = MarketViewPublisher.capture(market, day=0, tick=67, previous=actual)
+    assert repr(actual) == repr(MarketViewPublisher.capture(market, day=0, tick=67))
+
+
+def test_incremental_capture_never_carries_prior_session_or_inactive_depth():
+    market = market_fixture()
+    market.order_book.insert(order(1, 98, 3, 1))
+    old = MarketViewPublisher.capture(market, day=0, tick=0)
+    market.status = "expired"
+    expired = MarketViewPublisher.capture(market, day=0, tick=1, previous=old)
+    assert not expired.is_tradable and not expired.order_book.bids
+    assert not expired.recent_trades and not expired.recent_bars
+    market.status = "active"
+    market.current_day = 1
+    opened = MarketViewPublisher.capture(market, day=1, tick=0, previous=old)
+    assert repr(opened) == repr(MarketViewPublisher.capture(market, day=1, tick=0))
+    assert opened.order_book.bids[0] is not old.order_book.bids[0]
+
+
+def test_incremental_depth_rechecks_decimal_representation_and_aggregate_counts():
+    # A custom fixture can provide different Decimal scales at the same
+    # numeric price; the old aggregation's first representation is preserved.
+    rows = (SimpleNamespace(price=Decimal("98.00"), quantity=3),)
+    first = MarketViewPublisher._levels(rows, reverse=True)
+    rows[0].price = Decimal("98.0")
+    second = MarketViewPublisher._levels(rows, reverse=True, previous=first)
+    assert second[0].price.as_tuple() == Decimal("98.0").as_tuple()
+    assert second[0] is not first[0]
+    third = MarketViewPublisher._levels(rows, reverse=True, previous=second)
+    assert third is second
+    fourth = MarketViewPublisher._levels(
+        (
+            SimpleNamespace(price=Decimal("98.0"), quantity=1),
+            SimpleNamespace(price=Decimal("98.0"), quantity=2),
+        ),
+        reverse=True,
+        previous=third,
+    )
+    assert fourth[0].quantity == third[0].quantity
+    assert fourth[0].order_count == 2
+    assert fourth[0] is not third[0]

@@ -3,8 +3,10 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 import pandas as pd
 
 if TYPE_CHECKING:
-    from marketsim.agent import Agent
-    from marketsim.market import Future, Index, Security
+    from marketsim.agent.agent import Agent
+    from marketsim.market.instruments.future import Future
+    from marketsim.market.instruments.index import Index
+    from marketsim.market.instruments.security import Security
 
 
 @runtime_checkable

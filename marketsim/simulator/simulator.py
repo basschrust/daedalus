@@ -13,30 +13,34 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
-from marketsim.agent import (
-    Agent,
-    HBLAgent,
-    IndexFuturesArbitrageAgent,
-    MMZOHAgent,
-    MomentumAgent,
-    NoiseAgent,
-    OptionMMZOHAgent,
-    PassiveAgent,
-    RelativeMomentumAgent,
-    SpoofingAgent,
-    WashTradingAgent,
-    ZIAgentNotInformed,
-)
+from marketsim.agent.agent import Agent
+from marketsim.agent.arbitrageur import IndexFuturesArbitrageAgent
+from marketsim.agent.hbl_agent import HBLAgent
 from marketsim.agent.helpers.rng import logical_tick
+from marketsim.agent.market_maker_zoh import MMZOHAgent
+from marketsim.agent.momentum import MomentumAgent
+from marketsim.agent.noise_agent import NoiseAgent
+from marketsim.agent.option_market_maker_zoh import OptionMMZOHAgent
+from marketsim.agent.passive_agent import PassiveAgent
 from marketsim.agent.regime_trader import RegimeTraderAgent
+from marketsim.agent.relative_momentum_agent import RelativeMomentumAgent
+from marketsim.agent.spoofing import SpoofingAgent
+from marketsim.agent.washtrading import WashTradingAgent
+from marketsim.agent.zi_not_informed import ZIAgentNotInformed
 from marketsim.analysis.report import MarketRealismReport
 from marketsim.database.connectors.duckdb_batch import DuckDBBatch
 from marketsim.database.connectors.duckdb_storage import Repository as DuckDBRepository
 from marketsim.database.market_fingerprint import market_outcome_fingerprints
 from marketsim.database.repositories.factory import create_repository
 from marketsim.loggers.basic import SubjectLogger, terminal
-from marketsim.market import Future, FXRateProvider, Index, Option, Price, Security, Stock
-from marketsim.market.gateway.router import MarketMessageRouter, PreparedDecision
+from marketsim.market.fx_rate_provider import FXRateProvider
+from marketsim.market.gateway.prepared_decision import PreparedDecision
+from marketsim.market.gateway.router import MarketMessageRouter
+from marketsim.market.instruments.future import Future
+from marketsim.market.instruments.index import Index
+from marketsim.market.instruments.option import Option
+from marketsim.market.instruments.security import Security
+from marketsim.market.instruments.stock import Stock
 from marketsim.market.knowledge import HistoricalMarketData, MarketKnowledge
 from marketsim.market.market_data import MarketView, ParticipantReports
 from marketsim.market.market_data.lifecycle_view import (
@@ -44,8 +48,10 @@ from marketsim.market.market_data.lifecycle_view import (
     MarketClosingMetrics,
 )
 from marketsim.market.market_data.observation_service import ObservationService
+from marketsim.market.market_data.participant_publisher import ParticipantOrderViewCache
 from marketsim.market.market_data.price_publication import MarketPricePublisher
 from marketsim.market.market_data.strategy_inputs_publisher import StrategyInputsPublisher
+from marketsim.market.price import Price
 from marketsim.market.volume_regime import VolumeRegime
 from marketsim.plot.execution_volumes import plot_execution_volumes_by_asset
 from marketsim.plot.group_flows import plot_group_flows
@@ -921,6 +927,7 @@ class Simulator:
         getcontext()  # Initialize the caller's Decimal context before copying it.
         timings = observations.timings
         try:
+            observations.prepare_private_orders(self.markets)
             for agent_id, agent in self.agents.items():
                 with controller.actor(agent_id), logical_tick(day=self.day, tick=tick):
                     decision = MarketMessageRouter.prepare_decision(
@@ -984,14 +991,23 @@ class Simulator:
         timings = PhaseTimings.for_simulator(self)
         if timings.day != self.day:
             timings.begin_day(self.day)
-        with timings.measure("tick.total"):
+        with (
+            timings.measure("tick.total"),
+            timings.profile_native(scope="coordinator.tick", tick=self.current_time),
+        ):
             tick = self.current_time
             accounting = getattr(self, "_accounting_audit", None)
+            order_cache = getattr(self, "_participant_order_view_cache", None)
+            if order_cache is None or order_cache.day != self.day:
+                order_cache = self._participant_order_view_cache = ParticipantOrderViewCache(
+                    day=self.day
+                )
             observations = ObservationService(
                 day=self.day,
                 tick=tick,
                 timings=timings,
                 pool_positions=self._pool_positions(),
+                order_cache=order_cache,
             )
             active_markets = [
                 market for market in self.markets.values() if market.status == "active"
@@ -1032,7 +1048,9 @@ class Simulator:
                             MarketPricePublisher.require_completed(
                                 markets=self.markets, day=self.day, tick=tick - 1
                             )
-                        self._market_views = observations.capture_public(self.markets)
+                        self._market_views = observations.capture_public(
+                            self.markets, previous=self.market_views
+                        )
 
             # DECISION: all agents see the same completed exchange state. They can
             # enqueue their own commands, but cannot execute or read peer inboxes.
@@ -1300,7 +1318,10 @@ class Simulator:
         controller = SessionController(day=day, opening=True)
         self._session_state = "opening"
         try:
-            with timings.measure("start_of_day"):
+            with (
+                timings.measure("start_of_day"),
+                timings.profile_native(scope="coordinator.sod"),
+            ):
                 with (
                     timings.measure("sod.session_initialization"),
                     controller.phase(SessionPhase.SESSION_INITIALIZATION),
@@ -1309,6 +1330,7 @@ class Simulator:
                     self.day = day
                     self.current_time = 0
                     self._market_views = {}
+                    self._participant_order_view_cache = None
                     market_order = SessionMarketOrder.ordered(self.markets)
                     self._market_publication_order = market_order
 
@@ -1387,13 +1409,17 @@ class Simulator:
         )
         self._session_state = "closing"
         try:
-            with timings.measure("end_of_day.total"):
+            with (
+                timings.measure("end_of_day.total"),
+                timings.profile_native(scope="coordinator.eod"),
+            ):
                 with (
                     timings.measure("eod.market_close"),
                     controller.phase(SessionPhase.MARKET_CLOSE),
                 ):
                     self.logger.info(f"\nStarting End-of-Day procedure day: {day} ...")
                     self._market_views = {}
+                    self._participant_order_view_cache = None
                     market_order = SessionMarketOrder.ordered(self.markets)
                     for market in self.markets.values():
                         market.close_session()

@@ -20,13 +20,13 @@ from marketsim.agent.strategies.relative_momentum import (
     equal_weight_targets,
     rank_momentum,
 )
-from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
 from marketsim.market.market_data.observation_requirements import (
     ObservationChannel,
     ObservationRequest,
 )
+from marketsim.market.price import Price
 
 if TYPE_CHECKING:
     from collections.abc import Mapping

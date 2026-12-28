@@ -6,16 +6,33 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from marketsim.agent import Agent, HBLAgent, MMZOHAgent, MomentumAgent, NoiseAgent
+from marketsim.agent.agent import Agent
+from marketsim.agent.hbl_agent import HBLAgent
+from marketsim.agent.market_maker_zoh import MMZOHAgent
+from marketsim.agent.momentum import MomentumAgent
+from marketsim.agent.noise_agent import NoiseAgent
 from marketsim.database.connectors.duckdb_storage import Repository
-from marketsim.market import FXRateProvider, Index, Option, Price, Security, Stock
+from marketsim.market import FXRateProvider, Price
 from marketsim.market.fourheap.order import Order
+from marketsim.market.instruments.index import Index
+from marketsim.market.instruments.option import Option
+from marketsim.market.instruments.security import Security
+from marketsim.market.instruments.stock import Stock
 from tests.market_test_session import MarketTestSession
+from tests.runtime_environment import TestRuntimeEnvironment
 
 BUY = 1
 SELL = -1
 
-tmp_path = Path("tmp")
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config: pytest.Config) -> None:
+    # Explicit defaults also take precedence over a local production .env
+    # when integration tests enter the real CLI or launch subprocesses.
+    settings = pytest.MonkeyPatch()
+    config.add_cleanup(settings.undo)
+    for key, value in TestRuntimeEnvironment.DEFAULTS.items():
+        settings.setenv(key, value)
 
 
 @pytest.fixture

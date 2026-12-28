@@ -11,7 +11,6 @@ import numpy as np  # noqa: F401 - legacy test patch target
 
 from marketsim.agent.agent import Agent
 from marketsim.agent.helpers.rng import current_logical_time, poisson, random_value
-from marketsim.market import Price
 from marketsim.market.fourheap.constants import BUY, SELL
 from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.messages import OrderInstruction
@@ -21,13 +20,14 @@ from marketsim.market.market_data.observation_requirements import (
     ObservationRequest,
 )
 from marketsim.market.market_data.strategy_inputs_publisher import StrategyInputsPublisher
+from marketsim.market.price import Price
 from marketsim.utils.seed import PurposeStreams
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from marketsim.market import FXRateProvider
+    from marketsim.market.fx_rate_provider import FXRateProvider
     from marketsim.market.gateway.market_gateway import MarketGateway
     from marketsim.market.instruments.security import Security
     from marketsim.market.market_data.market_view import MarketView

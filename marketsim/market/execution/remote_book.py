@@ -6,7 +6,12 @@ import math
 from collections.abc import Iterator
 from decimal import Decimal
 
-from marketsim.market.execution.book_updates import BookPhase, RestingBookDelta
+from marketsim.market.execution.book_updates import (
+    BookPhase,
+    RestingBookDelta,
+    RestingOrderChanges,
+    RestingOrderJournal,
+)
 from marketsim.market.fourheap.order import Order
 
 
@@ -27,6 +32,7 @@ class RemoteBook:
         self._best_ask: Decimal | float = math.inf
         self._next_tick = 0
         self._next_phase: BookPhase = "prepare"
+        self._journals: dict[int, RestingOrderJournal] | None = None
 
     def _check_clock(self, *, delta: RestingBookDelta) -> None:
         if (delta.asset_id, delta.day, delta.tick, delta.phase) != (
@@ -88,12 +94,14 @@ class RemoteBook:
         """Apply a delta already validated at the all-market barrier."""
         self._check_clock(delta=delta)
         for identity in delta.changes.removed_ids:
-            if identity in self._sides[1]:
-                del self._sides[1][identity]
-            else:
-                del self._sides[-1][identity]
+            side = 1 if identity in self._sides[1] else -1
+            del self._sides[side][identity]
+            if self._journals is not None:
+                self._journals[side].remove(order_id=identity)
         for order in delta.changes.upserts:
             self._sides[order.order_type][order.order_id] = order
+            if self._journals is not None:
+                self._journals[order.order_type].upsert(order_id=order.order_id)
         self._best_bid = delta.best_bid
         self._best_ask = delta.best_ask
         if midprice is not None:
@@ -103,6 +111,25 @@ class RemoteBook:
         else:
             self._next_tick += 1
             self._next_phase = "prepare"
+
+    def start_resting_replication(self) -> None:
+        """Track the coordinator projection's validated changes for private views."""
+        if self._journals is not None:
+            raise RuntimeError("Resting replication has already started")
+        self._journals = {
+            side: RestingOrderJournal(orders=orders) for side, orders in self._sides.items()
+        }
+
+    def drain_resting_changes(self) -> RestingOrderChanges:
+        if self._journals is None:
+            raise RuntimeError("Resting replication has not started")
+        # Coalesce the preceding match and current preparation; no full book scan.
+        buys = self._journals[1].drain(orders=self._sides[1])
+        sells = self._journals[-1].drain(orders=self._sides[-1])
+        return RestingOrderChanges(
+            removed_ids=buys.removed_ids + sells.removed_ids,
+            upserts=buys.upserts + sells.upserts,
+        )
 
     def resting_orders(self, *, side: int | None = None) -> Iterator[Order]:
         if side not in (None, 1, -1):

@@ -2,7 +2,10 @@ import pytest
 
 # from tests.conftest import repository, option_tnt_call
 from marketsim.database.connectors.duckdb_storage import Repository
-from marketsim.market import Index, Option, Price, Security
+from marketsim.market import Price
+from marketsim.market.instruments.index import Index
+from marketsim.market.instruments.option import Option
+from marketsim.market.instruments.security import Security
 
 
 @pytest.fixture

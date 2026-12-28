@@ -1,5 +1,7 @@
 from marketsim.database.connectors.duckdb_storage import Repository
-from marketsim.market import Option, Price, Security
+from marketsim.market import Price
+from marketsim.market.instruments.option import Option
+from marketsim.market.instruments.security import Security
 from tests.market_test_session import MarketTestSession
 
 ################    test functions         ###################

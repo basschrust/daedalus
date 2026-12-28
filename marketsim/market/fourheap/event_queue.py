@@ -10,12 +10,18 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter, defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from json import dumps
 from threading import Lock
 from typing import TYPE_CHECKING
 
-from marketsim.market.fourheap.exchange_events import COMMAND_TYPES, Command, OwnOrderObservation
+from marketsim.market.fourheap.exchange_events import (
+    COMMAND_TYPES,
+    Command,
+    ModifyOrder,
+    OwnOrderObservation,
+)
 from marketsim.utils.seed import counter_rng, philox_rng
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
@@ -129,6 +135,10 @@ class EventQueue:
         # The unarrived inbox is private to the exchange.
         self._scheduled_activities = defaultdict(list)
         self._scheduled_commands: dict[int, dict[tuple[int, str], Command]] = {}
+        # Derived, bucket-local immutable observations. Only changed arrival
+        # buckets need rebuilding; the scheduled inbox remains authoritative.
+        self._pending_order_views: dict[int, dict[int, tuple[OwnOrderObservation, ...]]] = {}
+        self._pending_command_views: dict[int, dict[int, tuple[Command, ...]]] = {}
         self._closed_through = -1
         self._lock = Lock()
         # Smallest useful checkpoint/debug record: just the most recent batch.
@@ -139,6 +149,7 @@ class EventQueue:
         """Legacy standalone diagnostics; never an agent observation API."""
         if TickContext.current() is not None:
             raise RuntimeError("The unarrived exchange inbox is private during a managed tick")
+        self._pending_order_views.clear()
         return self._scheduled_activities
 
     @scheduled_activities.setter
@@ -146,6 +157,7 @@ class EventQueue:
         if TickContext.current() is not None:
             raise RuntimeError("The unarrived exchange inbox is private during a managed tick")
         self._scheduled_activities = value
+        self._pending_order_views.clear()
 
     def schedule_activity(self, order: Order | Command, *, _from_market: bool = False):
         if isinstance(order, COMMAND_TYPES):
@@ -162,6 +174,7 @@ class EventQueue:
                     f"for sealed tick {tick}; last sealed tick={self._closed_through}"
                 )
             self._scheduled_activities[tick].append(order)
+            self._pending_order_views.pop(tick, None)
 
     def schedule_command(self, command: Command, *, _from_market: bool = False) -> None:
         if not isinstance(command, COMMAND_TYPES):
@@ -176,6 +189,7 @@ class EventQueue:
             if command.identity in bucket:
                 raise ValueError(f"Duplicate exchange command identity: {command.identity}")
             bucket[command.identity] = command
+            self._pending_command_views.pop(command.time, None)
 
     def own_pending_orders(
         self, *, agent_id: int, current_time: int
@@ -187,29 +201,149 @@ class EventQueue:
         An unarrived instruction remains a potential exposure until the venue
         processes it; never infer that it has been cancelled from its validity.
         """
-        TickContext.require_owner(agent_id, tick=current_time)
+        context = TickContext.require_owner(agent_id, tick=current_time)
         with self._lock:
-            observations = tuple(
-                OwnOrderObservation.from_order(order, awaiting_arrival=True)
-                for tick, orders in self._scheduled_activities.items()
-                if tick >= current_time
-                for order in orders
-                if order.agent_id == agent_id and order.quantity > 0
-            )
+            if context is None:
+                # The standalone inbox exposes mutable objects for diagnostics.
+                observations = [
+                    OwnOrderObservation.from_order(order, awaiting_arrival=True)
+                    for tick, orders in self._scheduled_activities.items()
+                    if tick >= current_time
+                    for order in orders
+                    if order.agent_id == agent_id and order.quantity > 0
+                ]
+            else:
+                observations = []
+                for tick, orders in self._scheduled_activities.items():
+                    if tick < current_time:
+                        continue
+                    partition = self._pending_orders_at(tick=tick, orders=orders)
+                    observations.extend(partition.get(agent_id, ()))
         return tuple(sorted(observations, key=lambda order: order.order_id))
 
     def own_pending_commands(self, *, agent_id: int, current_time: int) -> tuple[Command, ...]:
         """Owner-scoped copies of control requests awaiting exchange arrival."""
-        TickContext.require_owner(agent_id, tick=current_time)
+        context = TickContext.require_owner(agent_id, tick=current_time)
         with self._lock:
-            commands = tuple(
-                replace(command)
-                for tick, bucket in self._scheduled_commands.items()
-                if tick >= current_time
-                for command in bucket.values()
-                if command.agent_id == agent_id
-            )
+            if context is None:
+                commands = [
+                    replace(command)
+                    for tick, bucket in self._scheduled_commands.items()
+                    if tick >= current_time
+                    for command in bucket.values()
+                    if command.agent_id == agent_id
+                ]
+            else:
+                commands = []
+                for tick, bucket in self._scheduled_commands.items():
+                    if tick < current_time:
+                        continue
+                    partition = self._pending_commands_at(tick=tick, bucket=bucket)
+                    commands.extend(partition.get(agent_id, ()))
         return tuple(sorted(commands, key=lambda command: (command.time, command.request_id)))
+
+    def _pending_orders_at(self, *, tick: int, orders: list[Order]) -> dict:
+        """Caller holds the inbox lock. Rebuild only an invalidated bucket."""
+        partition = self._pending_order_views.get(tick)
+        if partition is None:
+            by_owner: dict[int, list[OwnOrderObservation]] = defaultdict(list)
+            for order in orders:
+                if order.quantity > 0:
+                    by_owner[order.agent_id].append(
+                        OwnOrderObservation.from_order(order, awaiting_arrival=True)
+                    )
+            partition = {
+                owner: tuple(sorted(rows, key=lambda row: row.order_id))
+                for owner, rows in by_owner.items()
+            }
+            self._pending_order_views[tick] = partition
+        return partition
+
+    def _pending_commands_at(self, *, tick: int, bucket: dict) -> dict:
+        """Caller holds the inbox lock; preserve detached immutable commands."""
+        partition = self._pending_command_views.get(tick)
+        if partition is None:
+            by_owner: dict[int, list[Command]] = defaultdict(list)
+            for command in bucket.values():
+                by_owner[command.agent_id].append(replace(command))
+            partition = {
+                owner: tuple(sorted(rows, key=lambda row: (row.time, row.request_id)))
+                for owner, rows in by_owner.items()
+            }
+            self._pending_command_views[tick] = partition
+        return partition
+
+    def pending_observation_partitions(
+        self, *, tick: int
+    ) -> tuple[dict[int, tuple[OwnOrderObservation, ...]], dict[int, tuple[Command, ...]]]:
+        """Read only nonempty owner partitions of the frozen pre-dispatch inbox.
+
+        The existing bucket invalidations on admission and drain are the only
+        mutation source. No pending instruction ledger is added.
+        """
+        TickContext.require_coordinator_decision(tick=tick)
+        with self._lock:
+            orders: dict[int, list[OwnOrderObservation]] = defaultdict(list)
+            commands: dict[int, list[Command]] = defaultdict(list)
+            for arrival, scheduled in self._scheduled_activities.items():
+                if arrival >= tick:
+                    for owner, rows in self._pending_orders_at(
+                        tick=arrival, orders=scheduled
+                    ).items():
+                        orders[owner].extend(rows)
+            for arrival, bucket in self._scheduled_commands.items():
+                if arrival >= tick:
+                    for owner, rows in self._pending_commands_at(
+                        tick=arrival, bucket=bucket
+                    ).items():
+                        commands[owner].extend(rows)
+            return (
+                {
+                    owner: tuple(sorted(rows, key=lambda row: row.order_id))
+                    for owner, rows in orders.items()
+                },
+                {
+                    owner: tuple(sorted(rows, key=lambda row: (row.time, row.request_id)))
+                    for owner, rows in commands.items()
+                },
+            )
+
+    def pending_routing_conflicts(
+        self,
+        *,
+        agent_id: int,
+        current_time: int,
+        root_ids: Collection[int],
+        command_keys: Collection[tuple[int, str]],
+    ) -> tuple[set[int], set[tuple[int, str]]]:
+        """Check candidate IDs against the authoritative unarrived commands.
+
+        Routing needs identities, not sorted/canonicalized observation copies.
+        Command identities can be probed directly by arrival tick and owner.
+        Pending replacements reserve roots even in another authorized market.
+        No additional ledger or cached reservation state is maintained.
+        """
+        TickContext.require_owner(agent_id, tick=current_time)
+        reserved: set[int] = set()
+        duplicates: set[tuple[int, str]] = set()
+        with self._lock:
+            for time, request_id in command_keys:
+                if time >= current_time and (agent_id, request_id) in self._scheduled_commands.get(
+                    time, {}
+                ):
+                    duplicates.add((time, request_id))
+            if root_ids:
+                for time, bucket in self._scheduled_commands.items():
+                    if time < current_time:
+                        continue
+                    for command in bucket.values():
+                        if (
+                            isinstance(command, ModifyOrder)
+                            and command.agent_id == agent_id
+                            and command.replacement_order_id in root_ids
+                        ):
+                            reserved.add(command.replacement_order_id)
+        return reserved, duplicates
 
     def seal_tick(self, current_time: int) -> None:
         """Declare that all producers have finished submitting for this tick.
@@ -272,6 +406,8 @@ class EventQueue:
             self._closed_through = max(self._closed_through, current_time)
             activities = self._scheduled_activities.pop(current_time, [])
             commands = list(self._scheduled_commands.pop(current_time, {}).values())
+            self._pending_order_views.pop(current_time, None)
+            self._pending_command_views.pop(current_time, None)
             seed = self._tick_seed(current_time)
         return SealedArrivals(self.asset_id, current_time, seed, tuple(activities), tuple(commands))
 
@@ -363,6 +499,8 @@ class EventQueue:
                 tick: dict(commands) for tick, commands in self._scheduled_commands.items()
             }
         state.pop("_lock", None)
+        state.pop("_pending_order_views", None)
+        state.pop("_pending_command_views", None)
         # Persist the seed explicitly for independently keyed per-tick streams.
         # The Philox state is serialized by its NumPy Generator.
         state["_saved_base_seed"] = self.rand.seed_value
@@ -377,6 +515,8 @@ class EventQueue:
             "_scheduled_activities", pending if pending is not None else defaultdict(list)
         )
         self.__dict__.setdefault("_scheduled_commands", {})
+        self._pending_order_views = {}
+        self._pending_command_views = {}
         if base_seed is not None:
             self.rand.seed_value = base_seed
         self._lock = Lock()

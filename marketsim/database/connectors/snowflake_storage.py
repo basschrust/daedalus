@@ -37,8 +37,10 @@ from marketsim.database.risk.risk_queries import (
 )
 
 if TYPE_CHECKING:
-    from marketsim.agent import Agent
-    from marketsim.market import Future, Index, Security
+    from marketsim.agent.agent import Agent
+    from marketsim.market.instruments.future import Future
+    from marketsim.market.instruments.index import Index
+    from marketsim.market.instruments.security import Security
 
 # Column names intentionally mirror the existing DuckDB tables.
 # Snowflake's NUMBER(38,0) corresponds to integer values; FLOAT to DuckDB DOUBLE.

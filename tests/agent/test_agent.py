@@ -1,18 +1,17 @@
 from decimal import Decimal
 
-from marketsim.agent import (
-    Agent,
-    HBLAgent,
-    MMZOHAgent,
-    MomentumAgent,
-    NoiseAgent,
-    OptionMMZOHAgent,
-    SpoofingAgent,
-    WashTradingAgent,
-    ZIAgentNotInformed,
-)
+from marketsim.agent.agent import Agent
+from marketsim.agent.hbl_agent import HBLAgent
+from marketsim.agent.market_maker_zoh import MMZOHAgent
+from marketsim.agent.momentum import MomentumAgent
+from marketsim.agent.noise_agent import NoiseAgent
+from marketsim.agent.option_market_maker_zoh import OptionMMZOHAgent
+from marketsim.agent.spoofing import SpoofingAgent
+from marketsim.agent.washtrading import WashTradingAgent
+from marketsim.agent.zi_not_informed import ZIAgentNotInformed
 from marketsim.database.connectors.duckdb_storage import Repository
-from marketsim.market import Price, Security
+from marketsim.market import Price
+from marketsim.market.instruments.security import Security
 
 #######   testing functions   #######
 

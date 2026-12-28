@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from marketsim.agent import PassiveAgent
+from marketsim.agent.passive_agent import PassiveAgent
 from marketsim.simulator import simulator as simulator_module
 from marketsim.simulator.simulator import Simulator
 from marketsim.utils.distributed_ids import StableIdPlan

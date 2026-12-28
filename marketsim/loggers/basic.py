@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import weakref
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
@@ -29,7 +30,13 @@ class SubjectLogger:
     finalization when a standalone participant goes out of scope.
     """
 
+    # A GC finalizer may run while Loguru owns its non-reentrant core lock.
+    # It must only enqueue the retired handler, never call Loguru. CPython's
+    # SimpleQueue.put is reentrant, including from weakref callbacks.
+    _retired_handlers: SimpleQueue[int] = SimpleQueue()
+
     def __init__(self, *, path: Path | None, subject: str, subject_id: int) -> None:
+        self.release_retired()
         token = object()
         self._logger = logger.bind(**{subject: subject_id}, _daedalus_log_owner=token)
         self._finalizer: weakref.finalize | None = None
@@ -41,7 +48,22 @@ class SubjectLogger:
                 level="DEBUG",
                 filter=lambda record: record["extra"].get("_daedalus_log_owner") is token,
             )
-            self._finalizer = weakref.finalize(self, self._remove_handler, handler)
+            self._finalizer = weakref.finalize(self, self._retired_handlers.put, handler)
+
+    @classmethod
+    def release_retired(cls) -> None:
+        """Remove abandoned sinks at an ordinary application lifecycle boundary.
+
+        Explicit close also drains this queue. Never call this method from a
+        GC callback or Loguru callback. Remaining sinks at process shutdown
+        are handled by Loguru's own shutdown cleanup.
+        """
+        while True:
+            try:
+                handler = cls._retired_handlers.get_nowait()
+            except Empty:
+                return
+            cls._remove_handler(handler)
 
     @staticmethod
     def _remove_handler(handler: int) -> None:
@@ -56,9 +78,10 @@ class SubjectLogger:
         return self._finalizer is not None and self._finalizer.alive
 
     def close(self) -> None:
-        """Release only this sink. Repeated calls are safe."""
+        """Release this sink synchronously and drain previously retired ones."""
         if self._finalizer is not None:
             self._finalizer()
+        self.release_retired()
 
     def __getattr__(self, name: str) -> Any:
         # Preserve Loguru's formatting, call-site attribution, and public
