@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.8,<2"]
+build-backend = "maturin"
+
+[project]
+name = "daedalus-native"
+version = "0.1.0"
+description = "Optional numeric interchange extension for Daedalus"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.maturin]
+module-name = "daedalus_native"
+locked = true
