@@ -217,16 +217,7 @@ class EventQueue:
                 for tick, orders in self._scheduled_activities.items():
                     if tick < current_time:
                         continue
-                    partition = self._pending_order_views.get(tick)
-                    if partition is None:
-                        by_owner: dict[int, list[OwnOrderObservation]] = defaultdict(list)
-                        for order in orders:
-                            if order.quantity > 0:
-                                by_owner[order.agent_id].append(
-                                    OwnOrderObservation.from_order(order, awaiting_arrival=True)
-                                )
-                        partition = {owner: tuple(rows) for owner, rows in by_owner.items()}
-                        self._pending_order_views[tick] = partition
+                    partition = self._pending_orders_at(tick=tick, orders=orders)
                     observations.extend(partition.get(agent_id, ()))
         return tuple(sorted(observations, key=lambda order: order.order_id))
 
@@ -247,15 +238,75 @@ class EventQueue:
                 for tick, bucket in self._scheduled_commands.items():
                     if tick < current_time:
                         continue
-                    partition = self._pending_command_views.get(tick)
-                    if partition is None:
-                        by_owner: dict[int, list[Command]] = defaultdict(list)
-                        for command in bucket.values():
-                            by_owner[command.agent_id].append(replace(command))
-                        partition = {owner: tuple(rows) for owner, rows in by_owner.items()}
-                        self._pending_command_views[tick] = partition
+                    partition = self._pending_commands_at(tick=tick, bucket=bucket)
                     commands.extend(partition.get(agent_id, ()))
         return tuple(sorted(commands, key=lambda command: (command.time, command.request_id)))
+
+    def _pending_orders_at(self, *, tick: int, orders: list[Order]) -> dict:
+        """Caller holds the inbox lock. Rebuild only an invalidated bucket."""
+        partition = self._pending_order_views.get(tick)
+        if partition is None:
+            by_owner: dict[int, list[OwnOrderObservation]] = defaultdict(list)
+            for order in orders:
+                if order.quantity > 0:
+                    by_owner[order.agent_id].append(
+                        OwnOrderObservation.from_order(order, awaiting_arrival=True)
+                    )
+            partition = {
+                owner: tuple(sorted(rows, key=lambda row: row.order_id))
+                for owner, rows in by_owner.items()
+            }
+            self._pending_order_views[tick] = partition
+        return partition
+
+    def _pending_commands_at(self, *, tick: int, bucket: dict) -> dict:
+        """Caller holds the inbox lock; preserve detached immutable commands."""
+        partition = self._pending_command_views.get(tick)
+        if partition is None:
+            by_owner: dict[int, list[Command]] = defaultdict(list)
+            for command in bucket.values():
+                by_owner[command.agent_id].append(replace(command))
+            partition = {
+                owner: tuple(sorted(rows, key=lambda row: (row.time, row.request_id)))
+                for owner, rows in by_owner.items()
+            }
+            self._pending_command_views[tick] = partition
+        return partition
+
+    def pending_observation_partitions(
+        self, *, tick: int
+    ) -> tuple[dict[int, tuple[OwnOrderObservation, ...]], dict[int, tuple[Command, ...]]]:
+        """Read only nonempty owner partitions of the frozen pre-dispatch inbox.
+
+        The existing bucket invalidations on admission and drain are the only
+        mutation source. No pending instruction ledger is added.
+        """
+        TickContext.require_coordinator_decision(tick=tick)
+        with self._lock:
+            orders: dict[int, list[OwnOrderObservation]] = defaultdict(list)
+            commands: dict[int, list[Command]] = defaultdict(list)
+            for arrival, scheduled in self._scheduled_activities.items():
+                if arrival >= tick:
+                    for owner, rows in self._pending_orders_at(
+                        tick=arrival, orders=scheduled
+                    ).items():
+                        orders[owner].extend(rows)
+            for arrival, bucket in self._scheduled_commands.items():
+                if arrival >= tick:
+                    for owner, rows in self._pending_commands_at(
+                        tick=arrival, bucket=bucket
+                    ).items():
+                        commands[owner].extend(rows)
+            return (
+                {
+                    owner: tuple(sorted(rows, key=lambda row: row.order_id))
+                    for owner, rows in orders.items()
+                },
+                {
+                    owner: tuple(sorted(rows, key=lambda row: (row.time, row.request_id)))
+                    for owner, rows in commands.items()
+                },
+            )
 
     def pending_routing_conflicts(
         self,

@@ -22,6 +22,7 @@ from marketsim.market.market_data.option_maker_publisher import OptionMakerInput
 from marketsim.market.market_data.order_flow_publisher import OrderFlowPublisher
 from marketsim.market.market_data.participant_publisher import (
     CompletedReportCache,
+    ParticipantOrderBatch,
     ParticipantOrderViewCache,
     ParticipantViewPublisher,
 )
@@ -69,6 +70,7 @@ class ObservationService:
         self._shared = SharedObservations(day=day, tick=tick)
         self._completed_reports = CompletedReportCache()
         self._order_cache = order_cache
+        self._order_batch: ParticipantOrderBatch | None = None
         self._providers: dict[ObservationChannel, ObservationProvider] = {}
         view_fields = {field.name for field in fields(ParticipantView)}
         registered = self.default_providers() if providers is None else providers
@@ -148,6 +150,21 @@ class ObservationService:
             for asset_id, market in markets.items()
         }
 
+    def prepare_private_orders(self, markets) -> None:
+        """Freeze private order collections before any participant or outbox runs."""
+        if self._order_cache is None:
+            return
+        if self._order_batch is not None:
+            raise RuntimeError("Private order observations already published")
+        with (
+            self.timings.measure("decision.observations"),
+            self.timings.measure("decision.observations.participant"),
+            self.timings.measure("decision.observations.participant.orders_and_pending"),
+        ):
+            self._order_batch = self._order_cache.publish(
+                markets, tick=self.tick, timings=self.timings
+            )
+
     def capture_participant(
         self,
         agent,
@@ -172,6 +189,7 @@ class ObservationService:
                     previous_session_reports=previous_session_reports,
                     report_cache=self._completed_reports,
                     order_cache=self._order_cache,
+                    order_batch=self._order_batch,
                     timings=self.timings,
                 )
             updates = {}

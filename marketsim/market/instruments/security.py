@@ -293,13 +293,9 @@ class Security(ABC):
             if context is not None:
                 # The matching and preparation barriers have completed. Read
                 # only net resting changes, once for this market/tick.
-                cache = getattr(self, "_resting_observation_cache", None)
-                if cache is None or cache.book is not self.order_book:
-                    cache = RestingObservationIndex(book=self.order_book, day=context.day)
-                    self._resting_observation_cache = cache
-                if cache.day != context.day:
-                    raise RuntimeError("Resting observation belongs to another session")
-                resting = cache.for_owner(agent_id=agent_id, tick=current_time)
+                resting = self._resting_index(day=context.day).for_owner(
+                    agent_id=agent_id, tick=current_time
+                )
             else:
                 # Standalone books may be mutated directly by their owner.
                 resting = tuple(
@@ -311,10 +307,44 @@ class Security(ABC):
                 )
         if context is not None and not pending:
             return resting
+        return Security._merge_open_orders(pending=pending, resting=resting)
+
+    def _resting_index(self, *, day: int) -> RestingObservationIndex:
+        cache = getattr(self, "_resting_observation_cache", None)
+        if cache is None or cache.book is not self.order_book:
+            cache = RestingObservationIndex(book=self.order_book, day=day)
+            self._resting_observation_cache = cache
+        if cache.day != day:
+            raise RuntimeError("Resting observation belongs to another session")
+        return cache
+
+    @staticmethod
+    def _merge_open_orders(
+        *, pending: tuple[OwnOrderObservation, ...], resting: tuple[OwnOrderObservation, ...]
+    ) -> tuple[OwnOrderObservation, ...]:
         # Preserve the old sorted-ID union, including resting precedence.
         orders = {order.order_id: order for order in pending}
         orders.update((order.order_id, order) for order in resting)
         return tuple(orders[identity] for identity in sorted(orders))
+
+    def private_observation_partitions(
+        self, *, tick: int
+    ) -> tuple[dict[int, tuple[OwnOrderObservation, ...]], dict[int, tuple[Command, ...]]]:
+        """Coordinator-only, sparse read after preparation and before any outbox routes."""
+        context = TickContext.require_coordinator_decision(tick=tick)
+        if self.status != "active" or not self.is_tradable or self.current_day != context.day:
+            return {}, {}
+        pending, commands = self.event_queue.pending_observation_partitions(tick=tick)
+        resting = (
+            self._resting_index(day=context.day).owner_partitions(tick=tick)
+            if self.order_book is not None
+            else {}
+        )
+        # The resting index already holds the sorted immutable tuple unchanged
+        # until that owner is affected by a book mutation.
+        for owner, rows in pending.items():
+            resting[owner] = self._merge_open_orders(pending=rows, resting=resting.get(owner, ()))
+        return resting, commands
 
     @property
     def _audit(self) -> ExchangeAudit:

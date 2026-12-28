@@ -927,6 +927,7 @@ class Simulator:
         getcontext()  # Initialize the caller's Decimal context before copying it.
         timings = observations.timings
         try:
+            observations.prepare_private_orders(self.markets)
             for agent_id, agent in self.agents.items():
                 with controller.actor(agent_id), logical_tick(day=self.day, tick=tick):
                     decision = MarketMessageRouter.prepare_decision(

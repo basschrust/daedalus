@@ -94,6 +94,14 @@ class TickContext:
         return context
 
     @classmethod
+    def require_coordinator_decision(cls, *, tick: int) -> TickContext:
+        """Only the coordinator may assemble all owner partitions before dispatch."""
+        context = cls.require(TickPhase.DECISION, tick=tick)
+        if context is None or context.agent_id is not None or context.asset_id is not None:
+            raise RuntimeError("Private observation batching requires the coordinator decision")
+        return context
+
+    @classmethod
     def require_owner(cls, agent_id: int, *, tick: int | None = None) -> TickContext | None:
         context = cls.require(TickPhase.DECISION, tick=tick)
         if context is not None and context.agent_id != agent_id:

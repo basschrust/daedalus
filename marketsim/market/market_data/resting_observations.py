@@ -64,9 +64,26 @@ class RestingObservationIndex:
         if context is None or context.day != self.day:
             raise RuntimeError("Resting observations require their owner's managed session")
         self.refresh(tick=tick)
+        return self._visible(agent_id=agent_id, tick=tick)
+
+    def owner_partitions(self, *, tick: int) -> dict[int, tuple[OwnOrderObservation, ...]]:
+        """Sparse exchange-side publication; never accessible in an actor scope."""
+        context = TickContext.require_coordinator_decision(tick=tick)
+        if context.day != self.day:
+            raise RuntimeError("Resting observations belong to another session")
+        self.refresh(tick=tick)
+        return {
+            owner: visible
+            for owner in self._orders
+            if (visible := self._visible(agent_id=owner, tick=tick))
+        }
+
+    def _visible(self, *, agent_id: int, tick: int) -> tuple[OwnOrderObservation, ...]:
         cached = self._sorted.get(agent_id)
         if cached is None:
-            orders = self._orders.get(agent_id, {})
+            orders = self._orders.get(agent_id)
+            if not orders:
+                return ()
             result = tuple(orders[identity] for identity in sorted(orders))
             earliest_expiry = min(
                 (order.valid_until for order in result if order.valid_until is not None),
