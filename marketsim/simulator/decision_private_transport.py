@@ -109,35 +109,36 @@ class PrivateObservationTransport:
     # Only types are shared, never participant values or comparison results.
     # Derive the fields from the existing record contract, so an added field
     # cannot silently disappear from an exact comparison.
+    _RECORD_TYPES = (
+        ParticipantView,
+        PositionView,
+        CashBalanceView,
+        OwnOrderView,
+        PendingCommandView,
+        ParticipantReports,
+        OrderArrivalView,
+        OwnExecutionView,
+        CommandAcknowledgement,
+        TradingParametersView,
+        MomentumParametersView,
+        DailyMomentumBar,
+        DailyMomentumHistory,
+        RelativeMomentumHistoryView,
+        StrategyInputsView,
+        MarketMakerParametersView,
+        MarketMakerInputsView,
+        OptionSeriesParametersView,
+        OptionMakerInputsView,
+        FuturesReplicationView,
+        ArbitrageInputsView,
+        OrderFlowView,
+        OrderFlowOrder,
+        OrderFlowFill,
+        OrderFlowCancellation,
+    )
     _RECORD_READERS = {
         record: attrgetter(*record.__match_args__)
-        for record in (
-            ParticipantView,
-            PositionView,
-            CashBalanceView,
-            OwnOrderView,
-            PendingCommandView,
-            ParticipantReports,
-            OrderArrivalView,
-            OwnExecutionView,
-            CommandAcknowledgement,
-            TradingParametersView,
-            MomentumParametersView,
-            DailyMomentumBar,
-            DailyMomentumHistory,
-            RelativeMomentumHistoryView,
-            StrategyInputsView,
-            MarketMakerParametersView,
-            MarketMakerInputsView,
-            OptionSeriesParametersView,
-            OptionMakerInputsView,
-            FuturesReplicationView,
-            ArbitrageInputsView,
-            OrderFlowView,
-            OrderFlowOrder,
-            OrderFlowFill,
-            OrderFlowCancellation,
-        )
+        for record in _RECORD_TYPES
         # A multi-attribute getter returns a tuple; retain the generic path
         # for any future zero- or one-field observation record.
         if len(record.__match_args__) > 1

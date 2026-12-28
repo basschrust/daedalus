@@ -27,6 +27,7 @@ from marketsim.simulator.decision_private_transport import (
 )
 from marketsim.simulator.decision_public_transport import PublicObservationTransport
 from marketsim.simulator.decision_replica import DecisionReplica
+from marketsim.simulator.decision_request_codec import DecisionRequestCodec
 from marketsim.simulator.decision_workload import (
     DecisionWorkloadPlanner,
     DecisionWorkloadSchedule,
@@ -440,8 +441,8 @@ class ProcessDecisionBackend:
                             )
                         encode_started_ns = perf_counter_ns() if profile else 0
                         with timings.measure("decision.worker_send.request_encode"):
-                            payload = pickle.dumps(
-                                DecisionRequest(
+                            payload = DecisionRequestCodec.encode(
+                                request=DecisionRequest(
                                     day,
                                     tick,
                                     public,
@@ -451,7 +452,6 @@ class ProcessDecisionBackend:
                                     initialization=initializations.get(shard),
                                     native_settings=timings.native_settings,
                                 ),
-                                protocol=5,
                             )
                         send_started_ns = perf_counter_ns() if profile else 0
                         with timings.measure("decision.worker_send.transport"):
