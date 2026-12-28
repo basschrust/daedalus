@@ -74,6 +74,19 @@ class MarketGateway:
     def submit(self, instruction: Instruction) -> SubmissionReceipt:
         """Validate and buffer one typed message; no book or queue mutation."""
         self._require_open()
+        instruction = self._buffer(instruction)
+        return SubmissionReceipt(
+            self.agent_id,
+            instruction.asset_id,
+            self.day,
+            instruction.time,
+            instruction.order_id
+            if isinstance(instruction, OrderInstruction)
+            else instruction.request_id,
+        )
+
+    def _buffer(self, instruction: Instruction) -> Instruction:
+        """Canonicalize one message after the caller authenticates the context."""
         if type(instruction) not in (OrderInstruction, CancelOrder, CancelAllOrders, ModifyOrder):
             raise TypeError("Gateway accepts only supported immutable instructions")
         if instruction.agent_id != self.agent_id or instruction.day != self.day:
@@ -116,15 +129,18 @@ class MarketGateway:
         if command_key is not None:
             self._commands.add(command_key)
         self._outbox.append(instruction)
-        return SubmissionReceipt(
-            self.agent_id,
-            instruction.asset_id,
-            self.day,
-            instruction.time,
-            instruction.order_id
-            if isinstance(instruction, OrderInstruction)
-            else instruction.request_id,
-        )
+        return instruction
+
+    def _validate_outbox(self, *, messages: tuple[Instruction, ...]) -> tuple[Instruction, ...]:
+        """Revalidate a detached worker outbox under one coordinator context.
+
+        Reuse the agent-side canonicalization and duplicate checks. The
+        coordinator needs no local BUFFERED receipts for these messages.
+        """
+        self._require_open()
+        for instruction in messages:
+            self._buffer(instruction)
+        return self._close()
 
     def submit_order(
         self,

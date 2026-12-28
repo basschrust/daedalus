@@ -10,12 +10,18 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter, defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from json import dumps
 from threading import Lock
 from typing import TYPE_CHECKING
 
-from marketsim.market.fourheap.exchange_events import COMMAND_TYPES, Command, OwnOrderObservation
+from marketsim.market.fourheap.exchange_events import (
+    COMMAND_TYPES,
+    Command,
+    ModifyOrder,
+    OwnOrderObservation,
+)
 from marketsim.utils.seed import counter_rng, philox_rng
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
@@ -250,6 +256,43 @@ class EventQueue:
                         self._pending_command_views[tick] = partition
                     commands.extend(partition.get(agent_id, ()))
         return tuple(sorted(commands, key=lambda command: (command.time, command.request_id)))
+
+    def pending_routing_conflicts(
+        self,
+        *,
+        agent_id: int,
+        current_time: int,
+        root_ids: Collection[int],
+        command_keys: Collection[tuple[int, str]],
+    ) -> tuple[set[int], set[tuple[int, str]]]:
+        """Check candidate IDs against the authoritative unarrived commands.
+
+        Routing needs identities, not sorted/canonicalized observation copies.
+        Command identities can be probed directly by arrival tick and owner.
+        Pending replacements reserve roots even in another authorized market.
+        No additional ledger or cached reservation state is maintained.
+        """
+        TickContext.require_owner(agent_id, tick=current_time)
+        reserved: set[int] = set()
+        duplicates: set[tuple[int, str]] = set()
+        with self._lock:
+            for time, request_id in command_keys:
+                if time >= current_time and (agent_id, request_id) in self._scheduled_commands.get(
+                    time, {}
+                ):
+                    duplicates.add((time, request_id))
+            if root_ids:
+                for time, bucket in self._scheduled_commands.items():
+                    if time < current_time:
+                        continue
+                    for command in bucket.values():
+                        if (
+                            isinstance(command, ModifyOrder)
+                            and command.agent_id == agent_id
+                            and command.replacement_order_id in root_ids
+                        ):
+                            reserved.add(command.replacement_order_id)
+        return reserved, duplicates
 
     def seal_tick(self, current_time: int) -> None:
         """Declare that all producers have finished submitting for this tick.
