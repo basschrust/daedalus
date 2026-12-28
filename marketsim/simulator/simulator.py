@@ -1047,7 +1047,9 @@ class Simulator:
                             MarketPricePublisher.require_completed(
                                 markets=self.markets, day=self.day, tick=tick - 1
                             )
-                        self._market_views = observations.capture_public(self.markets)
+                        self._market_views = observations.capture_public(
+                            self.markets, previous=self.market_views
+                        )
 
             # DECISION: all agents see the same completed exchange state. They can
             # enqueue their own commands, but cannot execute or read peer inboxes.

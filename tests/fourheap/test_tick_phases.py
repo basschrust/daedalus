@@ -230,11 +230,11 @@ def test_simulator_step_orchestrates_all_markets_and_agents(monkeypatch):
     observations = []
     capture = MarketViewPublisher.capture
 
-    def observe_capture(market, *, day, tick):
+    def observe_capture(market, *, day, tick, previous=None):
         assert TickContext.current().phase == TickPhase.PREPARATION
         assert all(("prepare", asset_id) in events for asset_id in markets)
         events.append(("publish", market.asset_id))
-        return capture(market, day=day, tick=tick)
+        return capture(market, day=day, tick=tick, previous=previous)
 
     monkeypatch.setattr(MarketViewPublisher, "capture", staticmethod(observe_capture))
 

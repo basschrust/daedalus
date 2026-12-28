@@ -132,12 +132,19 @@ class ObservationService:
     def require_tick(self, *, day: int, tick: int) -> None:
         self._shared.require_tick(day=day, tick=tick)
 
-    def capture_public(self, markets) -> dict[int, MarketView]:
+    def capture_public(
+        self, markets, *, previous: Mapping[int, MarketView] | None = None
+    ) -> dict[int, MarketView]:
         context = TickContext.require(TickPhase.PREPARATION, tick=self.tick)
         if context is not None and context.day != self.day:
             raise RuntimeError("Public observations belong to another session")
         return {
-            asset_id: MarketViewPublisher.capture(market, day=self.day, tick=self.tick)
+            asset_id: MarketViewPublisher.capture(
+                market,
+                day=self.day,
+                tick=self.tick,
+                previous=previous.get(asset_id) if previous is not None else None,
+            )
             for asset_id, market in markets.items()
         }
 
