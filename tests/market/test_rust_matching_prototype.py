@@ -1,0 +1,373 @@
+"""Differential matching tests against the unchanged Python reference backend."""
+
+from __future__ import annotations
+
+import json
+import random
+import sys
+from decimal import Context, Decimal, localcontext
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+from marketsim.market.execution.audit import ExchangeAudit
+from marketsim.market.execution.matching import MarketBatch, MatchingBackend, PythonMatchingBackend
+from marketsim.market.execution.native_matching import NativeOrderCodec, RustMatchingBackend
+from marketsim.market.fourheap.exchange_events import CancelAllOrders, CancelOrder, ModifyOrder
+from marketsim.market.fourheap.order import Order
+from marketsim.market.price import Price
+from marketsim.native.numeric import NativeNumericBridge
+from marketsim.utils.distributed_ids import (
+    CHILD_FLAG,
+    MAX_MARKET_ID,
+    SEQUENCE_BITS,
+    MarketChildIds,
+    OwnedOrderIds,
+)
+from marketsim.utils.phase_timings import PhaseTimings
+from marketsim.utils.tick_phases import TickContext
+from tests.market.test_native_matching_contract import MatchingContractVector
+
+
+@pytest.fixture(scope="module")
+def rust_backend() -> RustMatchingBackend:
+    if NativeNumericBridge.load_optional() is None:
+        pytest.skip("Optional native extension is not installed")
+    # An installed stale or incompatible wheel must fail, not skip.
+    return RustMatchingBackend()
+
+
+def test_explicit_native_backend_without_extension(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "daedalus_native", None)
+    with pytest.raises(RuntimeError, match="not installed"):
+        RustMatchingBackend()
+    # The reference matching backend remains independently usable.
+    book = PythonMatchingBackend().create_book(
+        asset_id=0, child_ids=MarketChildIds(0), audit=ExchangeAudit(0, 0)
+    )
+    assert book.resting_order_count() == 0
+
+
+def test_stale_native_extension_is_not_matching_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    old = ModuleType("daedalus_native")
+    old.ABI_VERSION = old.NUMERIC_CONTRACT_VERSION = 1
+    old.roundtrip_numeric_v1 = lambda wire: wire
+    monkeypatch.setitem(sys.modules, "daedalus_native", old)
+    with pytest.raises(RuntimeError, match="rebuild native wheel"):
+        RustMatchingBackend()
+
+
+@pytest.mark.parametrize("mode", ["continuous", "discrete"])
+def test_rust_matches_existing_golden_transcript(
+    mode: str, rust_backend: RustMatchingBackend
+) -> None:
+    expected = json.loads(
+        Path(__file__).with_name("native_matching_contract_v1.json").read_text(encoding="utf-8")
+    )
+    with localcontext(Context(prec=28)):
+        assert MatchingContractVector.run(mode=mode, backend=rust_backend) == expected[mode]
+
+
+class MarketScenario:
+    """Same ordered stream, independently generated for each implementation."""
+
+    ASSET = MAX_MARKET_ID  # Exercise the highest child-order namespace.
+    DAY = 3
+    OWNERS = (0, 1, 2, 3, 4)
+
+    def __init__(self, backend: MatchingBackend, *, mode: str, seed: int) -> None:
+        self.backend = backend
+        self.mode = mode
+        self.rng = random.Random(seed)  # Test fixture only, independent of production RNG.
+        self.child_ids = MarketChildIds(self.ASSET, next_sequence=(1 << 40) + 99)
+        self.audit = ExchangeAudit(self.ASSET, self.DAY)
+        self.book = backend.create_book(
+            asset_id=self.ASSET, child_ids=self.child_ids, audit=self.audit
+        )
+        self.book.start_resting_replication()
+        self.owners = {agent: OwnedOrderIds(owner_id=agent) for agent in self.OWNERS}
+        self.roots = {agent: [] for agent in self.OWNERS}
+
+    def order(
+        self,
+        *,
+        agent: int,
+        side: int,
+        cents: int,
+        quantity: int,
+        tick: int,
+        expiry: int | None = None,
+    ) -> Order:
+        identity = self.owners[agent].next_root()
+        self.roots[agent].append(identity)
+        return Order(
+            asset_id=self.ASSET,
+            agent_id=agent,
+            order_id=identity,
+            day=self.DAY,
+            time=tick,
+            order_type=side,
+            quantity=quantity,
+            price=NativeOrderCodec.price(cents),
+            valid_until=expiry,
+        )
+
+    def events(self, tick: int) -> list:
+        if tick == 0:
+            # Several equal-price resting bids entered out of ID order, followed
+            # by multiple fills at several prices; this forces split lineage
+            # depth and a non-sorted internal matched heap in discrete mode.
+            events = [
+                self.order(
+                    agent=agent,
+                    side=1,
+                    cents=10000 + (agent % 2),
+                    quantity=3 + agent,
+                    tick=tick,
+                    expiry=tick + 1,
+                )
+                for agent in reversed(self.OWNERS)
+            ]
+            events += [
+                self.order(agent=1, side=-1, cents=9999, quantity=13, tick=tick),
+                self.order(agent=2, side=-1, cents=9998, quantity=12, tick=tick),
+                self.order(agent=3, side=-1, cents=10002, quantity=7, tick=tick),
+                self.order(agent=0, side=1, cents=10005, quantity=3, tick=tick),
+            ]
+            return events
+        if tick % 13 == 0:
+            return []
+        rows = []
+        for number in range(self.rng.randrange(5, 23)):
+            agent = self.rng.choice(self.OWNERS)
+            action = self.rng.randrange(8)
+            common = dict(
+                asset_id=self.ASSET,
+                day=self.DAY,
+                time=tick,
+                agent_id=agent,
+                request_id=f"{tick}-{number}",
+            )
+            if action == 0:
+                rows.append(CancelAllOrders(**common, resting_before_tick=tick))
+            elif action == 1 and self.roots[agent]:
+                rows.append(CancelOrder(**common, root_order_id=self.rng.choice(self.roots[agent])))
+            elif action == 2 and self.roots[agent]:
+                root = self.rng.choice(self.roots[agent])
+                fresh = self.owners[agent].next_root()
+                self.roots[agent].append(fresh)
+                rows.append(
+                    ModifyOrder(
+                        **common,
+                        root_order_id=root,
+                        replacement_order_id=fresh,
+                        new_price=NativeOrderCodec.price(self.rng.randrange(9995, 10010)),
+                        new_total_quantity=self.rng.randrange(1, 21),
+                    )
+                )
+            else:
+                expiry = None if action % 2 else tick + self.rng.randrange(0, 7)
+                rows.append(
+                    self.order(
+                        agent=agent,
+                        side=self.rng.choice((-1, 1)),
+                        tick=tick,
+                        cents=self.rng.randrange(9995, 10010),
+                        quantity=self.rng.randrange(1, 21),
+                        expiry=expiry,
+                    )
+                )
+        return rows
+
+    def snapshot(self) -> dict:
+        value = MatchingContractVector.value
+        return {
+            "resting": value(list(self.book.resting_orders())),
+            "count": self.book.resting_order_count(),
+            "quotes": value((self.book.get_best_bid(), self.book.get_best_ask())),
+            "depth": value(
+                [
+                    (self.book.get_bid_at_volume(volume), self.book.get_ask_at_volume(volume))
+                    for volume in (1, 3, 8, 21, 100, 2**31 - 1)
+                ]
+            ),
+            "midprices": value(dict(self.book.midprices)),
+            "allocator": self.child_ids.snapshot(),
+        }
+
+    def run_tick(self, tick: int) -> dict:
+        value = MatchingContractVector.value
+        self.audit.tick = tick
+        with TickContext.worker_preparation(day=self.DAY, tick=tick, asset_id=self.ASSET):
+            self.book.cancel_outdated_orders(current_time=tick)
+            preparation = value(self.book.drain_resting_changes())
+        pre_snapshot = self.snapshot()
+        events = self.events(tick)
+        for seq, order in enumerate(events, 1):
+            if isinstance(order, Order):
+                order.seq_num = seq
+                self.audit.register_submission(order=order)
+        batch = MarketBatch(
+            self.ASSET, self.DAY, tick, self.mode, frozenset(self.OWNERS), tuple(events)
+        )
+        with TickContext.worker_execution(day=self.DAY, tick=tick, asset_id=self.ASSET):
+            result = self.backend.match(
+                batch=batch, book=self.book, audit=self.audit, timings=PhaseTimings()
+            )
+        return {
+            "preparation": preparation,
+            "pre_snapshot": pre_snapshot,
+            "result": value(result),
+            "input_after_match": value(events),
+            "delta": value(self.book.drain_resting_changes()),
+            "snapshot": self.snapshot(),
+            "audit": value(self.audit),
+        }
+
+
+@pytest.mark.parametrize("mode", ["continuous", "discrete"])
+@pytest.mark.parametrize("seed", [31, 419, 6302])
+def test_seeded_differential_stream(
+    mode: str, seed: int, rust_backend: RustMatchingBackend
+) -> None:
+    with localcontext(Context(prec=28)):
+        reference = MarketScenario(PythonMatchingBackend(), mode=mode, seed=seed)
+        candidate = MarketScenario(rust_backend, mode=mode, seed=seed)
+        for tick in range(60):
+            assert candidate.run_tick(tick) == reference.run_tick(tick), (
+                f"{mode}, seed={seed}, tick={tick}"
+            )
+        assert len(reference.audit.executions) > 100
+        assert reference.audit.remainders
+        assert reference.audit.command_results
+        assert reference.audit.cancellations
+
+
+def test_books_are_isolated_and_projection_is_detached(rust_backend: RustMatchingBackend) -> None:
+    a = MarketScenario(rust_backend, mode="continuous", seed=1)
+    b = MarketScenario(rust_backend, mode="continuous", seed=2)
+    a.run_tick(0)
+    assert a.book.resting_order_count() > 0
+    assert b.book.resting_order_count() == 0 and not b.audit.executions
+    saved = a.snapshot()
+    next(iter(a.book.resting_orders())).quantity = 9999
+    assert a.snapshot() == saved
+
+
+def test_bad_batch_identity_is_rejected_before_mutating(rust_backend: RustMatchingBackend) -> None:
+    scenario = MarketScenario(rust_backend, mode="continuous", seed=1)
+    scenario.audit.tick = 0
+    first = scenario.order(agent=1, side=1, cents=10000, quantity=1, tick=0)
+    other = scenario.order(agent=2, side=-1, cents=10000, quantity=1, tick=0)
+    first.seq_num, other.seq_num = 1, 2
+    other.asset_id -= 1
+    batch = MarketBatch(
+        scenario.ASSET, scenario.DAY, 0, "continuous", frozenset(scenario.OWNERS), (first, other)
+    )
+    with TickContext.worker_execution(day=scenario.DAY, tick=0, asset_id=scenario.ASSET):
+        with pytest.raises(ValueError, match="another market"):
+            rust_backend.match(
+                batch=batch, book=scenario.book, audit=scenario.audit, timings=PhaseTimings()
+            )
+    assert not scenario.audit.arrivals and scenario.book.resting_order_count() == 0
+
+
+def test_native_split_exhaustion_does_not_apply_partial_sweep(
+    rust_backend: RustMatchingBackend,
+) -> None:
+    # Exercise the native entry point itself: two partial fills would require
+    # more than the remaining child namespace capacity.
+    engine = rust_backend._native.NativeBook(7)
+    base = CHILD_FLAG | (7 << SEQUENCE_BITS)
+    quantity = 1
+    for identity in (1, 2):
+        wire = (7, 0, identity, identity, None, -1, quantity, 10000, 0, 0, None, identity)
+        engine.insert(wire, base, 0, 1 << SEQUENCE_BITS)
+    sweep = (7, 0, 3, 3, None, 1, 4, 10000, 0, 1, None, 1)
+    with pytest.raises(OverflowError, match="capacity exhausted"):
+        engine.insert(sweep, base, (1 << SEQUENCE_BITS) - 1, 1 << SEQUENCE_BITS)
+    assert engine.resting_count() == 2
+    assert engine.best_ask() == 10000 and engine.best_bid() is None
+    assert not engine.clear()
+
+
+def test_exact_price_contract_rejects_fractional_cent() -> None:
+    order = Order(
+        asset_id=0,
+        agent_id=0,
+        order_id=1,
+        order_type=1,
+        quantity=1,
+        price=Decimal("100.005"),
+        day=0,
+        time=0,
+    )
+    with pytest.raises(TypeError, match="quantized Price"):
+        NativeOrderCodec.encode(order)
+
+
+def test_native_decimal_context_guard(rust_backend: RustMatchingBackend) -> None:
+    with localcontext(Context(prec=8)), pytest.raises(ValueError, match="exact cents"):
+        rust_backend.create_book(asset_id=1, child_ids=MarketChildIds(1), audit=ExchangeAudit(1, 0))
+
+
+def test_native_wire_rejects_bad_types_and_foreign_allocator(
+    rust_backend: RustMatchingBackend,
+) -> None:
+    with pytest.raises(TypeError):
+        rust_backend._native.NativeBook(True)
+    engine = rust_backend._native.NativeBook(7)
+    base = CHILD_FLAG | (7 << SEQUENCE_BITS)
+    valid = (7, 0, 1, 1, None, 1, 5, 10000, 0, 0, None, 1)
+    with pytest.raises(TypeError):
+        engine.insert((*valid[:6], True, *valid[7:]), base, 0, 1 << SEQUENCE_BITS)
+    with pytest.raises(TypeError):
+        engine.insert(valid, base, False, 1 << SEQUENCE_BITS)
+    with pytest.raises(ValueError, match="child range"):
+        engine.insert(valid, base + (1 << SEQUENCE_BITS), 0, 1 << SEQUENCE_BITS)
+    assert engine.resting_count() == 0
+    engine.insert(valid, base, 0, 1 << SEQUENCE_BITS)
+    with pytest.raises(ValueError, match="duplicate"):
+        engine.insert(valid, base, 0, 1 << SEQUENCE_BITS)
+    assert engine.resting_count() == 1
+
+
+@pytest.mark.parametrize("mode", ["continuous", "discrete"])
+def test_price_quantity_and_last_child_bounds(mode: str, rust_backend: RustMatchingBackend) -> None:
+    def run(backend: MatchingBackend) -> dict:
+        asset = MAX_MARKET_ID
+        allocator = MarketChildIds(asset, next_sequence=(1 << SEQUENCE_BITS) - 1)
+        audit = ExchangeAudit(asset, 0, 0)
+        book = backend.create_book(asset_id=asset, child_ids=allocator, audit=audit)
+        book.start_resting_replication()
+        owners = (OwnedOrderIds(owner_id=0), OwnedOrderIds(owner_id=1))
+        events = tuple(
+            Order(
+                asset_id=asset,
+                agent_id=agent,
+                order_id=owners[agent].next_root(),
+                order_type=side,
+                price=Price(Decimal("100000000.00")),
+                quantity=quantity,
+                day=0,
+                time=0,
+                seq_num=seq,
+            )
+            for seq, (agent, side, quantity) in enumerate(
+                ((0, -1, 2**31 - 1), (1, 1, 2**31 - 2)), 1
+            )
+        )
+        for order in events:
+            audit.register_submission(order=order)
+        batch = MarketBatch(asset, 0, 0, mode, frozenset((0, 1)), events)
+        with TickContext.worker_execution(day=0, tick=0, asset_id=asset):
+            result = backend.match(batch=batch, book=book, audit=audit, timings=PhaseTimings())
+        resting = tuple(book.resting_orders())
+        assert len(resting) == 1 and resting[0].order_id == (1 << 63) - 1
+        assert (
+            resting[0].quantity == 1 and allocator.snapshot()["next_sequence"] == 1 << SEQUENCE_BITS
+        )
+        return MatchingContractVector.value((result, audit, resting, book.drain_resting_changes()))
+
+    assert run(rust_backend) == run(PythonMatchingBackend())

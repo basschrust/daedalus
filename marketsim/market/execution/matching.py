@@ -140,15 +140,8 @@ class MatchingBackend(Protocol):
     ) -> MatchResult: ...
 
 
-class PythonMatchingBackend:
-    """Existing FourHeap continuous/discrete semantics, run in sealed order."""
-
-    def create_book(
-        self, *, asset_id: int, child_ids: MarketChildIds, audit: ExchangeAudit
-    ) -> FourHeap:
-        book = FourHeap(plus_one=True, market_id=asset_id, child_ids=child_ids)
-        book.bind_audit(audit=audit)
-        return book
+class OrderedMatchingBackend:
+    """Shared sealed-arrival driver, independent of book implementation."""
 
     def match(
         self,
@@ -229,3 +222,14 @@ class PythonMatchingBackend:
         return MatchResult(
             batch.asset_id, batch.day, batch.tick, tuple(matched), tuple(replacements)
         )
+
+
+class PythonMatchingBackend(OrderedMatchingBackend):
+    """Existing FourHeap continuous/discrete semantics, run in sealed order."""
+
+    def create_book(
+        self, *, asset_id: int, child_ids: MarketChildIds, audit: ExchangeAudit
+    ) -> FourHeap:
+        book = FourHeap(plus_one=True, market_id=asset_id, child_ids=child_ids)
+        book.bind_audit(audit=audit)
+        return book
