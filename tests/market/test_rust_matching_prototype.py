@@ -527,6 +527,83 @@ def test_invalid_late_wire_does_not_consume_or_retain_earlier_arrival(
         assert book._prepared is None and not book._matched_legs
 
 
+@pytest.mark.parametrize("mode", ["continuous", "discrete"])
+def test_ingress_preflight_crosses_command_barriers(
+    mode: str, rust_backend: RustMatchingBackend
+) -> None:
+    scenario = MarketScenario(rust_backend, mode=mode, seed=1)
+    scenario.audit.tick = 0
+    first = scenario.order(agent=1, side=1, cents=10000, quantity=1, tick=0)
+    late = scenario.order(agent=2, side=-1, cents=10000, quantity=1, tick=0)
+    first.seq_num, late.seq_num = 1, 3
+    cancel = CancelOrder(
+        asset_id=scenario.ASSET,
+        day=scenario.DAY,
+        time=0,
+        agent_id=1,
+        request_id="cancel-first",
+        root_order_id=first.order_id,
+    )
+    batch = MarketBatch(
+        scenario.ASSET,
+        scenario.DAY,
+        0,
+        mode,
+        frozenset(scenario.OWNERS),
+        (first, cancel, late),
+    )
+    late.valid_until = True
+    book = scenario.book
+    cursor = book.child_ids.snapshot()
+    with TickContext.worker_execution(day=scenario.DAY, tick=0, asset_id=scenario.ASSET):
+        with patch.object(book, "_engine", wraps=book._engine) as engine:
+            with pytest.raises(TypeError, match="exact int"):
+                rust_backend.match(
+                    batch=batch, book=book, audit=scenario.audit, timings=PhaseTimings()
+                )
+            assert not engine.insert_many.called and not engine.remove.called
+        assert not scenario.audit.arrivals and not scenario.audit.command_results
+        assert not scenario.audit.cancellations and not scenario.audit.executions
+        assert book.child_ids.snapshot() == cursor
+        assert book._prepared is None and book.resting_order_count() == 0
+        late.valid_until = None
+        result = rust_backend.match(
+            batch=batch, book=book, audit=scenario.audit, timings=PhaseTimings()
+        )
+        assert not result.matched_orders
+        assert first.order_id in scenario.audit.cancellations
+        assert [row.status for row in scenario.audit.command_results] == ["APPLIED"]
+        assert [order.order_id for order in book.resting_orders()] == [late.order_id]
+
+
+@pytest.mark.parametrize("mode", ["continuous", "discrete"])
+def test_nonpositive_arrivals_keep_reference_skip_semantics(
+    mode: str, rust_backend: RustMatchingBackend
+) -> None:
+    def replay(backend: MatchingBackend) -> dict:
+        scenario = MarketScenario(backend, mode=mode, seed=1)
+        scenario.audit.tick = 0
+        events = tuple(
+            scenario.order(agent=1, side=1, cents=10000, quantity=quantity, tick=0)
+            for quantity in (0, -1, 1)
+        )
+        for seq, event in enumerate(events, 1):
+            event.seq_num = seq
+        batch = MarketBatch(
+            scenario.ASSET, scenario.DAY, 0, mode, frozenset(scenario.OWNERS), events
+        )
+        with TickContext.worker_execution(day=scenario.DAY, tick=0, asset_id=scenario.ASSET):
+            result = backend.match(
+                batch=batch, book=scenario.book, audit=scenario.audit, timings=PhaseTimings()
+            )
+        assert len(scenario.audit.arrivals) == 1
+        return MatchingContractVector.value(
+            (result, scenario.audit, tuple(scenario.book.resting_orders()))
+        )
+
+    assert replay(rust_backend) == replay(PythonMatchingBackend())
+
+
 def test_resting_snapshot_detects_mutation_and_poisoned_book(
     rust_backend: RustMatchingBackend,
 ) -> None:

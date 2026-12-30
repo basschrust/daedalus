@@ -42,7 +42,7 @@ type InsertReply = tuple[list[FillWire], RestingWire | None, int]
 
 
 class NativeOrderCodec:
-    """Fixed-scale encoding exclusively for the already validated Order.price."""
+    """Validate and encode the exact fixed-layout native matching order."""
 
     @staticmethod
     def require_context() -> None:
@@ -61,61 +61,59 @@ class NativeOrderCodec:
         parts = order.price.as_tuple()
         if parts.sign or parts.exponent != -2:
             raise ValueError("Native matching requires positive prices at scale two")
-        cents = int("".join(str(digit) for digit in parts.digits))
-        # Reuse the scalar contract's exact type/width checks rather than
-        # accepting implicit numeric coercion or inventing a second ID range.
-        NumericBatch(
-            ids=(
-                order.asset_id,
-                order.agent_id,
-                order.order_id,
-                order.root_order_id,
-                order.parent_id,
-                order.day,
-                order.time,
-                order.valid_until,
-                order.seq_num,
-            ),
-            integers=(order.order_type, order.quantity, cents),
-        ).to_wire()
-        if not 0 < cents <= 10_000_000_000 or order.order_type not in (1, -1):
-            raise ValueError("Invalid native matching price or side")
-        if any(
-            value is None
-            for value in (
-                order.asset_id,
-                order.agent_id,
-                order.order_id,
-                order.root_order_id,
-                order.day,
-                order.time,
-            )
-        ):
-            raise ValueError("Native matching requires complete order identity")
-        if (
-            order.root_order_id >= CHILD_FLAG
-            or (order.parent_id is None and order.order_id != order.root_order_id)
-            or (
-                order.parent_id is not None
-                and order.order_id in (order.parent_id, order.root_order_id)
-            )
-            or order.seq_num == 0
-        ):
-            raise ValueError("Invalid native matching order lineage")
-        return (
+        # Accumulate the exact Decimal coefficient, without text conversion,
+        # context-dependent arithmetic, or a binary64 intermediate.
+        if len(parts.digits) > 19:
+            raise OverflowError("price cents outside the interchange range")
+        cents = 0
+        for digit in parts.digits:
+            cents = cents * 10 + digit
+
+        # Validate the fixed matching layout directly. NumericBatch is a
+        # general nullable scalar codec; constructing and discarding its four
+        # groups here adds no information. Retain its exact signed BIGINT
+        # bounds and type checks, including for optional identifiers.
+        asset, agent, identity, root, parent = (
             order.asset_id,
             order.agent_id,
             order.order_id,
             order.root_order_id,
             order.parent_id,
-            order.order_type,
-            order.quantity,
-            cents,
-            order.day,
-            order.time,
-            order.valid_until,
-            order.seq_num,
         )
+        side, quantity = order.order_type, order.quantity
+        day, tick, expiry, seq = order.day, order.time, order.valid_until, order.seq_num
+        for value in (asset, agent, identity, root, day, tick):
+            if type(value) is not int:
+                if value is None:
+                    raise ValueError("Native matching requires complete order identity")
+                raise TypeError("id must be an exact int")
+            if not 0 <= value < 1 << 63:
+                raise OverflowError("id outside the interchange range")
+        for value in (parent, expiry, seq):
+            if value is not None:
+                if type(value) is not int:
+                    raise TypeError("id must be an exact int")
+                if not 0 <= value < 1 << 63:
+                    raise OverflowError("id outside the interchange range")
+        for value in (side, quantity):
+            if type(value) is not int:
+                raise TypeError("integer must be an exact int")
+            if not -(1 << 63) <= value < 1 << 63:
+                raise OverflowError("integer outside the interchange range")
+        if cents >= 1 << 63:
+            raise OverflowError("price cents outside the interchange range")
+        if not 0 < cents <= 10_000_000_000 or side not in (1, -1):
+            raise ValueError("Invalid native matching price or side")
+        if quantity <= 0:
+            raise ValueError("Native insertion requires positive quantity")
+        if (
+            root >= CHILD_FLAG
+            or (parent is None and identity != root)
+            or (parent is not None and identity in (parent, root))
+            or seq == 0
+        ):
+            raise ValueError("Invalid native matching order lineage")
+        return (asset, agent, identity, root, parent, side, quantity, cents, day, tick, expiry, seq)
 
     @staticmethod
     def price(cents: int) -> Price:
@@ -169,11 +167,12 @@ class _OrderSnapshot:
             order.valid_until,
             order.seq_num,
         )
-        if current != self.wire or any(
-            type(value) is not type(expected)
-            for value, expected in zip(current, self.wire, strict=True)
-        ):
-            raise RuntimeError("Validated native order fields changed")
+        # The same immutable scalar objects normally survive from capture to
+        # consumption. Equal but separately constructed exact integers are
+        # also valid. Check type before equality for any reassigned field.
+        for value, expected in zip(current, self.wire, strict=True):
+            if value is not expected and (type(value) is not type(expected) or value != expected):
+                raise RuntimeError("Validated native order fields changed")
 
     def split(self, *, quantity: int, child_id: int | None) -> _OrderSnapshot | None:
         """Derive a remainder from validated immutable fields and a native child ID."""
