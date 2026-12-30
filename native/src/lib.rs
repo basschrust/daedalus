@@ -119,8 +119,8 @@ fn roundtrip_numeric_v1<'py>(
 fn daedalus_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("ABI_VERSION", 1)?;
     module.add("NUMERIC_CONTRACT_VERSION", 1)?;
-    module.add("MATCHING_CONTRACT_VERSION", 1)?;
-    module.add("MATCHING_BATCH_CONTRACT_VERSION", 1)?;
+    module.add("MATCHING_CONTRACT_VERSION", 2)?;
+    module.add("MATCHING_BATCH_CONTRACT_VERSION", 2)?;
     module.add_class::<matching::NativeBook>()?;
     module.add_function(wrap_pyfunction!(roundtrip_numeric_v1, module)?)?;
     Ok(())

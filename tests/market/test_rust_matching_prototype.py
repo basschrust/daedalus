@@ -69,7 +69,18 @@ def test_scalar_only_native_extension_requires_rebuild(monkeypatch: pytest.Monke
     old.roundtrip_numeric_v1 = lambda wire: wire
     old.NativeBook = lambda asset: None
     monkeypatch.setitem(sys.modules, "daedalus_native", old)
-    with pytest.raises(RuntimeError, match="rebuild native wheel for batching"):
+    with pytest.raises(RuntimeError, match="rebuild native wheel for compact matching replies"):
+        RustMatchingBackend()
+
+
+def test_full_reply_batch_extension_requires_rebuild(monkeypatch: pytest.MonkeyPatch) -> None:
+    old = ModuleType("daedalus_native")
+    old.ABI_VERSION = old.NUMERIC_CONTRACT_VERSION = old.MATCHING_CONTRACT_VERSION = 1
+    old.MATCHING_BATCH_CONTRACT_VERSION = 1
+    old.roundtrip_numeric_v1 = lambda wire: wire
+    old.NativeBook = type("NativeBook", (), {"insert_many": lambda self: None})
+    monkeypatch.setitem(sys.modules, "daedalus_native", old)
+    with pytest.raises(RuntimeError, match="rebuild native wheel for compact matching replies"):
         RustMatchingBackend()
 
 
@@ -533,7 +544,9 @@ def test_resting_snapshot_detects_mutation_and_poisoned_book(
             book.resting_order_count()
 
 
-@pytest.mark.parametrize("fault", ["missing", "extra", "modified"])
+@pytest.mark.parametrize(
+    "fault", ["missing", "extra", "price", "identity", "quantity", "counterparty", "flag", "bool"]
+)
 def test_native_clear_requires_exact_recorded_legs(
     fault: str, rust_backend: RustMatchingBackend
 ) -> None:
@@ -549,8 +562,14 @@ def test_native_clear_requires_exact_recorded_legs(
         elif fault == "extra":
             legs.append(legs[0])
         else:
-            wire, cents, arrived, other = legs[0]
-            legs[0] = (wire, cents + 1, arrived, other)
+            identity, quantity, cents, arrived, other = legs[0]
+            legs[0] = (
+                identity + 1 if fault == "identity" else identity,
+                quantity + 1 if fault == "quantity" else quantity,
+                cents + 1 if fault == "price" else cents,
+                not arrived if fault == "flag" else int(arrived) if fault == "bool" else arrived,
+                other + 1 if fault == "counterparty" else other,
+            )
         # Inject an inconsistent native reply after the operation has
         # mutated the native heap. The adapter may not fall back or retry.
         with patch.object(book, "_engine") as broken:
@@ -561,7 +580,23 @@ def test_native_clear_requires_exact_recorded_legs(
             book.resting_order_count()
 
 
-@pytest.mark.parametrize("fault", ["quantity", "lineage", "resting"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "quantity",
+        "zero",
+        "bool",
+        "lineage",
+        "missing_child",
+        "extra_child",
+        "foreign_child",
+        "arrival",
+        "waiting",
+        "price",
+        "resting",
+        "resting_quantity",
+    ],
+)
 def test_native_fill_requires_valid_split_and_final_projection(
     fault: str, rust_backend: RustMatchingBackend
 ) -> None:
@@ -574,23 +609,60 @@ def test_native_fill_requires_valid_split_and_final_projection(
 
         def corrupted_insert(*args: object) -> tuple:
             fills, resting, next_sequence = engine.insert(*args)
-            arriving, waiting, cents, arrival_rest, waiting_rest = fills[0]
-            assert arrival_rest is not None
+            arrival, waiting, quantity, cents, arrival_child, waiting_child = fills[0]
+            assert arrival_child is not None
             if fault == "quantity":
-                arrival_rest = (*arrival_rest[:6], arrival_rest[6] + 1, *arrival_rest[7:])
+                quantity += 1
+            elif fault == "zero":
+                quantity = 0
+            elif fault == "bool":
+                quantity = True
             elif fault == "lineage":
-                arrival_rest = (*arrival_rest[:4], arriving[2] + 1, *arrival_rest[5:])
-            else:
+                arrival_child += 1
+            elif fault == "missing_child":
+                arrival_child = None
+            elif fault == "extra_child":
+                waiting_child = arrival_child + 1
+            elif fault == "foreign_child":
+                arrival_child -= 1 << SEQUENCE_BITS
+            elif fault == "arrival":
+                arrival += 1
+            elif fault == "waiting":
+                waiting += 1
+            elif fault == "price":
+                cents += 1
+            elif fault == "resting":
                 resting = None
-            fills[0] = (arriving, waiting, cents, arrival_rest, waiting_rest)
+            elif fault == "resting_quantity":
+                resting = (resting[0], resting[1] + 1)
+            fills[0] = (arrival, waiting, quantity, cents, arrival_child, waiting_child)
             return fills, resting, next_sequence
 
         with patch.object(book, "_engine", wraps=engine) as broken:
             broken.insert.side_effect = corrupted_insert
-            with pytest.raises(RuntimeError, match="Native (remainder|resting)"):
+            with pytest.raises(RuntimeError, match="Native (fill|remainder|resting|child)"):
                 book.insert(incoming)
         with pytest.raises(RuntimeError, match="discard"):
             book.resting_order_count()
+
+
+def test_compact_native_reply_contains_only_dynamic_fields(
+    rust_backend: RustMatchingBackend,
+) -> None:
+    """Freeze the actual FFI reply layout independently of the Python adapter."""
+    market = 7
+    base = CHILD_FLAG | (market << SEQUENCE_BITS)
+    capacity = 1 << SEQUENCE_BITS
+    engine = rust_backend._native.NativeBook(market)
+    sell = (market, 80, 1, 1, None, -1, 5, 10000, 3, 10, 12, 1)
+    buy = (market, 81, 2, 2, None, 1, 2, 10100, 3, 10, None, 2)
+    assert engine.insert(sell, base, 0, capacity) == ([], (1, 5), 0)
+    assert engine.insert(buy, base, 0, capacity) == ([(2, 1, 2, 10000, None, base)], None, 1)
+    assert engine.clear() == [(2, 2, 10000, True, 1), (1, 2, 10000, False, 2)]
+    # Removal still uses the original full wire; verify Rust retained the
+    # immutable fields including the root, parent, owner, expiry and clock.
+    assert engine.remove(base) == (market, 80, base, 1, 1, -1, 3, 10000, 3, 10, 12, 1)
+    assert engine.resting_count() == 0
 
 
 @pytest.mark.parametrize("clear_each", [True, False])

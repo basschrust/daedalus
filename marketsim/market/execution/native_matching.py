@@ -33,9 +33,12 @@ type OrderWire = tuple[
     int, int, int, int, int | None, int, int, int, int, int, int | None, int | None
 ]
 
-type FillWire = tuple[OrderWire, OrderWire, int, OrderWire | None, OrderWire | None]
-type LegWire = tuple[OrderWire, int, bool, int]
-type InsertReply = tuple[list[FillWire], OrderWire | None, int]
+# Response v2 contains only identities, quantities, prices and child IDs.
+# The static order fields are already held in the validated OrderWire.
+type FillWire = tuple[int, int, int, int, int | None, int | None]
+type LegWire = tuple[int, int, int, bool, int]
+type RestingWire = tuple[int, int]
+type InsertReply = tuple[list[FillWire], RestingWire | None, int]
 
 
 class NativeOrderCodec:
@@ -172,34 +175,31 @@ class _OrderSnapshot:
         ):
             raise RuntimeError("Validated native order fields changed")
 
-    def split(self, filled: OrderWire, remainder: OrderWire | None) -> _OrderSnapshot | None:
-        """Check native fill identity, quantity conservation and child lineage."""
+    def split(self, *, quantity: int, child_id: int | None) -> _OrderSnapshot | None:
+        """Derive a remainder from validated immutable fields and a native child ID."""
         source = self.wire
-        if (
-            filled[:6] != source[:6]
-            or filled[7:] != source[7:]
-            or type(filled[6]) is not int
-            or not 0 < filled[6] <= source[6]
-        ):
-            raise RuntimeError("Native fill disagrees with the order snapshot")
-        outstanding = source[6] - filled[6]
-        if remainder is None:
+        outstanding = source[6] - quantity
+        if child_id is None:
             if outstanding:
                 raise RuntimeError("Native fill omitted a remainder")
             return None
         if (
             outstanding <= 0
-            or remainder[:2] != source[:2]
-            or remainder[3:6] != (source[3], source[2], source[5])
-            or remainder[7:] != source[7:]
-            or type(remainder[6]) is not int
-            or remainder[6] != outstanding
-            or type(remainder[2]) is not int
-            or not CHILD_FLAG <= remainder[2] < 1 << 63
-            or remainder[2] == source[2]
+            or type(child_id) is not int
+            or not CHILD_FLAG <= child_id < 1 << 63
+            or child_id == source[2]
         ):
             raise RuntimeError("Native remainder disagrees with the order snapshot")
-        return _OrderSnapshot(remainder, self.price)
+        # Only identity, parent and outstanding quantity change on a split.
+        # All other metadata and the immutable Price come from ingress.
+        wire = (*source[:2], child_id, source[3], source[2], source[5], outstanding, *source[7:])
+        return _OrderSnapshot(wire, self.price)
+
+    def filled(self, *, quantity: int) -> _OrderSnapshot:
+        """Reuse an unchanged snapshot or derive the filled fragment."""
+        if quantity == self.wire[6]:
+            return self
+        return _OrderSnapshot((*self.wire[:6], quantity, *self.wire[7:]), self.price)
 
     def make_order(self) -> Order:
         asset, agent, identity, root, parent, side, quantity, _, day, tick, expiry, seq = self.wire
@@ -373,22 +373,22 @@ class RustMatchingBook:
         self,
         *,
         order: Order,
-        wire: OrderWire,
-        limit: Price,
+        snapshot: _OrderSnapshot,
+        quantity: int,
         price: Price,
         cents: int,
         arrived: bool,
         other: int,
     ) -> None:
-        identity = wire[2]
+        identity = snapshot.wire[2]
         if identity in self._matched_legs or identity in self._resting_wires:
             raise RuntimeError("Duplicate native matched identity")
         self._matched_legs[identity] = _MatchedLeg(
-            _OrderSnapshot(wire, limit), price, cents, arrived, other
+            snapshot.filled(quantity=quantity), price, cents, arrived, other
         )
         # Preserve the mutation of the actual owned order for the caller and
         # the audit. Clear constructs a detached settlement order only once.
-        order.quantity = wire[6]
+        order.quantity = quantity
         self._matched(order, price=price, mode="arrived" if arrived else "waited", other=other)
 
     @staticmethod
@@ -457,26 +457,43 @@ class RustMatchingBook:
         child_base = CHILD_FLAG | (self.market_id << SEQUENCE_BITS)
         active_order: Order | None = order
         active: _OrderSnapshot | None = incoming
-        for arriving_wire, waiting_wire, price_cents, arrival_rest, waiting_rest in fills:
+        for arrival_id, waiting_id, quantity, price_cents, arrival_child, waiting_child in fills:
             if active is None or active_order is None:
                 raise RuntimeError("Native fill has no remaining arrival")
-            next_arrival = active.split(arriving_wire, arrival_rest)
-            waiting, previous = self._delete(side=waiting_wire[5], identity=waiting_wire[2])
-            next_waiting = previous.split(waiting_wire, waiting_rest)
             if (
-                arriving_wire[6] != waiting_wire[6]
-                or arriving_wire[5] != -waiting_wire[5]
-                or price_cents != waiting_wire[7]
+                type(arrival_id) is not int
+                or arrival_id != active.wire[2]
+                or type(waiting_id) is not int
+                or type(quantity) is not int
+                or type(price_cents) is not int
+            ):
+                raise RuntimeError("Native fill disagrees with the arrival snapshot")
+            previous = self._resting_wires.get(waiting_id)
+            if previous is None:
+                raise RuntimeError("Native fill references an unknown resting order")
+            if (
+                active.wire[5] != -previous.wire[5]
+                or quantity != min(active.wire[6], previous.wire[6])
+                or quantity <= 0
+                or price_cents != previous.wire[7]
+                or active.wire[5] * (active.wire[7] - price_cents) < 0
             ):
                 raise RuntimeError("Native fill disagrees with the resting projection")
 
+            # Validate child presence, ownership and allocation order before
+            # mutating the Python projection. Quantity conservation follows
+            # directly from the two validated snapshots and the fill amount.
+            next_arrival = active.split(quantity=quantity, child_id=arrival_child)
+            next_waiting = previous.split(quantity=quantity, child_id=waiting_child)
             for child in (next_arrival, next_waiting):
                 if child is not None:
-                    if child.wire[2] != child_base + expected_sequence:
+                    if (
+                        expected_sequence >= 1 << SEQUENCE_BITS
+                        or child.wire[2] != child_base + expected_sequence
+                    ):
                         raise RuntimeError("Native child allocation sequence disagrees")
                     expected_sequence += 1
-            # Both the limit and executed prices are already exact Price
-            # objects. Construct a new order only for a new child ID.
+            waiting, _ = self._delete(side=previous.wire[5], identity=waiting_id)
             price = previous.price
             remainder = None
             if next_arrival is not None:
@@ -488,34 +505,41 @@ class RustMatchingBook:
                 self._upsert(waiting_remainder, next_waiting)
             self._record_leg(
                 order=active_order,
-                wire=arriving_wire,
-                limit=active.price,
+                snapshot=active,
+                quantity=quantity,
                 price=price,
                 cents=price_cents,
                 arrived=True,
-                other=waiting_wire[2],
+                other=waiting_id,
             )
             self._record_leg(
                 order=waiting,
-                wire=waiting_wire,
-                limit=previous.price,
+                snapshot=previous,
+                quantity=quantity,
                 price=price,
                 cents=price_cents,
                 arrived=False,
-                other=arriving_wire[2],
+                other=arrival_id,
             )
             self._audit.record_execution(
                 active_order,
                 waiting,
                 price,
-                arriving_wire[6],
+                quantity,
                 self.current_arrival_seq,
                 trading_phase,
             )
-            # The same child can appear in the next fill or in the final
-            # resting response. Never decode it a second time.
             active_order, active = remainder, next_arrival
-        if (None if active is None else active.wire) != resting:
+        expected_resting = None if active is None else (active.wire[2], active.wire[6])
+        # Do not rely on tuple equality alone (bool is a subclass of int).
+        if resting != expected_resting or (
+            resting is not None
+            and (
+                type(resting) is not tuple
+                or type(resting[0]) is not int
+                or type(resting[1]) is not int
+            )
+        ):
             raise RuntimeError("Native resting arrival disagrees with the fill sequence")
         if active is not None and active_order is not None:
             self._upsert(active_order, active)
@@ -631,10 +655,18 @@ class RustMatchingBook:
     def _apply_clear_reply(self, *, legs: list[LegWire], current_time: int) -> list[MatchedOrder]:
         result: list[MatchedOrder] = []
         cash_prices: dict[int, Price] = {}
-        for wire, cents, arrived, other in legs:
-            leg = self._matched_legs.pop(wire[2], None)
-            if leg is None or (leg.order.wire, leg.cents, leg.arrived, leg.other) != (
-                wire,
+        for identity, quantity, cents, arrived, other in legs:
+            if (
+                type(identity) is not int
+                or type(quantity) is not int
+                or type(cents) is not int
+                or type(arrived) is not bool
+                or type(other) is not int
+            ):
+                raise RuntimeError("Native clear contains invalid field types")
+            leg = self._matched_legs.pop(identity, None)
+            if leg is None or (leg.order.wire[6], leg.cents, leg.arrived, leg.other) != (
+                quantity,
                 cents,
                 arrived,
                 other,
@@ -710,14 +742,14 @@ class RustMatchingBackend(OrderedMatchingBackend):
         native_book = getattr(module, "NativeBook", None)
         if (
             type(version) is not int
-            or version != 1
+            or version != 2
             or type(batch_version) is not int
-            or batch_version != 1
+            or batch_version != 2
             or not callable(native_book)
             or not callable(getattr(native_book, "insert_many", None))
         ):
             raise RuntimeError(
-                "Incompatible daedalus_native matching extension; rebuild native wheel for batching"
+                "Incompatible daedalus_native matching extension; rebuild native wheel for compact matching replies"
             )
         self._native = module
 

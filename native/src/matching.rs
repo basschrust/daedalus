@@ -24,15 +24,15 @@ type OrderWire = (
     Option<i64>,
     Option<i64>,
 );
-type FillWire = (
-    OrderWire,
-    OrderWire,
-    i64,
-    Option<OrderWire>,
-    Option<OrderWire>,
-);
-type LegWire = (OrderWire, i64, bool, i64);
-type InsertReply = (Vec<FillWire>, Option<OrderWire>, i64);
+// Response v2: orders already entered through the validated 12-field
+// ingress wire. Only identities and changing fields cross back to Python.
+// Fill: arrival ID, resting ID, quantity, execution cents, two child IDs.
+type FillWire = (i64, i64, i64, i64, Option<i64>, Option<i64>);
+// Clear: ID, quantity, execution cents, arrival/waited flag, counterparty ID.
+type LegWire = (i64, i64, i64, bool, i64);
+// Keep final resting identity and quantity as an independent replay check.
+type RestingWire = (i64, i64);
+type InsertReply = (Vec<FillWire>, Option<RestingWire>, i64);
 // The clear is absent in discrete mode, not merely an empty clear.
 type BatchInsertReply = (InsertReply, Option<Vec<LegWire>>);
 type Key = (i64, i64);
@@ -227,11 +227,12 @@ struct Fill {
 impl Fill {
     fn wire(&self) -> FillWire {
         (
-            self.arrived.wire(),
-            self.waited.wire(),
+            self.arrived.id,
+            self.waited.id,
+            self.arrived.quantity,
             self.price,
-            self.arrival_remainder.as_ref().map(Order::wire),
-            self.resting_remainder.as_ref().map(Order::wire),
+            self.arrival_remainder.as_ref().map(|order| order.id),
+            self.resting_remainder.as_ref().map(|order| order.id),
         )
     }
 }
@@ -251,7 +252,8 @@ impl Leg {
 
     fn wire(self) -> LegWire {
         (
-            self.order.wire(),
+            self.order.id,
+            self.order.quantity,
             self.price,
             self.arrived,
             self.matched_with,
@@ -399,7 +401,7 @@ impl NativeBook {
             self.add_leg(fill.arrived, fill.price, true, waited_id);
             self.add_leg(fill.waited, fill.price, false, arrived_id);
         }
-        let resting = remaining.as_ref().map(Order::wire);
+        let resting = remaining.as_ref().map(|order| (order.id, order.quantity));
         if let Some(order) = remaining {
             self.side_mut(order.side).add(order);
         }
