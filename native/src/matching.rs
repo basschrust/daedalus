@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use pyo3::exceptions::{PyOverflowError, PyValueError};
+use pyo3::exceptions::{PyOverflowError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyBool;
 
 use super::{exact_tuple, identifier, signed};
 
@@ -32,6 +33,8 @@ type FillWire = (
 );
 type LegWire = (OrderWire, i64, bool, i64);
 type InsertReply = (Vec<FillWire>, Option<OrderWire>, i64);
+// The clear is absent in discrete mode, not merely an empty clear.
+type BatchInsertReply = (InsertReply, Option<Vec<LegWire>>);
 type Key = (i64, i64);
 
 // Wire invariants mirror the existing MarketChildIds layout. Rust checks
@@ -286,9 +289,19 @@ pub(crate) struct NativeBook {
     buy_matched: MatchedSide,
     sell_matched: MatchedSide,
     matched_ids: HashSet<i64>,
+    failed: bool,
 }
 
 impl NativeBook {
+    fn require_ready(&self) -> PyResult<()> {
+        if self.failed {
+            return Err(PyRuntimeError::new_err(
+                "native batch failed; discard the book",
+            ));
+        }
+        Ok(())
+    }
+
     fn side(&self, side: i64) -> &RestingSide {
         if side == 1 {
             &self.buys
@@ -332,43 +345,11 @@ impl NativeBook {
         }
         Ok(())
     }
-}
 
-#[pymethods]
-impl NativeBook {
-    #[new]
-    fn new(market: Bound<'_, PyAny>) -> PyResult<Self> {
-        let market = identifier(&market)?;
-        if market > MAX_MARKET_ID {
-            return Err(PyValueError::new_err("invalid market ID"));
-        }
-        Ok(Self {
-            market,
-            buys: RestingSide::default(),
-            sells: RestingSide::default(),
-            buy_matched: MatchedSide::default(),
-            sell_matched: MatchedSide::default(),
-            matched_ids: HashSet::new(),
-        })
-    }
-
-    fn insert(
-        &mut self,
-        wire: Bound<'_, PyAny>,
-        child_base: Bound<'_, PyAny>,
-        next_sequence: Bound<'_, PyAny>,
-        capacity: Bound<'_, PyAny>,
-    ) -> PyResult<InsertReply> {
-        let incoming = Order::decode(wire)?;
+    fn insert_order(&mut self, incoming: Order, ids: &mut ChildRange) -> PyResult<InsertReply> {
         if incoming.asset != self.market || self.contains(incoming.id) {
             return Err(PyValueError::new_err("foreign or duplicate matching order"));
         }
-        let mut ids = ChildRange::new(
-            self.market,
-            identifier(&child_base)?,
-            identifier(&next_sequence)?,
-            identifier(&capacity)?,
-        )?;
         let arrival_id = incoming.id;
         let opposite = -incoming.side;
         let mut remaining = Some(incoming);
@@ -388,8 +369,8 @@ impl NativeBook {
             let price = waited.cents;
             let quantity = arrived.quantity.min(waited.quantity);
             // Allocation order is part of the economic replay contract.
-            let arrival_remainder = arrived.split(quantity, &mut ids)?;
-            let resting_remainder = waited.split(quantity, &mut ids)?;
+            let arrival_remainder = arrived.split(quantity, ids)?;
+            let resting_remainder = waited.split(quantity, ids)?;
             for remainder in [&arrival_remainder, &resting_remainder]
                 .into_iter()
                 .flatten()
@@ -425,7 +406,108 @@ impl NativeBook {
         Ok((output, resting, ids.next))
     }
 
+    fn clear_legs(&mut self) -> Vec<LegWire> {
+        self.matched_ids.clear();
+        // Settlement legs must have precisely the reference heap-array order.
+        std::mem::take(&mut self.buy_matched.heap)
+            .into_iter()
+            .chain(std::mem::take(&mut self.sell_matched.heap))
+            .map(Leg::wire)
+            .collect()
+    }
+}
+
+#[pymethods]
+impl NativeBook {
+    #[new]
+    fn new(market: Bound<'_, PyAny>) -> PyResult<Self> {
+        let market = identifier(&market)?;
+        if market > MAX_MARKET_ID {
+            return Err(PyValueError::new_err("invalid market ID"));
+        }
+        Ok(Self {
+            market,
+            buys: RestingSide::default(),
+            sells: RestingSide::default(),
+            buy_matched: MatchedSide::default(),
+            sell_matched: MatchedSide::default(),
+            matched_ids: HashSet::new(),
+            failed: false,
+        })
+    }
+
+    fn insert(
+        &mut self,
+        wire: Bound<'_, PyAny>,
+        child_base: Bound<'_, PyAny>,
+        next_sequence: Bound<'_, PyAny>,
+        capacity: Bound<'_, PyAny>,
+    ) -> PyResult<InsertReply> {
+        self.require_ready()?;
+        let incoming = Order::decode(wire)?;
+        let mut ids = ChildRange::new(
+            self.market,
+            identifier(&child_base)?,
+            identifier(&next_sequence)?,
+            identifier(&capacity)?,
+        )?;
+        self.insert_order(incoming, &mut ids)
+    }
+
+    /// Insert consecutive arrivals in sealed order. Commands are handled by
+    /// Python between runs. Clear every arrival in continuous mode, never
+    /// between arrivals in discrete mode.
+    fn insert_many(
+        &mut self,
+        wires: Bound<'_, PyAny>,
+        child_base: Bound<'_, PyAny>,
+        next_sequence: Bound<'_, PyAny>,
+        capacity: Bound<'_, PyAny>,
+        clear_each: Bound<'_, PyAny>,
+    ) -> PyResult<Vec<BatchInsertReply>> {
+        self.require_ready()?;
+        if !clear_each.is_exact_instance_of::<PyBool>() {
+            return Err(PyTypeError::new_err("clear_each must be an exact bool"));
+        }
+        let clear_each: bool = clear_each.extract()?;
+        let mut ids = ChildRange::new(
+            self.market,
+            identifier(&child_base)?,
+            identifier(&next_sequence)?,
+            identifier(&capacity)?,
+        )?;
+        // Decode the entire input before any mutation. A malformed later
+        // wire cannot cause an earlier arrival to enter the book.
+        let incoming: Vec<Order> = exact_tuple(wires, "matching arrival run")?
+            .iter()
+            .map(Order::decode)
+            .collect::<PyResult<_>>()?;
+        if incoming.iter().any(|order| order.asset != self.market) {
+            return Err(PyValueError::new_err("foreign matching arrival"));
+        }
+
+        let mut replies = Vec::with_capacity(incoming.len());
+        for order in incoming {
+            let reply = match self.insert_order(order, &mut ids) {
+                Ok(reply) => reply,
+                Err(error) => {
+                    // Each insert is planned before committing. Earlier
+                    // arrivals in this run may already have committed; no
+                    // whole-book clone or unsafe retry is attempted.
+                    if !replies.is_empty() {
+                        self.failed = true;
+                    }
+                    return Err(error);
+                }
+            };
+            let legs = clear_each.then(|| self.clear_legs());
+            replies.push((reply, legs));
+        }
+        Ok(replies)
+    }
+
     fn remove(&mut self, id: Bound<'_, PyAny>) -> PyResult<Option<OrderWire>> {
+        self.require_ready()?;
         let id = identifier(&id)?;
         if self.matched_ids.contains(&id) {
             return Err(PyValueError::new_err("cannot cancel a matched leg"));
@@ -438,24 +520,22 @@ impl NativeBook {
             .map(Order::wire))
     }
 
-    fn clear(&mut self) -> Vec<LegWire> {
-        self.matched_ids.clear();
-        // Settlement legs must have precisely the reference heap-array order.
-        std::mem::take(&mut self.buy_matched.heap)
-            .into_iter()
-            .chain(std::mem::take(&mut self.sell_matched.heap))
-            .map(Leg::wire)
-            .collect()
+    fn clear(&mut self) -> PyResult<Vec<LegWire>> {
+        self.require_ready()?;
+        Ok(self.clear_legs())
     }
 
-    fn best_bid(&self) -> Option<i64> {
-        self.buys.best()
+    fn best_bid(&self) -> PyResult<Option<i64>> {
+        self.require_ready()?;
+        Ok(self.buys.best())
     }
-    fn best_ask(&self) -> Option<i64> {
-        self.sells.best()
+    fn best_ask(&self) -> PyResult<Option<i64>> {
+        self.require_ready()?;
+        Ok(self.sells.best())
     }
 
     fn at_volume(&self, side: Bound<'_, PyAny>, volume: Bound<'_, PyAny>) -> PyResult<Option<i64>> {
+        self.require_ready()?;
         let side = signed(&side, "depth side")?;
         let volume = signed(&volume, "depth volume")?;
         if !matches!(side, -1 | 1) || volume <= 0 {
@@ -464,7 +544,8 @@ impl NativeBook {
         Ok(self.side(side).at_volume(volume))
     }
 
-    fn resting_count(&self) -> usize {
-        self.buys.orders.len() + self.sells.orders.len()
+    fn resting_count(&self) -> PyResult<usize> {
+        self.require_ready()?;
+        Ok(self.buys.orders.len() + self.sells.orders.len())
     }
 }

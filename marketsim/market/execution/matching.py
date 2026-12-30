@@ -179,28 +179,36 @@ class OrderedMatchingBackend:
                 if record is not None:
                     record["seq_num"] = event.seq_num
 
+        matched, replacements = self._execute_events(
+            batch=batch, book=book, audit=audit, timings=timings
+        )
+
+        # Retain the final clear in both trading modes and keep leg order exact.
+        with timings.measure("execution.market_step.final_clear"):
+            matched.extend(book.market_clear(current_time=batch.tick))
+        with timings.measure("execution.market_step.midprice"):
+            book.update_midprice(current_time=batch.tick)
+        return MatchResult(
+            batch.asset_id, batch.day, batch.tick, tuple(matched), tuple(replacements)
+        )
+
+    def _execute_events(
+        self, *, batch: MarketBatch, book: MatchingBook, audit: ExchangeAudit, timings: PhaseTimings
+    ) -> tuple[list[MatchedOrder], list[SubmissionSummary]]:
+        # The reference book retains its existing per-arrival execution.
         matched: list[MatchedOrder] = []
         replacements: list[SubmissionSummary] = []
         for batch_seq, order in enumerate(batch.events, start=1):
             if isinstance(order, COMMAND_TYPES):
-                with timings.measure("execution.market_step.command"):
-                    result, order = ExchangeCommandExecutor.apply(
-                        book=book,
-                        registered_ids=batch.registered_ids,
-                        records=audit.submitted_records,
-                        asset_id=batch.asset_id,
-                        day=batch.day,
-                        command=order,
-                        tick=batch.tick,
-                    )
-                    audit.event_seq += 1
-                    audit.command_results.append(replace(result, event_seq=audit.event_seq))
-                    if order is not None:
-                        order.seq_num = batch_seq
-                        audit.register_submission(order=order)
-                        replacements.append(
-                            SubmissionSummary(order.agent_id, order.order_type, order.quantity)
-                        )
+                order = self._apply_command(
+                    batch=batch,
+                    book=book,
+                    audit=audit,
+                    timings=timings,
+                    command=order,
+                    batch_seq=batch_seq,
+                    replacements=replacements,
+                )
                 if order is None:
                     continue
             if order.quantity <= 0:
@@ -216,14 +224,39 @@ class OrderedMatchingBackend:
                 if batch.market_type == "continuous":
                     matched.extend(book.market_clear(current_time=batch.tick))
 
-        # Retain the final clear in both trading modes and keep leg order exact.
-        with timings.measure("execution.market_step.final_clear"):
-            matched.extend(book.market_clear(current_time=batch.tick))
-        with timings.measure("execution.market_step.midprice"):
-            book.update_midprice(current_time=batch.tick)
-        return MatchResult(
-            batch.asset_id, batch.day, batch.tick, tuple(matched), tuple(replacements)
-        )
+        return matched, replacements
+
+    @staticmethod
+    def _apply_command(
+        *,
+        batch: MarketBatch,
+        book: MatchingBook,
+        audit: ExchangeAudit,
+        timings: PhaseTimings,
+        command: Command,
+        batch_seq: int,
+        replacements: list[SubmissionSummary],
+    ) -> Order | None:
+        # Keep command policy, replacement creation and audit ordering shared.
+        with timings.measure("execution.market_step.command"):
+            result, order = ExchangeCommandExecutor.apply(
+                book=book,
+                registered_ids=batch.registered_ids,
+                records=audit.submitted_records,
+                asset_id=batch.asset_id,
+                day=batch.day,
+                command=command,
+                tick=batch.tick,
+            )
+            audit.event_seq += 1
+            audit.command_results.append(replace(result, event_seq=audit.event_seq))
+            if order is not None:
+                order.seq_num = batch_seq
+                audit.register_submission(order=order)
+                replacements.append(
+                    SubmissionSummary(order.agent_id, order.order_type, order.quantity)
+                )
+        return order
 
 
 class PythonMatchingBackend(OrderedMatchingBackend):

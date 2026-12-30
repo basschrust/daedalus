@@ -17,8 +17,10 @@ from marketsim.market.execution.matching import (
     MatchingBook,
     MatchResult,
     OrderedMatchingBackend,
+    SubmissionSummary,
 )
 from marketsim.market.execution.resting_order_index import RestingOrderIndex
+from marketsim.market.fourheap.exchange_events import COMMAND_TYPES
 from marketsim.market.fourheap.fourheap import FourHeap
 from marketsim.market.fourheap.order import MatchedOrder, Order
 from marketsim.market.price import Price
@@ -30,6 +32,10 @@ from marketsim.utils.tick_phases import TickContext, TickPhase
 type OrderWire = tuple[
     int, int, int, int, int | None, int, int, int, int, int, int | None, int | None
 ]
+
+type FillWire = tuple[OrderWire, OrderWire, int, OrderWire | None, OrderWire | None]
+type LegWire = tuple[OrderWire, int, bool, int]
+type InsertReply = tuple[list[FillWire], OrderWire | None, int]
 
 
 class NativeOrderCodec:
@@ -406,79 +412,166 @@ class RustMatchingBook:
         incoming = self._take_wire(order)
         allocator = self.child_ids.snapshot()
         try:
-            fills, resting, next_sequence = self._engine.insert(
+            reply = self._engine.insert(
                 incoming.wire,
                 CHILD_FLAG | (self.market_id << SEQUENCE_BITS),
                 allocator["next_sequence"],
                 1 << SEQUENCE_BITS,
             )
-            # One namespace and one lifetime allocator, even though Rust
-            # allocates the deterministic split sequence within the insertion.
+            next_sequence = self._apply_insert_reply(
+                order=order,
+                incoming=incoming,
+                reply=reply,
+                expected_sequence=allocator["next_sequence"],
+                trading_phase=trading_phase,
+            )
             self.child_ids.advance_to(
                 snapshot={"market_id": self.market_id, "next_sequence": next_sequence}
             )
-            active_order: Order | None = order
-            active: _OrderSnapshot | None = incoming
-            for arriving_wire, waiting_wire, price_cents, arrival_rest, waiting_rest in fills:
-                if active is None or active_order is None:
-                    raise RuntimeError("Native fill has no remaining arrival")
-                waiting, previous = self._delete(side=waiting_wire[5], identity=waiting_wire[2])
-                next_arrival = active.split(arriving_wire, arrival_rest)
-                next_waiting = previous.split(waiting_wire, waiting_rest)
-                if (
-                    arriving_wire[6] != waiting_wire[6]
-                    or arriving_wire[5] != -waiting_wire[5]
-                    or price_cents != waiting_wire[7]
-                ):
-                    raise RuntimeError("Native fill disagrees with the resting projection")
-
-                # Both the limit and executed prices are already exact Price
-                # objects. Construct a new order only for a new child ID.
-                price = previous.price
-                remainder = None
-                if next_arrival is not None:
-                    remainder = next_arrival.make_order()
-                    self._audit.record_order_event("remainder", remainder)
-                if next_waiting is not None:
-                    waiting_remainder = next_waiting.make_order()
-                    self._audit.record_order_event("remainder", waiting_remainder)
-                    self._upsert(waiting_remainder, next_waiting)
-                self._record_leg(
-                    order=active_order,
-                    wire=arriving_wire,
-                    limit=active.price,
-                    price=price,
-                    cents=price_cents,
-                    arrived=True,
-                    other=waiting_wire[2],
-                )
-                self._record_leg(
-                    order=waiting,
-                    wire=waiting_wire,
-                    limit=previous.price,
-                    price=price,
-                    cents=price_cents,
-                    arrived=False,
-                    other=arriving_wire[2],
-                )
-                self._audit.record_execution(
-                    active_order,
-                    waiting,
-                    price,
-                    arriving_wire[6],
-                    self.current_arrival_seq,
-                    trading_phase,
-                )
-                # The same child can appear in the next fill or in the final
-                # resting response. Never decode it a second time.
-                active_order, active = remainder, next_arrival
-            if (None if active is None else active.wire) != resting:
-                raise RuntimeError("Native resting arrival disagrees with the fill sequence")
-            if active is not None and active_order is not None:
-                self._upsert(active_order, active)
         except Exception:
             # There is no transactional cross-language rollback. If a reply
             # cannot be applied, stop before any barrier may publish it.
+            self._failed = True
+            raise
+
+    def _apply_insert_reply(
+        self,
+        *,
+        order: Order,
+        incoming: _OrderSnapshot,
+        reply: InsertReply,
+        expected_sequence: int,
+        trading_phase: str,
+    ) -> int:
+        # Apply responses in their logical arrival order, whether they came
+        # from a scalar call or a single native run.
+        fills, resting, next_sequence = reply
+        # Validate the allocator cursor and every child in its exact allocation
+        # order. The shared allocator is advanced once at the end of the run;
+        # no command can allocate or observe its state inside that run.
+        if (
+            type(next_sequence) is not int
+            or not expected_sequence <= next_sequence <= 1 << SEQUENCE_BITS
+        ):
+            raise RuntimeError("Invalid native child allocator cursor")
+        child_base = CHILD_FLAG | (self.market_id << SEQUENCE_BITS)
+        active_order: Order | None = order
+        active: _OrderSnapshot | None = incoming
+        for arriving_wire, waiting_wire, price_cents, arrival_rest, waiting_rest in fills:
+            if active is None or active_order is None:
+                raise RuntimeError("Native fill has no remaining arrival")
+            next_arrival = active.split(arriving_wire, arrival_rest)
+            waiting, previous = self._delete(side=waiting_wire[5], identity=waiting_wire[2])
+            next_waiting = previous.split(waiting_wire, waiting_rest)
+            if (
+                arriving_wire[6] != waiting_wire[6]
+                or arriving_wire[5] != -waiting_wire[5]
+                or price_cents != waiting_wire[7]
+            ):
+                raise RuntimeError("Native fill disagrees with the resting projection")
+
+            for child in (next_arrival, next_waiting):
+                if child is not None:
+                    if child.wire[2] != child_base + expected_sequence:
+                        raise RuntimeError("Native child allocation sequence disagrees")
+                    expected_sequence += 1
+            # Both the limit and executed prices are already exact Price
+            # objects. Construct a new order only for a new child ID.
+            price = previous.price
+            remainder = None
+            if next_arrival is not None:
+                remainder = next_arrival.make_order()
+                self._audit.record_order_event("remainder", remainder)
+            if next_waiting is not None:
+                waiting_remainder = next_waiting.make_order()
+                self._audit.record_order_event("remainder", waiting_remainder)
+                self._upsert(waiting_remainder, next_waiting)
+            self._record_leg(
+                order=active_order,
+                wire=arriving_wire,
+                limit=active.price,
+                price=price,
+                cents=price_cents,
+                arrived=True,
+                other=waiting_wire[2],
+            )
+            self._record_leg(
+                order=waiting,
+                wire=waiting_wire,
+                limit=previous.price,
+                price=price,
+                cents=price_cents,
+                arrived=False,
+                other=arriving_wire[2],
+            )
+            self._audit.record_execution(
+                active_order,
+                waiting,
+                price,
+                arriving_wire[6],
+                self.current_arrival_seq,
+                trading_phase,
+            )
+            # The same child can appear in the next fill or in the final
+            # resting response. Never decode it a second time.
+            active_order, active = remainder, next_arrival
+        if (None if active is None else active.wire) != resting:
+            raise RuntimeError("Native resting arrival disagrees with the fill sequence")
+        if active is not None and active_order is not None:
+            self._upsert(active_order, active)
+        if expected_sequence != next_sequence:
+            raise RuntimeError("Native child allocator cursor disagrees with fills")
+        return next_sequence
+
+    def _insert_run(
+        self, *, orders: list[Order], tick: int, clear_each: bool
+    ) -> list[MatchedOrder]:
+        TickContext.require(TickPhase.EXECUTION, asset_id=self.market_id, tick=tick)
+        self._require_ready()
+        if not orders:
+            return []
+        for order in orders:
+            if order.asset_id != self.market_id or order.time != tick or order.quantity <= 0:
+                raise ValueError("Invalid native arrival run")
+        snapshots = [self._take_wire(order) for order in orders]
+        allocator = self.child_ids.snapshot()
+        try:
+            replies = self._engine.insert_many(
+                tuple(snapshot.wire for snapshot in snapshots),
+                CHILD_FLAG | (self.market_id << SEQUENCE_BITS),
+                allocator["next_sequence"],
+                1 << SEQUENCE_BITS,
+                clear_each,
+            )
+            if len(replies) != len(orders):
+                raise RuntimeError("Native arrival run reply count disagrees")
+            matched: list[MatchedOrder] = []
+            next_sequence = allocator["next_sequence"]
+            for order, snapshot, (reply, legs) in zip(orders, snapshots, replies, strict=True):
+                # Native state is ahead only inside this private run. Rebuild
+                # the projection and ledger before another command or phase
+                # can observe the book. Never record all arrivals in advance.
+                self.current_arrival_seq = self._audit.record_arrival(order=order, tick=tick)
+                next_sequence = self._apply_insert_reply(
+                    order=order,
+                    incoming=snapshot,
+                    reply=reply,
+                    expected_sequence=next_sequence,
+                    trading_phase="continuous",
+                )
+                if clear_each:
+                    if legs is None:
+                        raise RuntimeError("Native arrival run omitted a continuous clear")
+                    matched.extend(self._apply_clear_reply(legs=legs, current_time=tick))
+                elif legs is not None:
+                    raise RuntimeError("Native arrival run unexpectedly cleared discrete orders")
+            self.child_ids.advance_to(
+                snapshot={"market_id": self.market_id, "next_sequence": next_sequence}
+            )
+            return matched
+        except Exception:
+            # One or more native arrivals may already have committed.
+            # Do not publish, retry or fall back on this book.
             self._failed = True
             raise
 
@@ -530,45 +623,46 @@ class RustMatchingBook:
                 "Native prototype supports only the existing continuous clear operation"
             )
         try:
-            result = []
-            cash_prices: dict[int, Price] = {}
-            for wire, cents, arrived, other in self._engine.clear():
-                leg = self._matched_legs.pop(wire[2], None)
-                if leg is None or (leg.order.wire, leg.cents, leg.arrived, leg.other) != (
-                    wire,
-                    cents,
-                    arrived,
-                    other,
-                ):
-                    raise RuntimeError("Native clear disagrees with recorded fill")
-                # Native heap traversal is authoritative. Reuse verified
-                # values, not the original caller-owned mutated object.
-                order = leg.order.make_order()
-                price = leg.price
-                self._matched(
-                    order, price=price, mode="arrived" if arrived else "waited", other=other
-                )
-                # Compatibility: OrderQueue.market_clear retains the first
-                # executed price in a side's clear for the cash expression.
-                # Preserve this existing behaviour, even for multi-price
-                # sweeps. Changing it belongs to a separate economic review.
-                cash_price = cash_prices.setdefault(order.order_type, price)
-                result.append(
-                    MatchedOrder(
-                        price=price,
-                        cash=int(order.quantity) * Decimal(cash_price) * order.order_type,
-                        volume=order.quantity,
-                        day=order.day,
-                        time=current_time,
-                        order=order,
-                    )
-                )
-            if self._matched_legs:
-                raise RuntimeError("Native clear omitted matched legs")
-            return result
+            return self._apply_clear_reply(legs=self._engine.clear(), current_time=current_time)
         except Exception:
             self._failed = True
             raise
+
+    def _apply_clear_reply(self, *, legs: list[LegWire], current_time: int) -> list[MatchedOrder]:
+        result: list[MatchedOrder] = []
+        cash_prices: dict[int, Price] = {}
+        for wire, cents, arrived, other in legs:
+            leg = self._matched_legs.pop(wire[2], None)
+            if leg is None or (leg.order.wire, leg.cents, leg.arrived, leg.other) != (
+                wire,
+                cents,
+                arrived,
+                other,
+            ):
+                raise RuntimeError("Native clear disagrees with recorded fill")
+            # Native heap traversal is authoritative. Reuse verified
+            # values, not the original caller-owned mutated object.
+            order = leg.order.make_order()
+            price = leg.price
+            self._matched(order, price=price, mode="arrived" if arrived else "waited", other=other)
+            # Compatibility: OrderQueue.market_clear retains the first
+            # executed price in a side's clear for the cash expression.
+            # Preserve this existing behaviour, even for multi-price
+            # sweeps. Changing it belongs to a separate economic review.
+            cash_price = cash_prices.setdefault(order.order_type, price)
+            result.append(
+                MatchedOrder(
+                    price=price,
+                    cash=int(order.quantity) * Decimal(cash_price) * order.order_type,
+                    volume=order.quantity,
+                    day=order.day,
+                    time=current_time,
+                    order=order,
+                )
+            )
+        if self._matched_legs:
+            raise RuntimeError("Native clear omitted matched legs")
+        return result
 
     @staticmethod
     def _quote(cents: int | None, *, side: int) -> Decimal | float:
@@ -603,18 +697,27 @@ class RustMatchingBook:
 
 
 class RustMatchingBackend(OrderedMatchingBackend):
-    """Explicitly constructed prototype, using the existing ordered batch driver."""
+    """Explicitly constructed prototype, sharing validation and command policy."""
+
+    # Bound input buffering without imposing an economic batch boundary.
+    # A single large sweep can still produce many fills, just as before.
+    _MAX_ARRIVAL_RUN = 512
 
     def __init__(self) -> None:
         module = NativeNumericBridge.require().module
         version = getattr(module, "MATCHING_CONTRACT_VERSION", None)
+        batch_version = getattr(module, "MATCHING_BATCH_CONTRACT_VERSION", None)
+        native_book = getattr(module, "NativeBook", None)
         if (
             type(version) is not int
             or version != 1
-            or not callable(getattr(module, "NativeBook", None))
+            or type(batch_version) is not int
+            or batch_version != 1
+            or not callable(native_book)
+            or not callable(getattr(native_book, "insert_many", None))
         ):
             raise RuntimeError(
-                "Incompatible daedalus_native matching extension; rebuild native wheel"
+                "Incompatible daedalus_native matching extension; rebuild native wheel for batching"
             )
         self._native = module
 
@@ -644,3 +747,71 @@ class RustMatchingBackend(OrderedMatchingBackend):
         # exact wire encoding. The shared driver still validates all clocks.
         with book._prepare_batch(batch):
             return super().match(batch=batch, book=book, audit=audit, timings=timings)
+
+    def _execute_events(
+        self, *, batch: MarketBatch, book: MatchingBook, audit: ExchangeAudit, timings: PhaseTimings
+    ) -> tuple[list[MatchedOrder], list[SubmissionSummary]]:
+        if not isinstance(book, RustMatchingBook):
+            raise TypeError("Rust matching requires a RustMatchingBook")
+        pending: list[Order] = []
+        matched: list[MatchedOrder] = []
+        replacements: list[SubmissionSummary] = []
+        try:
+            for batch_seq, order in enumerate(batch.events, start=1):
+                if isinstance(order, COMMAND_TYPES):
+                    # Every command sees all earlier fills and live remainders.
+                    # This includes rejected commands and commands with no effect.
+                    self._flush_run(
+                        book=book, batch=batch, pending=pending, matched=matched, timings=timings
+                    )
+                    order = self._apply_command(
+                        batch=batch,
+                        book=book,
+                        audit=audit,
+                        timings=timings,
+                        command=order,
+                        batch_seq=batch_seq,
+                        replacements=replacements,
+                    )
+                    if order is None:
+                        continue
+                if order.quantity <= 0:
+                    continue
+                # A replacement is itself the next ordered arrival; following
+                # ordinary orders can share its run until the next command.
+                pending.append(order)
+                if len(pending) >= self._MAX_ARRIVAL_RUN:
+                    self._flush_run(
+                        book=book, batch=batch, pending=pending, matched=matched, timings=timings
+                    )
+            self._flush_run(
+                book=book, batch=batch, pending=pending, matched=matched, timings=timings
+            )
+            return matched, replacements
+        except Exception:
+            # Earlier runs/commands may have committed; never resume a failed
+            # exchange phase even if the current run was rejected early.
+            book._failed = True
+            raise
+
+    @staticmethod
+    def _flush_run(
+        *,
+        book: RustMatchingBook,
+        batch: MarketBatch,
+        pending: list[Order],
+        matched: list[MatchedOrder],
+        timings: PhaseTimings,
+    ) -> None:
+        if pending:
+            # Diagnostic call count changes from individual arrivals to
+            # native runs; the inclusive stage time covers both directions.
+            with timings.measure("execution.market_step.insert_and_clear"):
+                matched.extend(
+                    book._insert_run(
+                        orders=pending,
+                        tick=batch.tick,
+                        clear_each=batch.market_type == "continuous",
+                    )
+                )
+            pending.clear()

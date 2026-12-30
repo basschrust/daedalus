@@ -63,6 +63,16 @@ def test_stale_native_extension_is_not_matching_backend(monkeypatch: pytest.Monk
         RustMatchingBackend()
 
 
+def test_scalar_only_native_extension_requires_rebuild(monkeypatch: pytest.MonkeyPatch) -> None:
+    old = ModuleType("daedalus_native")
+    old.ABI_VERSION = old.NUMERIC_CONTRACT_VERSION = old.MATCHING_CONTRACT_VERSION = 1
+    old.roundtrip_numeric_v1 = lambda wire: wire
+    old.NativeBook = lambda asset: None
+    monkeypatch.setitem(sys.modules, "daedalus_native", old)
+    with pytest.raises(RuntimeError, match="rebuild native wheel for batching"):
+        RustMatchingBackend()
+
+
 @pytest.mark.parametrize("mode", ["continuous", "discrete"])
 def test_rust_matches_existing_golden_transcript(
     mode: str, rust_backend: RustMatchingBackend
@@ -421,6 +431,8 @@ def test_wire_reuse_across_sweeps_commands_and_expiry(
     # No encode on fill/cancel of a validated resting order, and no decode
     # or Price construction on the fill/clear path.
     with (
+        patch.object(book, "_engine", wraps=book._engine) as engine,
+        patch.object(book.child_ids, "advance_to", wraps=book.child_ids.advance_to) as advance,
         patch.object(NativeOrderCodec, "encode", wraps=NativeOrderCodec.encode) as encode,
         patch.object(NativeOrderCodec, "decode", side_effect=AssertionError("redundant decode")),
         patch.object(
@@ -433,6 +445,16 @@ def test_wire_reuse_across_sweeps_commands_and_expiry(
         )
         assert len(result.replacement_submissions) == 1
         assert encode.call_count == 6
+        # The modify observes the live child after five consecutive arrivals;
+        # the cancel observes its replacement after a second run.
+        assert [len(call.args[0]) for call in engine.insert_many.call_args_list] == [5, 1]
+        assert all(
+            call.args[4] is (mode == "continuous") for call in engine.insert_many.call_args_list
+        )
+        assert not engine.insert.called
+        assert engine.clear.call_count == 1
+        assert engine.remove.call_count == 2
+        assert advance.call_count == 2
         assert len(scenario.audit.executions) == 3
         assert len(scenario.audit.remainders) == 3
         assert len(result.matched_orders) == 6
@@ -569,3 +591,205 @@ def test_native_fill_requires_valid_split_and_final_projection(
                 book.insert(incoming)
         with pytest.raises(RuntimeError, match="discard"):
             book.resting_order_count()
+
+
+@pytest.mark.parametrize("clear_each", [True, False])
+def test_native_arrival_run_matches_scalar_api(
+    clear_each: bool, rust_backend: RustMatchingBackend
+) -> None:
+    market = 7
+    base = CHILD_FLAG | (market << SEQUENCE_BITS)
+    capacity = 1 << SEQUENCE_BITS
+    start = (1 << 40) + 99
+    wires = tuple(
+        (market, owner, identity, identity, None, side, quantity, price, 0, 0, None, identity)
+        for identity, (owner, side, quantity, price) in enumerate(
+            [
+                (0, -1, 2, 10000),
+                (1, -1, 3, 10100),
+                (2, 1, 7, 10200),
+                (3, -1, 1, 10100),
+                (0, -1, 1, 10200),
+                (1, 1, 2, 9900),
+            ],
+            1,
+        )
+    )
+    scalar = rust_backend._native.NativeBook(market)
+    batched = rust_backend._native.NativeBook(market)
+    expected = []
+    cursor = start
+    for wire in wires:
+        reply = scalar.insert(wire, base, cursor, capacity)
+        cursor = reply[2]
+        expected.append((reply, scalar.clear() if clear_each else None))
+    actual = batched.insert_many(wires, base, start, capacity, clear_each)
+    assert actual == expected
+    assert batched.clear() == scalar.clear()
+    assert batched.resting_count() == scalar.resting_count() == 1
+    assert batched.best_bid() == scalar.best_bid() == 9900
+    assert batched.best_ask() == scalar.best_ask() is None
+    assert batched.remove(wires[-1][2]) == scalar.remove(wires[-1][2])
+
+
+@pytest.mark.parametrize("fault", ["quantity", "asset", "mode", "container"])
+def test_native_arrival_run_prevalidates_later_input(
+    fault: str, rust_backend: RustMatchingBackend
+) -> None:
+    market = 7
+    base = CHILD_FLAG | (market << SEQUENCE_BITS)
+    capacity = 1 << SEQUENCE_BITS
+    engine = rust_backend._native.NativeBook(market)
+    first = (market, 0, 1, 1, None, 1, 5, 10000, 0, 0, None, 1)
+    second = (market, 1, 2, 2, None, -1, 5, 10000, 0, 0, None, 2)
+    wires = (first, second)
+    clear_each = True
+    if fault == "quantity":
+        wires = (first, (*second[:6], True, *second[7:]))
+    elif fault == "asset":
+        wires = (first, (market + 1, *second[1:]))
+    elif fault == "mode":
+        clear_each = 1
+    else:
+        wires = list(wires)
+    with pytest.raises((TypeError, ValueError)):
+        engine.insert_many(wires, base, 0, capacity, clear_each)
+    assert engine.resting_count() == 0
+    assert not engine.clear()
+    # Pure input failures have not mutated the native book.
+    assert len(engine.insert_many((first, second), base, 0, capacity, True)) == 2
+    assert engine.resting_count() == 0
+
+
+def test_native_partial_batch_failure_poisoned_book(rust_backend: RustMatchingBackend) -> None:
+    market = 7
+    base = CHILD_FLAG | (market << SEQUENCE_BITS)
+    capacity = 1 << SEQUENCE_BITS
+    engine = rust_backend._native.NativeBook(market)
+    sell = (market, 0, 1, 1, None, -1, 1, 10000, 0, 0, None, 1)
+    buy = (market, 1, 2, 2, None, 1, 2, 10000, 0, 0, None, 2)
+    # First arrival commits. Second would need a new child beyond capacity.
+    with pytest.raises(OverflowError, match="capacity exhausted"):
+        engine.insert_many((sell, buy), base, capacity, capacity, True)
+    operations = (
+        engine.resting_count,
+        engine.best_bid,
+        engine.best_ask,
+        engine.clear,
+        lambda: engine.remove(1),
+        lambda: engine.at_volume(1, 1),
+        lambda: engine.insert(sell, base, 0, capacity),
+        lambda: engine.insert_many((sell,), base, 0, capacity, True),
+    )
+    for operation in operations:
+        with pytest.raises(RuntimeError, match="discard"):
+            operation()
+
+
+@pytest.mark.parametrize("mode", ["continuous", "discrete"])
+@pytest.mark.parametrize("limit", [1, 2])
+def test_native_chunk_boundaries_never_change_economics(
+    mode: str, limit: int, rust_backend: RustMatchingBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rust_backend, "_MAX_ARRIVAL_RUN", limit)
+    reference = MarketScenario(PythonMatchingBackend(), mode=mode, seed=419)
+    candidate = MarketScenario(rust_backend, mode=mode, seed=419)
+    for tick in range(25):
+        assert candidate.run_tick(tick) == reference.run_tick(tick)
+
+
+@pytest.mark.parametrize("fault", ["missing", "extra", "reordered", "clear", "cursor"])
+def test_native_inconsistent_batch_reply_fails_closed(
+    fault: str, rust_backend: RustMatchingBackend
+) -> None:
+    scenario = MarketScenario(rust_backend, mode="continuous", seed=1)
+    book = scenario.book
+    scenario.audit.tick = 0
+    events = tuple(
+        scenario.order(agent=agent, side=-1, cents=10000, quantity=2, tick=0) for agent in (1, 2)
+    )
+    for seq, order in enumerate(events, 1):
+        order.seq_num = seq
+        scenario.audit.register_submission(order=order)
+    batch = MarketBatch(
+        scenario.ASSET, scenario.DAY, 0, "continuous", frozenset(scenario.OWNERS), events
+    )
+    engine = book._engine
+
+    def corrupt(*args: object) -> list:
+        replies = engine.insert_many(*args)
+        if fault == "missing":
+            return replies[:-1]
+        if fault == "extra":
+            return replies + [replies[-1]]
+        if fault == "reordered":
+            return list(reversed(replies))
+        reply, legs = replies[0]
+        if fault == "clear":
+            replies[0] = (reply, None)
+        else:
+            fills, resting, cursor = reply
+            replies[0] = ((fills, resting, cursor + 1), legs)
+        return replies
+
+    with (
+        patch.object(book, "_engine", wraps=engine) as broken,
+        TickContext.worker_execution(day=scenario.DAY, tick=0, asset_id=scenario.ASSET),
+    ):
+        broken.insert_many.side_effect = corrupt
+        with pytest.raises(RuntimeError, match="Native"):
+            rust_backend.match(batch=batch, book=book, audit=scenario.audit, timings=PhaseTimings())
+        assert book._prepared is None
+        with pytest.raises(RuntimeError, match="discard"):
+            book.resting_order_count()
+        with pytest.raises(RuntimeError, match="discard"):
+            book.drain_resting_changes()
+        with pytest.raises(RuntimeError, match="discard"):
+            rust_backend.match(batch=batch, book=book, audit=scenario.audit, timings=PhaseTimings())
+
+
+@pytest.mark.parametrize("mode", ["continuous", "discrete"])
+def test_native_default_chunk_limit_on_large_sealed_batch(
+    mode: str, rust_backend: RustMatchingBackend
+) -> None:
+    def run(backend: MatchingBackend) -> dict:
+        scenario = MarketScenario(backend, mode=mode, seed=1)
+        scenario.audit.tick = 0
+        events = tuple(
+            scenario.order(
+                agent=number % len(scenario.OWNERS),
+                side=1 if number % 2 else -1,
+                cents=10000 + number % 3,
+                quantity=1 + number % 5,
+                tick=0,
+            )
+            for number in range(1025)
+        )
+        for seq, order in enumerate(events, 1):
+            order.seq_num = seq
+            scenario.audit.register_submission(order=order)
+        batch = MarketBatch(
+            scenario.ASSET, scenario.DAY, 0, mode, frozenset(scenario.OWNERS), events
+        )
+        book = scenario.book
+        with TickContext.worker_execution(day=scenario.DAY, tick=0, asset_id=scenario.ASSET):
+            if isinstance(backend, RustMatchingBackend):
+                with patch.object(book, "_engine", wraps=book._engine) as engine:
+                    result = backend.match(
+                        batch=batch, book=book, audit=scenario.audit, timings=PhaseTimings()
+                    )
+                    assert [len(call.args[0]) for call in engine.insert_many.call_args_list] == [
+                        512,
+                        512,
+                        1,
+                    ]
+                    assert not engine.insert.called and engine.clear.call_count == 1
+            else:
+                result = backend.match(
+                    batch=batch, book=book, audit=scenario.audit, timings=PhaseTimings()
+                )
+        return MatchingContractVector.value(
+            (result, scenario.audit, scenario.snapshot(), book.drain_resting_changes(), events)
+        )
+
+    assert run(rust_backend) == run(PythonMatchingBackend())
