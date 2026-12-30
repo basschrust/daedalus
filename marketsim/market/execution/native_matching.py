@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass
 from decimal import Decimal, getcontext
+from typing import NamedTuple
 
 from marketsim.market.execution.audit import ExchangeAudit
 from marketsim.market.execution.book_updates import RestingOrderChanges, RestingOrderJournal
@@ -194,14 +195,15 @@ class _OrderSnapshot:
         wire = (*source[:2], child_id, source[3], source[2], source[5], outstanding, *source[7:])
         return _OrderSnapshot(wire, self.price)
 
-    def filled(self, *, quantity: int) -> _OrderSnapshot:
-        """Reuse an unchanged snapshot or derive the filled fragment."""
-        if quantity == self.wire[6]:
-            return self
-        return _OrderSnapshot((*self.wire[:6], quantity, *self.wire[7:]), self.price)
+    def make_order(self, *, quantity: int | None = None) -> Order:
+        """Materialize a detached order, optionally with its verified fill quantity.
 
-    def make_order(self) -> Order:
-        asset, agent, identity, root, parent, side, quantity, _, day, tick, expiry, seq = self.wire
+        Only the matching adapter supplies the override after validating a
+        native fill. The source snapshot itself always remains unchanged.
+        """
+        asset, agent, identity, root, parent, side, outstanding, _, day, tick, expiry, seq = (
+            self.wire
+        )
         return Order(
             asset_id=asset,
             agent_id=agent,
@@ -209,7 +211,7 @@ class _OrderSnapshot:
             root_order_id=root,
             parent_id=parent,
             order_type=side,
-            quantity=quantity,
+            quantity=outstanding if quantity is None else quantity,
             price=self.price,
             day=day,
             time=tick,
@@ -218,11 +220,11 @@ class _OrderSnapshot:
         )
 
 
-@dataclass(frozen=True, slots=True)
-class _MatchedLeg:
-    """Verified fill metadata until the native heap emits the settlement leg."""
+class _MatchedLeg(NamedTuple):
+    """Immutable verified fill metadata, sharing its original order snapshot."""
 
-    order: _OrderSnapshot
+    snapshot: _OrderSnapshot
+    quantity: int
     price: Price
     cents: int
     arrived: bool
@@ -382,9 +384,10 @@ class RustMatchingBook:
         identity = snapshot.wire[2]
         if identity in self._matched_legs or identity in self._resting_wires:
             raise RuntimeError("Duplicate native matched identity")
-        self._matched_legs[identity] = _MatchedLeg(
-            snapshot.filled(quantity=quantity), price, cents, arrived, other
-        )
+        # A fill changes only the quantity of the source fragment. Keep
+        # its immutable snapshot and the verified fill quantity separately,
+        # rather than allocating another snapshot and twelve-field wire.
+        self._matched_legs[identity] = _MatchedLeg(snapshot, quantity, price, cents, arrived, other)
         # Preserve the mutation of the actual owned order for the caller and
         # the audit. Clear constructs a detached settlement order only once.
         order.quantity = quantity
@@ -653,7 +656,7 @@ class RustMatchingBook:
 
     def _apply_clear_reply(self, *, legs: list[LegWire], current_time: int) -> list[MatchedOrder]:
         result: list[MatchedOrder] = []
-        cash_prices: dict[int, Price] = {}
+        cash_prices: dict[int, Decimal] = {}
         for identity, quantity, cents, arrived, other in legs:
             if (
                 type(identity) is not int
@@ -664,27 +667,33 @@ class RustMatchingBook:
             ):
                 raise RuntimeError("Native clear contains invalid field types")
             leg = self._matched_legs.pop(identity, None)
-            if leg is None or (leg.order.wire[6], leg.cents, leg.arrived, leg.other) != (
-                quantity,
-                cents,
-                arrived,
-                other,
+            if (
+                leg is None
+                or leg.quantity != quantity
+                or leg.cents != cents
+                or leg.arrived != arrived
+                or leg.other != other
             ):
                 raise RuntimeError("Native clear disagrees with recorded fill")
             # Native heap traversal is authoritative. Reuse verified
             # values, not the original caller-owned mutated object.
-            order = leg.order.make_order()
+            order = leg.snapshot.make_order(quantity=leg.quantity)
             price = leg.price
             self._matched(order, price=price, mode="arrived" if arrived else "waited", other=other)
             # Compatibility: OrderQueue.market_clear retains the first
             # executed price in a side's clear for the cash expression.
             # Preserve this existing behaviour, even for multi-price
             # sweeps. Changing it belongs to a separate economic review.
-            cash_price = cash_prices.setdefault(order.order_type, price)
+            side = order.order_type
+            cash_price = cash_prices.get(side)
+            if cash_price is None:
+                # Strip the Price subclass only once per side and clear.
+                # This is an exact Decimal conversion, not price arithmetic.
+                cash_price = cash_prices[side] = Decimal(price)
             result.append(
                 MatchedOrder(
                     price=price,
-                    cash=int(order.quantity) * Decimal(cash_price) * order.order_type,
+                    cash=leg.quantity * cash_price * side,
                     volume=order.quantity,
                     day=order.day,
                     time=current_time,
