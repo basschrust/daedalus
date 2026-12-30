@@ -5,7 +5,9 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import copy
+from dataclasses import dataclass
 from decimal import Decimal, getcontext
 
 from marketsim.market.execution.audit import ExchangeAudit
@@ -113,7 +115,88 @@ class NativeOrderCodec:
 
     @staticmethod
     def decode(wire: OrderWire) -> Order:
-        asset, agent, identity, root, parent, side, quantity, cents, day, tick, expiry, seq = wire
+        return _OrderSnapshot(wire, NativeOrderCodec.price(wire[7])).make_order()
+
+
+@dataclass(frozen=True, slots=True)
+class _OrderSnapshot:
+    """One validated limit-order wire and its exact, immutable Price.
+
+    Internal only: capture after full ingress validation, or derive from a
+    checked native split. Never reuse an unchecked or mutable input wire.
+    """
+
+    wire: OrderWire
+    price: Price
+
+    @staticmethod
+    def capture(order: Order) -> _OrderSnapshot:
+        return _OrderSnapshot(NativeOrderCodec.encode(order), order.price)
+
+    def require_current(self, order: Order) -> None:
+        """Detect mutation without repeating price conversion or width checks.
+
+        The exact integer types/ranges have already been checked on ingress.
+        Compare both values and types (True == 1 is not wire equivalence).
+        Price is immutable; only a reassigned price needs a value check.
+        """
+        if order.executed_price is not None or order.matched_with is not None:
+            raise AssertionError("Previously matched order re-entering book")
+        if order.price is not self.price and (
+            type(order.price) is not Price or order.price.as_tuple() != self.price.as_tuple()
+        ):
+            raise RuntimeError("Validated native order price changed")
+        current = (
+            order.asset_id,
+            order.agent_id,
+            order.order_id,
+            order.root_order_id,
+            order.parent_id,
+            order.order_type,
+            order.quantity,
+            self.wire[7],
+            order.day,
+            order.time,
+            order.valid_until,
+            order.seq_num,
+        )
+        if current != self.wire or any(
+            type(value) is not type(expected)
+            for value, expected in zip(current, self.wire, strict=True)
+        ):
+            raise RuntimeError("Validated native order fields changed")
+
+    def split(self, filled: OrderWire, remainder: OrderWire | None) -> _OrderSnapshot | None:
+        """Check native fill identity, quantity conservation and child lineage."""
+        source = self.wire
+        if (
+            filled[:6] != source[:6]
+            or filled[7:] != source[7:]
+            or type(filled[6]) is not int
+            or not 0 < filled[6] <= source[6]
+        ):
+            raise RuntimeError("Native fill disagrees with the order snapshot")
+        outstanding = source[6] - filled[6]
+        if remainder is None:
+            if outstanding:
+                raise RuntimeError("Native fill omitted a remainder")
+            return None
+        if (
+            outstanding <= 0
+            or remainder[:2] != source[:2]
+            or remainder[3:6] != (source[3], source[2], source[5])
+            or remainder[7:] != source[7:]
+            or type(remainder[6]) is not int
+            or remainder[6] != outstanding
+            or type(remainder[2]) is not int
+            or not CHILD_FLAG <= remainder[2] < 1 << 63
+            or remainder[2] == source[2]
+        ):
+            raise RuntimeError("Native remainder disagrees with the order snapshot")
+        return _OrderSnapshot(remainder, self.price)
+
+    def make_order(self) -> Order:
+        asset, agent, identity, root, parent, side, quantity, _, day, tick, expiry, seq = self.wire
         return Order(
             asset_id=asset,
             agent_id=agent,
@@ -122,12 +205,23 @@ class NativeOrderCodec:
             parent_id=parent,
             order_type=side,
             quantity=quantity,
-            price=NativeOrderCodec.price(cents),
+            price=self.price,
             day=day,
             time=tick,
             valid_until=expiry,
             seq_num=seq,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class _MatchedLeg:
+    """Verified fill metadata until the native heap emits the settlement leg."""
+
+    order: _OrderSnapshot
+    price: Price
+    cents: int
+    arrived: bool
+    other: int
 
 
 class RustMatchingBook:
@@ -151,6 +245,11 @@ class RustMatchingBook:
         self._audit = audit
         self._sides: dict[int, dict[int, Order]] = {1: {}, -1: {}}
         self._indexes = {side: RestingOrderIndex() for side in self._sides}
+        # Derived snapshots, not a second matcher: membership follows the
+        # corresponding resting projection and never outlives its entries.
+        self._resting_wires: dict[int, _OrderSnapshot] = {}
+        self._matched_legs: dict[int, _MatchedLeg] = {}
+        self._prepared: dict[int, _OrderSnapshot] | None = None
         self._journals: dict[int, RestingOrderJournal] | None = None
         self._failed = False
 
@@ -210,28 +309,81 @@ class RustMatchingBook:
     def resting_order_count(self) -> int:
         self._require_ready()
         count = self._engine.resting_count()
-        if count != len(self._sides[1]) + len(self._sides[-1]):
+        if count != len(self._sides[1]) + len(self._sides[-1]) or count != len(self._resting_wires):
             self._failed = True
             raise RuntimeError("Native resting projection count disagrees")
         return count
 
-    def _upsert(self, order: Order) -> None:
-        orders = self._sides[order.order_type]
-        index = self._indexes[order.order_type]
-        previous = orders.get(order.order_id)
-        if previous is not None:
-            index.remove(previous)
-        orders[order.order_id] = order
-        index.add(order)
-        if self._journals is not None:
-            self._journals[order.order_type].upsert(order_id=order.order_id)
+    @contextmanager
+    def _prepare_batch(self, batch: MarketBatch) -> Iterator[None]:
+        """Validate all positive arrivals before execution; consume each once."""
+        if self._prepared is not None:
+            raise RuntimeError("Native batch is already active")
+        prepared = {
+            id(event): _OrderSnapshot.capture(event)
+            for event in batch.events
+            if isinstance(event, Order) and event.quantity > 0
+        }
+        self._prepared = prepared
+        try:
+            yield
+            if prepared:
+                self._failed = True
+                raise RuntimeError("Native batch did not consume all prepared arrivals")
+        finally:
+            # Even pre-execution failures cannot leak wires into a later batch.
+            self._prepared = None
 
-    def _delete(self, order: Order) -> Order:
-        previous = self._sides[order.order_type].pop(order.order_id)
-        self._indexes[order.order_type].remove(previous)
+    def _take_wire(self, order: Order) -> _OrderSnapshot:
+        prepared = self._prepared.pop(id(order), None) if self._prepared is not None else None
+        if prepared is None:
+            # Direct insertion or a new replacement created by a command.
+            return _OrderSnapshot.capture(order)
+        prepared.require_current(order)
+        return prepared
+
+    def _upsert(self, order: Order, snapshot: _OrderSnapshot) -> None:
+        identity = order.order_id
+        if identity in self._resting_wires or identity in self._matched_legs:
+            raise RuntimeError("Duplicate native projection identity")
+        self._sides[order.order_type][identity] = order
+        self._resting_wires[identity] = snapshot
+        self._indexes[order.order_type].add(order)
         if self._journals is not None:
-            self._journals[order.order_type].remove(order_id=order.order_id)
-        return previous
+            self._journals[order.order_type].upsert(order_id=identity)
+
+    def _delete(self, *, side: int, identity: int) -> tuple[Order, _OrderSnapshot]:
+        previous = self._sides[side][identity]
+        snapshot = self._resting_wires[identity]
+        snapshot.require_current(previous)
+        self._indexes[side].remove(previous)
+        del self._sides[side][identity]
+        del self._resting_wires[identity]
+        if self._journals is not None:
+            self._journals[side].remove(order_id=identity)
+        return previous, snapshot
+
+    def _record_leg(
+        self,
+        *,
+        order: Order,
+        wire: OrderWire,
+        limit: Price,
+        price: Price,
+        cents: int,
+        arrived: bool,
+        other: int,
+    ) -> None:
+        identity = wire[2]
+        if identity in self._matched_legs or identity in self._resting_wires:
+            raise RuntimeError("Duplicate native matched identity")
+        self._matched_legs[identity] = _MatchedLeg(
+            _OrderSnapshot(wire, limit), price, cents, arrived, other
+        )
+        # Preserve the mutation of the actual owned order for the caller and
+        # the audit. Clear constructs a detached settlement order only once.
+        order.quantity = wire[6]
+        self._matched(order, price=price, mode="arrived" if arrived else "waited", other=other)
 
     @staticmethod
     def _matched(order: Order, *, price: Price, mode: str, other: int) -> Order:
@@ -251,13 +403,13 @@ class RustMatchingBook:
             raise ValueError("Cross-asset order detected")
         if order.quantity <= 0:
             raise ValueError("Native insertion requires positive quantity")
-        wire = NativeOrderCodec.encode(order)
-        snapshot = self.child_ids.snapshot()
+        incoming = self._take_wire(order)
+        allocator = self.child_ids.snapshot()
         try:
             fills, resting, next_sequence = self._engine.insert(
-                wire,
+                incoming.wire,
                 CHILD_FLAG | (self.market_id << SEQUENCE_BITS),
-                snapshot["next_sequence"],
+                allocator["next_sequence"],
                 1 << SEQUENCE_BITS,
             )
             # One namespace and one lifetime allocator, even though Rust
@@ -265,48 +417,65 @@ class RustMatchingBook:
             self.child_ids.advance_to(
                 snapshot={"market_id": self.market_id, "next_sequence": next_sequence}
             )
+            active_order: Order | None = order
+            active: _OrderSnapshot | None = incoming
             for arriving_wire, waiting_wire, price_cents, arrival_rest, waiting_rest in fills:
-                arriving = NativeOrderCodec.decode(arriving_wire)
-                waiting = NativeOrderCodec.decode(waiting_wire)
-                previous = self._delete(waiting)
-                previous_wire = NativeOrderCodec.encode(previous)
+                if active is None or active_order is None:
+                    raise RuntimeError("Native fill has no remaining arrival")
+                waiting, previous = self._delete(side=waiting_wire[5], identity=waiting_wire[2])
+                next_arrival = active.split(arriving_wire, arrival_rest)
+                next_waiting = previous.split(waiting_wire, waiting_rest)
                 if (
-                    previous_wire[:6] != waiting_wire[:6]
-                    or previous_wire[7:] != waiting_wire[7:]
-                    or waiting.quantity != arriving.quantity
-                    or previous.quantity
-                    != waiting.quantity + (waiting_rest[6] if waiting_rest else 0)
+                    arriving_wire[6] != waiting_wire[6]
+                    or arriving_wire[5] != -waiting_wire[5]
+                    or price_cents != waiting_wire[7]
                 ):
                     raise RuntimeError("Native fill disagrees with the resting projection")
-                price = NativeOrderCodec.price(price_cents)
-                if arrival_rest is not None:
-                    self._audit.record_order_event(
-                        "remainder", NativeOrderCodec.decode(arrival_rest)
-                    )
-                if waiting_rest is not None:
-                    remainder = NativeOrderCodec.decode(waiting_rest)
+
+                # Both the limit and executed prices are already exact Price
+                # objects. Construct a new order only for a new child ID.
+                price = previous.price
+                remainder = None
+                if next_arrival is not None:
+                    remainder = next_arrival.make_order()
                     self._audit.record_order_event("remainder", remainder)
-                    self._upsert(remainder)
-                self._matched(arriving, price=price, mode="arrived", other=waiting.order_id)
-                self._matched(waiting, price=price, mode="waited", other=arriving.order_id)
-                # Preserve the original owned resting object's mutation, just
-                # as FourHeap does when a later arrival consumes that object.
-                previous.quantity = waiting.quantity
-                self._matched(previous, price=price, mode="waited", other=arriving.order_id)
-                # Retain reference mutation of the owned incoming object.
-                if arriving.order_id == order.order_id:
-                    order.quantity = arriving.quantity
-                    self._matched(order, price=price, mode="arrived", other=waiting.order_id)
+                if next_waiting is not None:
+                    waiting_remainder = next_waiting.make_order()
+                    self._audit.record_order_event("remainder", waiting_remainder)
+                    self._upsert(waiting_remainder, next_waiting)
+                self._record_leg(
+                    order=active_order,
+                    wire=arriving_wire,
+                    limit=active.price,
+                    price=price,
+                    cents=price_cents,
+                    arrived=True,
+                    other=waiting_wire[2],
+                )
+                self._record_leg(
+                    order=waiting,
+                    wire=waiting_wire,
+                    limit=previous.price,
+                    price=price,
+                    cents=price_cents,
+                    arrived=False,
+                    other=arriving_wire[2],
+                )
                 self._audit.record_execution(
-                    arriving,
+                    active_order,
                     waiting,
                     price,
-                    arriving.quantity,
+                    arriving_wire[6],
                     self.current_arrival_seq,
                     trading_phase,
                 )
-            if resting is not None:
-                self._upsert(order if not fills else NativeOrderCodec.decode(resting))
+                # The same child can appear in the next fill or in the final
+                # resting response. Never decode it a second time.
+                active_order, active = remainder, next_arrival
+            if (None if active is None else active.wire) != resting:
+                raise RuntimeError("Native resting arrival disagrees with the fill sequence")
+            if active is not None and active_order is not None:
+                self._upsert(active_order, active)
         except Exception:
             # There is no transactional cross-language rollback. If a reply
             # cannot be applied, stop before any barrier may publish it.
@@ -324,12 +493,15 @@ class RustMatchingBook:
         try:
             wire = self._engine.remove(order_id)
             if wire is None:
+                if order_id in self._resting_wires:
+                    raise RuntimeError("Native cancellation omitted a live order")
                 return
-            order = NativeOrderCodec.decode(wire)
-            previous = self._delete(order)
-            if NativeOrderCodec.encode(previous) != wire:
+            if wire[2] != order_id:
+                raise RuntimeError("Native cancellation returned a different identity")
+            previous, snapshot = self._delete(side=wire[5], identity=order_id)
+            if snapshot.wire != wire:
                 raise RuntimeError("Native cancellation differs from resting projection")
-            self._audit.record_order_event("cancelled", order, reason, tick)
+            self._audit.record_order_event("cancelled", previous, reason, tick)
         except Exception:
             self._failed = True
             raise
@@ -361,8 +533,18 @@ class RustMatchingBook:
             result = []
             cash_prices: dict[int, Price] = {}
             for wire, cents, arrived, other in self._engine.clear():
-                order = NativeOrderCodec.decode(wire)
-                price = NativeOrderCodec.price(cents)
+                leg = self._matched_legs.pop(wire[2], None)
+                if leg is None or (leg.order.wire, leg.cents, leg.arrived, leg.other) != (
+                    wire,
+                    cents,
+                    arrived,
+                    other,
+                ):
+                    raise RuntimeError("Native clear disagrees with recorded fill")
+                # Native heap traversal is authoritative. Reuse verified
+                # values, not the original caller-owned mutated object.
+                order = leg.order.make_order()
+                price = leg.price
                 self._matched(
                     order, price=price, mode="arrived" if arrived else "waited", other=other
                 )
@@ -381,6 +563,8 @@ class RustMatchingBook:
                         order=order,
                     )
                 )
+            if self._matched_legs:
+                raise RuntimeError("Native clear omitted matched legs")
             return result
         except Exception:
             self._failed = True
@@ -458,7 +642,5 @@ class RustMatchingBackend(OrderedMatchingBackend):
             raise ValueError("Unsupported native market type")
         # Fail before applying an earlier arrival if a later order lacks an
         # exact wire encoding. The shared driver still validates all clocks.
-        for event in batch.events:
-            if isinstance(event, Order) and event.quantity > 0:
-                NativeOrderCodec.encode(event)
-        return super().match(batch=batch, book=book, audit=audit, timings=timings)
+        with book._prepare_batch(batch):
+            return super().match(batch=batch, book=book, audit=audit, timings=timings)

@@ -8,12 +8,17 @@ import sys
 from decimal import Context, Decimal, localcontext
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import patch
 
 import pytest
 
 from marketsim.market.execution.audit import ExchangeAudit
 from marketsim.market.execution.matching import MarketBatch, MatchingBackend, PythonMatchingBackend
-from marketsim.market.execution.native_matching import NativeOrderCodec, RustMatchingBackend
+from marketsim.market.execution.native_matching import (
+    NativeOrderCodec,
+    RustMatchingBackend,
+    _OrderSnapshot,
+)
 from marketsim.market.fourheap.exchange_events import CancelAllOrders, CancelOrder, ModifyOrder
 from marketsim.market.fourheap.order import Order
 from marketsim.market.price import Price
@@ -371,3 +376,196 @@ def test_price_quantity_and_last_child_bounds(mode: str, rust_backend: RustMatch
         return MatchingContractVector.value((result, audit, resting, book.drain_resting_changes()))
 
     assert run(rust_backend) == run(PythonMatchingBackend())
+
+
+@pytest.mark.parametrize("mode", ["continuous", "discrete"])
+def test_wire_reuse_across_sweeps_commands_and_expiry(
+    mode: str, rust_backend: RustMatchingBackend
+) -> None:
+    scenario = MarketScenario(rust_backend, mode=mode, seed=1)
+    book = scenario.book
+    own = scenario.order
+    first = own(agent=0, side=-1, cents=10000, quantity=2, tick=0)
+    second = own(agent=1, side=-1, cents=10100, quantity=3, tick=0)
+    sweep = own(agent=2, side=1, cents=10200, quantity=7, tick=0)
+    partial = own(agent=3, side=-1, cents=10100, quantity=1, tick=0)
+    resting = own(agent=4, side=-1, cents=10300, quantity=3, tick=0, expiry=0)
+    replacement_id = scenario.owners[2].next_root()
+    modify = ModifyOrder(
+        asset_id=scenario.ASSET,
+        day=scenario.DAY,
+        time=0,
+        agent_id=2,
+        request_id="replace",
+        root_order_id=sweep.order_id,
+        replacement_order_id=replacement_id,
+        new_price=Price(99),
+        new_total_quantity=7,
+    )
+    cancel = CancelOrder(
+        asset_id=scenario.ASSET,
+        day=scenario.DAY,
+        time=0,
+        agent_id=2,
+        request_id="cancel",
+        root_order_id=replacement_id,
+    )
+    events = (first, second, sweep, partial, resting, modify, cancel)
+    scenario.audit.tick = 0
+    for seq, event in enumerate(events, 1):
+        if isinstance(event, Order):
+            event.seq_num = seq
+            scenario.audit.register_submission(order=event)
+    batch = MarketBatch(scenario.ASSET, scenario.DAY, 0, mode, frozenset(scenario.OWNERS), events)
+    # Ordinary ingress and command-generated replacement each encode once.
+    # No encode on fill/cancel of a validated resting order, and no decode
+    # or Price construction on the fill/clear path.
+    with (
+        patch.object(NativeOrderCodec, "encode", wraps=NativeOrderCodec.encode) as encode,
+        patch.object(NativeOrderCodec, "decode", side_effect=AssertionError("redundant decode")),
+        patch.object(
+            _OrderSnapshot, "make_order", autospec=True, side_effect=_OrderSnapshot.make_order
+        ) as make_order,
+        TickContext.worker_execution(day=scenario.DAY, tick=0, asset_id=scenario.ASSET),
+    ):
+        result = rust_backend.match(
+            batch=batch, book=book, audit=scenario.audit, timings=PhaseTimings()
+        )
+        assert len(result.replacement_submissions) == 1
+        assert encode.call_count == 6
+        assert len(scenario.audit.executions) == 3
+        assert len(scenario.audit.remainders) == 3
+        assert len(result.matched_orders) == 6
+        assert make_order.call_count == len(scenario.audit.remainders) + len(result.matched_orders)
+        assert book._prepared is None and not book._matched_legs
+        assert set(book._resting_wires) == {resting.order_id}
+        assert sweep.quantity == 2 and sweep.executed_price is first.price
+        assert all(
+            leg.order is not sweep and leg.order is not first for leg in result.matched_orders
+        )
+        assert {leg.price for leg in result.matched_orders} == {Price(100), Price(101), Price(102)}
+
+    with (
+        patch.object(NativeOrderCodec, "encode", side_effect=AssertionError("expiry re-encode")),
+        patch.object(NativeOrderCodec, "decode", side_effect=AssertionError("expiry decode")),
+        TickContext.worker_preparation(day=scenario.DAY, tick=1, asset_id=scenario.ASSET),
+    ):
+        book.cancel_outdated_orders(current_time=1)
+        assert not book._resting_wires
+        assert book.resting_order_count() == 0
+        assert resting.order_id in scenario.audit.cancellations
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("price", Decimal("100.01"), TypeError),
+        ("quantity", True, TypeError),
+        ("quantity", 1 << 63, OverflowError),
+        ("seq_num", 0, ValueError),
+    ],
+)
+def test_invalid_late_wire_does_not_consume_or_retain_earlier_arrival(
+    field: str, value: object, error: type[Exception], rust_backend: RustMatchingBackend
+) -> None:
+    scenario = MarketScenario(rust_backend, mode="continuous", seed=1)
+    scenario.audit.tick = 0
+    first = scenario.order(agent=1, side=1, cents=10000, quantity=1, tick=0)
+    invalid = scenario.order(agent=2, side=-1, cents=10000, quantity=1, tick=0)
+    first.seq_num, invalid.seq_num = 1, 2
+    original = getattr(invalid, field)
+    setattr(invalid, field, value)
+    batch = MarketBatch(
+        scenario.ASSET, scenario.DAY, 0, "continuous", frozenset(scenario.OWNERS), (first, invalid)
+    )
+    book = scenario.book
+    with TickContext.worker_execution(day=scenario.DAY, tick=0, asset_id=scenario.ASSET):
+        with pytest.raises(error):
+            rust_backend.match(batch=batch, book=book, audit=scenario.audit, timings=PhaseTimings())
+        assert book._prepared is None
+        assert not book._resting_wires and not book._matched_legs
+        assert not scenario.audit.arrivals and not scenario.audit.executions
+        assert book.resting_order_count() == 0
+        setattr(invalid, field, original)
+        result = rust_backend.match(
+            batch=batch, book=book, audit=scenario.audit, timings=PhaseTimings()
+        )
+        assert len(result.matched_orders) == 2
+        assert book._prepared is None and not book._matched_legs
+
+
+def test_resting_snapshot_detects_mutation_and_poisoned_book(
+    rust_backend: RustMatchingBackend,
+) -> None:
+    scenario = MarketScenario(rust_backend, mode="continuous", seed=1)
+    book = scenario.book
+    order = scenario.order(agent=1, side=1, cents=10000, quantity=1, tick=0)
+    with TickContext.worker_execution(day=scenario.DAY, tick=0, asset_id=scenario.ASSET):
+        book.insert(order)
+        # Equality alone is not sufficient: True equals 1, but is not a
+        # valid wire integer. Corruption must never be published or retried.
+        order.quantity = True
+        with pytest.raises(RuntimeError, match="fields changed"):
+            book.remove(order.order_id)
+        with pytest.raises(RuntimeError, match="discard"):
+            book.resting_order_count()
+
+
+@pytest.mark.parametrize("fault", ["missing", "extra", "modified"])
+def test_native_clear_requires_exact_recorded_legs(
+    fault: str, rust_backend: RustMatchingBackend
+) -> None:
+    scenario = MarketScenario(rust_backend, mode="discrete", seed=1)
+    book = scenario.book
+    with TickContext.worker_execution(day=scenario.DAY, tick=0, asset_id=scenario.ASSET):
+        book.insert(scenario.order(agent=1, side=-1, cents=10000, quantity=2, tick=0))
+        book.insert(scenario.order(agent=2, side=1, cents=10000, quantity=2, tick=0))
+        engine = book._engine
+        legs = engine.clear()
+        if fault == "missing":
+            legs = legs[:-1]
+        elif fault == "extra":
+            legs.append(legs[0])
+        else:
+            wire, cents, arrived, other = legs[0]
+            legs[0] = (wire, cents + 1, arrived, other)
+        # Inject an inconsistent native reply after the operation has
+        # mutated the native heap. The adapter may not fall back or retry.
+        with patch.object(book, "_engine") as broken:
+            broken.clear.return_value = legs
+            with pytest.raises(RuntimeError, match="Native clear"):
+                book.market_clear(current_time=0)
+        with pytest.raises(RuntimeError, match="discard"):
+            book.resting_order_count()
+
+
+@pytest.mark.parametrize("fault", ["quantity", "lineage", "resting"])
+def test_native_fill_requires_valid_split_and_final_projection(
+    fault: str, rust_backend: RustMatchingBackend
+) -> None:
+    scenario = MarketScenario(rust_backend, mode="continuous", seed=1)
+    book = scenario.book
+    with TickContext.worker_execution(day=scenario.DAY, tick=0, asset_id=scenario.ASSET):
+        book.insert(scenario.order(agent=1, side=-1, cents=10000, quantity=2, tick=0))
+        incoming = scenario.order(agent=2, side=1, cents=10000, quantity=3, tick=0)
+        engine = book._engine
+
+        def corrupted_insert(*args: object) -> tuple:
+            fills, resting, next_sequence = engine.insert(*args)
+            arriving, waiting, cents, arrival_rest, waiting_rest = fills[0]
+            assert arrival_rest is not None
+            if fault == "quantity":
+                arrival_rest = (*arrival_rest[:6], arrival_rest[6] + 1, *arrival_rest[7:])
+            elif fault == "lineage":
+                arrival_rest = (*arrival_rest[:4], arriving[2] + 1, *arrival_rest[5:])
+            else:
+                resting = None
+            fills[0] = (arriving, waiting, cents, arrival_rest, waiting_rest)
+            return fills, resting, next_sequence
+
+        with patch.object(book, "_engine", wraps=engine) as broken:
+            broken.insert.side_effect = corrupted_insert
+            with pytest.raises(RuntimeError, match="Native (remainder|resting)"):
+                book.insert(incoming)
+        with pytest.raises(RuntimeError, match="discard"):
+            book.resting_order_count()
