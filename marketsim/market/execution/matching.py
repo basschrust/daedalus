@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Protocol
@@ -95,6 +95,8 @@ class MatchingBook(CommandBook, Protocol):
     def start_resting_replication(self) -> None: ...
 
     def drain_resting_changes(self) -> RestingOrderChanges: ...
+
+    def resting_orders(self, *, side: int | None = None) -> Iterable[Order]: ...
 
     def resting_order_count(self) -> int: ...
 

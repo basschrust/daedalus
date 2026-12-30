@@ -16,6 +16,7 @@ from marketsim.market.execution.matching import (
     MatchResult,
     OrderedMatchingBackend,
 )
+from marketsim.market.execution.resting_order_index import RestingOrderIndex
 from marketsim.market.fourheap.fourheap import FourHeap
 from marketsim.market.fourheap.order import MatchedOrder, Order
 from marketsim.market.price import Price
@@ -133,8 +134,8 @@ class RustMatchingBook:
     """Authoritative Rust book plus a Python read-side resting projection.
 
     The projection is changed only by the native operation's response. It
-    preserves the reference insertion-order traversal for command policy,
-    expiry and incremental publication. It never decides a match.
+    preserves reference insertion-order traversal for expiry and publication.
+    Command lookup uses a derived live index. It never decides a match.
     """
 
     def __init__(
@@ -149,6 +150,7 @@ class RustMatchingBook:
         self._engine = engine
         self._audit = audit
         self._sides: dict[int, dict[int, Order]] = {1: {}, -1: {}}
+        self._indexes = {side: RestingOrderIndex() for side in self._sides}
         self._journals: dict[int, RestingOrderJournal] | None = None
         self._failed = False
 
@@ -193,6 +195,18 @@ class RustMatchingBook:
                 # Do not let a caller mutate the Rust-owned resting state.
                 yield copy(order)
 
+    def resting_orders_for_owner(
+        self, *, agent_id: int, root_order_ids: tuple[int, ...] | None = None
+    ) -> Iterator[Order]:
+        self._require_ready()
+        for side in (1, -1):
+            orders = self._sides[side]
+            for identity in self._indexes[side].order_ids(
+                agent_id=agent_id, root_order_ids=root_order_ids
+            ):
+                # Preserve the detached read contract, but copy only targets.
+                yield copy(orders[identity])
+
     def resting_order_count(self) -> int:
         self._require_ready()
         count = self._engine.resting_count()
@@ -202,12 +216,19 @@ class RustMatchingBook:
         return count
 
     def _upsert(self, order: Order) -> None:
-        self._sides[order.order_type][order.order_id] = order
+        orders = self._sides[order.order_type]
+        index = self._indexes[order.order_type]
+        previous = orders.get(order.order_id)
+        if previous is not None:
+            index.remove(previous)
+        orders[order.order_id] = order
+        index.add(order)
         if self._journals is not None:
             self._journals[order.order_type].upsert(order_id=order.order_id)
 
     def _delete(self, order: Order) -> Order:
         previous = self._sides[order.order_type].pop(order.order_id)
+        self._indexes[order.order_type].remove(previous)
         if self._journals is not None:
             self._journals[order.order_type].remove(order_id=order.order_id)
         return previous
