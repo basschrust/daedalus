@@ -188,16 +188,16 @@ def test_matrix_freezes_history_and_refuses_overwrite(tmp_path: Path) -> None:
         output_dir=tmp_path / "matrix",
         pairs=(WorkerCounts(1, 1), WorkerCounts(2, 3)),
     )
-    settings, digests = benchmark._freeze()
+    settings, digests = benchmark.freeze_inputs()
     frozen = Path(settings["historical_prices"]["path"])
     assert frozen.read_bytes() == history.read_bytes() and frozen != history
     history.write_text("changed original", encoding="utf-8")
-    benchmark._verify_inputs(digests=digests)
+    benchmark.verify_inputs(digests=digests)
     frozen.write_text("changed snapshot", encoding="utf-8")
     with pytest.raises(ValueError, match="changed"):
-        benchmark._verify_inputs(digests=digests)
+        benchmark.verify_inputs(digests=digests)
     with pytest.raises(FileExistsError):
-        benchmark._freeze()
+        benchmark.freeze_inputs()
 
 
 def test_matrix_rejects_missing_baseline_or_duplicate_pairs(tmp_path: Path) -> None:

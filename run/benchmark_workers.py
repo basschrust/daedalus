@@ -29,6 +29,7 @@ from marketsim.market.execution.backend_spec import MatchingBackendSpec
 from marketsim.settlement.reconciliation import AccountingReports
 from marketsim.simulator.checkpoint import prepare_run_inputs
 from marketsim.utils.phase_timings import PhaseTimings
+from run.benchmark_diagnostics import ProcessTreeMemory
 
 ROOT = Path(__file__).resolve().parents[1]
 PHASES = {
@@ -104,6 +105,9 @@ class WorkerBenchmark:
         pairs: tuple[WorkerCounts, ...],
         checkpoint_replay: bool = True,
         cross_engine_replay: bool = False,
+        matching_engines: tuple[str, ...] | None = None,
+        repetitions: int = 1,
+        sample_memory: bool = False,
     ) -> None:
         if len(pairs) < 2 or pairs[0] != WorkerCounts(1, 1) or len(set(pairs)) != len(pairs):
             raise ValueError("Use at least two unique worker pairs, starting with 1/1")
@@ -113,6 +117,24 @@ class WorkerBenchmark:
         if cross_engine_replay and not checkpoint_replay:
             raise ValueError("--cross-engine-replay requires checkpoint replay")
         self.cross_engine_replay = cross_engine_replay
+        self.sample_memory = sample_memory
+        if type(repetitions) is not int or repetitions < 1:
+            raise ValueError("Repetitions must be positive")
+        if matching_engines is not None:
+            if (
+                not matching_engines
+                or matching_engines[0] != "python"
+                or len(set(matching_engines)) != len(matching_engines)
+                or checkpoint_replay
+                or cross_engine_replay
+            ):
+                raise ValueError(
+                    "Use unique engines starting with python and disable checkpoint replay"
+                )
+            for engine in matching_engines:
+                MatchingBackendSpec(engine)
+        elif repetitions != 1:
+            raise ValueError("Repeated cases require an explicit engine matrix")
         self.rows: list[dict] = []
         # Read .env once, not once per case. The real process environment
         # retains precedence, just as in simulation_main.
@@ -133,6 +155,22 @@ class WorkerBenchmark:
         self.environment.pop("DAEDALUS_ENSEMBLE_WORKER", None)
         # Keep the existing worker-only matrix unchanged by default. An
         # explicit cross-engine matrix always uses Python 1/1 as its reference.
+        if matching_engines is not None:
+            # Performance experiments use one Python reference per population.
+            # Sampled native profiling would bias timings and is not required for replay.
+            self.environment["DAEDALUS_PROFILE_NATIVE"] = "false"
+            grid = [(engine, pair) for engine in matching_engines for pair in pairs]
+            # Reverse alternate repetitions to reduce fixed-order thermal bias.
+            self.cases = [
+                BenchmarkCase(
+                    pair,
+                    opening_matching=engine,
+                    label=f"{engine}_agents_{pair.agents}_markets_{pair.markets}_r{repeat:02d}",
+                )
+                for repeat in range(1, repetitions + 1)
+                for engine, pair in (grid if repeat % 2 else reversed(grid))
+            ]
+            return
         matching = MatchingBackendSpec(
             self.environment.get(MatchingBackendSpec.ENV, "python").strip().lower()
         ).name
@@ -174,7 +212,7 @@ class WorkerBenchmark:
         with path.open("rb") as stream:
             return hashlib.file_digest(stream, "sha256").hexdigest()
 
-    def _freeze(self) -> tuple[dict, dict[str, str]]:
+    def freeze_inputs(self) -> tuple[dict, dict[str, str]]:
         config = yaml.safe_load(
             (self.source_run / "market_structure.yaml").read_text(encoding="utf-8")
         )
@@ -223,7 +261,7 @@ class WorkerBenchmark:
             for path in sorted((self.root / "input" / "reference").rglob("*.csv"))
         }
 
-    def _verify_inputs(self, *, digests: dict[str, str]) -> None:
+    def verify_inputs(self, *, digests: dict[str, str]) -> None:
         env_file = self.root / ".env"
         if (self._digest(env_file) if env_file.is_file() else None) != self._dotenv_digest:
             raise ValueError(".env changed during worker benchmark")
@@ -255,16 +293,23 @@ class WorkerBenchmark:
         started = perf_counter()
         log = directory / log_name
         with log.open("w", encoding="utf-8") as stream:
-            result = subprocess.run(
-                command,
-                cwd=self.root,
-                env=environment,
-                stdout=stream,
-                stderr=subprocess.STDOUT,
-                check=False,
-            )
-        if result.returncode:
-            raise RuntimeError(f"Simulation exited with {result.returncode}; see {log}")
+            if self.sample_memory:
+                returncode, memory = ProcessTreeMemory.run(
+                    command=command, cwd=self.root, environment=environment, stream=stream
+                )
+                write_timing(directory / f"{log.stem}_memory.json", memory)
+            else:
+                result = subprocess.run(
+                    command,
+                    cwd=self.root,
+                    env=environment,
+                    stdout=stream,
+                    stderr=subprocess.STDOUT,
+                    check=False,
+                )
+                returncode = result.returncode
+        if returncode:
+            raise RuntimeError(f"Simulation exited with {returncode}; see {log}")
         return perf_counter() - started
 
     @staticmethod
@@ -356,6 +401,7 @@ class WorkerBenchmark:
             "wall_seconds",
             *PHASES.values(),
             "tick_speedup",
+            "agent_count",
             "agent_workers_by_day",
             "market_workers_by_day",
             *HASH_COLUMNS,
@@ -399,7 +445,7 @@ class WorkerBenchmark:
             # Prove the opening segment selected the expected engine before
             # launching a fresh interpreter with different deployment settings.
             self._validate_matching_history(directory=directory, expected=history[:pause])
-            self._verify_inputs(digests=digests)
+            self.verify_inputs(digests=digests)
             elapsed += self._launch(
                 args=["--continue", str(directory)],
                 workers=case.resumed,
@@ -410,7 +456,7 @@ class WorkerBenchmark:
         row["matching_backend_by_day"] = "/".join(
             self._validate_matching_history(directory=directory, expected=history)
         )
-        self._verify_inputs(digests=digests)
+        self.verify_inputs(digests=digests)
         actual_config = yaml.safe_load(
             (directory / "market_structure.yaml").read_text(encoding="utf-8")
         )
@@ -427,6 +473,7 @@ class WorkerBenchmark:
         database = directory / "checkpoints" / f"day_{days:04d}" / "daedalus.duckdb"
         with closing(open_run_database(database)) as connection:
             agent_total, market_rosters = recorded_worker_rosters(connection, days=days)
+            row["agent_count"] = agent_total
             if directory == baseline:
                 for column, fingerprint in zip(
                     HASH_COLUMNS, fingerprint_market_outcomes(connection), strict=True
@@ -522,7 +569,7 @@ class WorkerBenchmark:
         row["status"] = "PASS"
 
     def run(self) -> None:
-        config, digests = self._freeze()
+        config, digests = self.freeze_inputs()
         days, ticks = config.get("days", 1), config["sim_time"]
         manifest = {
             "status": "RUNNING",
@@ -540,6 +587,8 @@ class WorkerBenchmark:
             ],
             "checkpoint_after_day": days // 2 if self.cases[-1].resumed else None,
             "profile": True,
+            "native_profile": self.environment.get("DAEDALUS_PROFILE_NATIVE", "false"),
+            "sample_memory": self.sample_memory,
             "public_observation_transport": self.environment.get(
                 "DAEDALUS_PUBLIC_OBSERVATION_TRANSPORT", "auto"
             )
@@ -581,7 +630,7 @@ class WorkerBenchmark:
                         f"Worker benchmark: {case.name} ({case.opening}, {case.opening_matching})",
                         flush=True,
                     )
-                    self._verify_inputs(digests=digests)
+                    self.verify_inputs(digests=digests)
                     if self._digest(scenario) != scenario_digest:
                         raise ValueError("Resolved benchmark scenario changed")
                     self._run_case(
