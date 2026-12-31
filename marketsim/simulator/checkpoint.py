@@ -143,6 +143,20 @@ def _check_eod(simulator: DailyCalibratedSimulator, next_day: int) -> None:
     # prevented extending a completed simulation without replaying its final day.
     if not 0 < next_day <= simulator.days:
         raise CheckpointError("Checkpoint must follow a valid completed EoD")
+    state = getattr(simulator, "_session_state", None)
+    if state is not None and (
+        state != "closed"
+        or simulator.day != next_day - 1
+        or simulator.current_time != simulator.sim_time
+    ):
+        raise CheckpointError(f"Simulator is not closed at EoD {next_day}")
+    history = getattr(simulator, "_matching_backend_history", None)
+    if history is not None and (
+        type(history) is not list
+        or len(history) != next_day
+        or any(name not in ("python", "rust") for name in history)
+    ):
+        raise CheckpointError("Matching-engine history disagrees with completed EoD")
     for agent in simulator.agents.values():
         if agent.eod_status != "closed" or agent.current_day != next_day:
             raise CheckpointError(f"Agent {agent.agent_id} is not closed at EoD {next_day}")
@@ -286,6 +300,11 @@ def save_checkpoint(*, simulator: DailyCalibratedSimulator, next_day: int) -> Pa
             "state_sha256": _hash_file(state_file),
             "db_sha256": _hash_file(temp / "daedalus.duckdb"),
         }
+        history = getattr(simulator, "_matching_backend_history", None)
+        if history is not None:
+            # Provenance only: neither the past selection nor the optional
+            # wheel version constrains the resumed deployment.
+            manifest["matching_backend_by_day"] = list(history)
         _atomic_json(temp / "manifest.json", manifest)
         temp.rename(target)
         _atomic_json(
@@ -362,6 +381,27 @@ def _bind_live_repository(*, simulator: DailyCalibratedSimulator, run_dir: Path)
         agent.logger = setup_agent_logger(agent=agent, output_dir=run_dir)
 
 
+def _validate_detached_matching_state(*, simulator: DailyCalibratedSimulator) -> None:
+    """A load must start with no session book, worker pool or engine selection."""
+    if any(
+        getattr(simulator, name, None) is not None
+        for name in (
+            "_agent_decision_executor",
+            "_market_execution_executor",
+            "_matching_backend_spec",
+        )
+    ):
+        raise CheckpointError("Checkpoint retained a live execution backend")
+    for market in _all_markets(simulator):
+        if any(
+            getattr(market, name, None) is not None
+            for name in ("order_book", "event_queue", "_session_matching_backend")
+        ):
+            raise CheckpointError(
+                f"Checkpoint retained a live book or queue for market {market.asset_id}"
+            )
+
+
 def load_checkpoint(
     *, run_dir: Path, recover: bool = False, allow_complete: bool = False
 ) -> tuple[DailyCalibratedSimulator, int]:
@@ -406,6 +446,11 @@ def load_checkpoint(
     next_day = int(payload["next_day"])
     if next_day != manifest["next_day"] or simulator.days != manifest["total_days"]:
         raise CheckpointError("Serialized runtime disagrees with EoD manifest")
+    if manifest.get("matching_backend_by_day") != getattr(
+        simulator, "_matching_backend_history", None
+    ):
+        raise CheckpointError("Matching-engine history disagrees with checkpoint manifest")
+    _validate_detached_matching_state(simulator=simulator)
     try:
         _bind_live_repository(simulator=simulator, run_dir=run_dir)
         _restore_random_state(payload["rng"], simulator)
@@ -728,9 +773,12 @@ def _branch_from_checkpoint(*, source: Path, target: Path, allow_paused: bool = 
                 "status": "paused" if status == "paused" else "terminal",
             },
         )
-        config_path = source / "market_structure.yaml"
-        if config_path.is_file():
-            shutil.copy2(config_path, target / "market_structure.yaml")
+        # A branched run needs the same scenario and existing actor identity
+        # audit for counterfactual validation. Neither may be regenerated from
+        # a changed configuration or the currently installed matching engine.
+        for filename in ("market_structure.yaml", "actor_id_plan.json"):
+            if (source / filename).is_file():
+                shutil.copy2(source / filename, target / filename)
         if (source / "inputs").is_dir():
             shutil.copytree(source / "inputs", target / "inputs")
         return int(manifest["next_day"])

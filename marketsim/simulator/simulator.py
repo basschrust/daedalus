@@ -112,6 +112,8 @@ class Simulator:
         self.logger.info("Initializing simulation with parameters in market_structure.yaml ...")
         self.output_dir = output_dir
         self._matching_backend_spec = MatchingBackendSpec.configured()
+        # Diagnostic provenance for completed sessions, not a deployment lock.
+        self._matching_backend_history: list[str] = []
         # self.repository = Repository(output_dir=self.output_dir)
         database = database or {"driver": "duckdb"}
         driver = database.get("driver", "duckdb")
@@ -1339,6 +1341,11 @@ class Simulator:
                     timings.measure("sod.session_initialization"),
                     controller.phase(SessionPhase.SESSION_INITIALIZATION),
                 ):
+                    # A restored checkpoint has no selected runtime engine.
+                    # Freeze the new selection before any instrument/agent SoD.
+                    # Periodic checkpoints retain the live selection instead.
+                    if getattr(self, "_matching_backend_spec", None) is None:
+                        self._matching_backend_spec = MatchingBackendSpec.configured()
                     self.logger.info(f"\nStarting Start-of-Day procedure day: {day} ...")
                     self.day = day
                     self.current_time = 0
@@ -1589,6 +1596,13 @@ class Simulator:
         except BaseException:
             self._close_workers()
             raise
+        history = getattr(self, "_matching_backend_history", None)
+        if history is not None:
+            # Append only after the complete successful EoD, including risk.
+            # Even a session without tradable venues records its selection.
+            if len(history) != day:
+                raise RuntimeError("Matching-engine history disagrees with EoD clock")
+            history.append(self._matching_backend_spec.name)
 
     def calculate_eod_risk(self, *, day: int) -> None:
         """Risk uses completed, persisted portfolio and market state."""

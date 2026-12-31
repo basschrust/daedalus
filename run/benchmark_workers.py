@@ -1,10 +1,11 @@
-"""Sequential, frozen-input worker matrix for the Stage 4.g acceptance gate."""
+"""Sequential frozen-input worker and optional cross-engine checkpoint matrix."""
 
 from __future__ import annotations
 
 import argparse
 import csv
 import hashlib
+import json
 import math
 import os
 import subprocess
@@ -24,6 +25,7 @@ from marketsim.database.counterfactual_queries import open_run_database, recorde
 from marketsim.database.market_fingerprint import fingerprint_market_outcomes
 from marketsim.database.registry_metadata import write_timing
 from marketsim.database.risk_replay import RiskReplayError
+from marketsim.market.execution.backend_spec import MatchingBackendSpec
 from marketsim.settlement.reconciliation import AccountingReports
 from marketsim.simulator.checkpoint import prepare_run_inputs
 from marketsim.utils.phase_timings import PhaseTimings
@@ -68,14 +70,26 @@ class WorkerCounts:
 class BenchmarkCase:
     opening: WorkerCounts
     resumed: WorkerCounts | None = None
+    opening_matching: str = "python"
+    resumed_matching: str | None = None
+    label: str | None = None
 
     @property
     def name(self) -> str:
+        if self.label is not None:
+            return self.label
         return (
             f"agents_{self.opening.agents}_markets_{self.opening.markets}"
             if self.resumed is None
             else "checkpoint_replay"
         )
+
+    def matching_history(self, *, days: int) -> list[str]:
+        if self.resumed is None:
+            return [self.opening_matching] * days
+        pause = days // 2
+        resumed = self.resumed_matching or self.opening_matching
+        return [self.opening_matching] * pause + [resumed] * (days - pause)
 
 
 class WorkerBenchmark:
@@ -89,15 +103,16 @@ class WorkerBenchmark:
         output_dir: Path,
         pairs: tuple[WorkerCounts, ...],
         checkpoint_replay: bool = True,
+        cross_engine_replay: bool = False,
     ) -> None:
         if len(pairs) < 2 or pairs[0] != WorkerCounts(1, 1) or len(set(pairs)) != len(pairs):
             raise ValueError("Use at least two unique worker pairs, starting with 1/1")
         self.root = root.resolve()
         self.source_run = source_run.resolve()
         self.output_dir = output_dir.resolve()
-        self.cases = [BenchmarkCase(pair) for pair in pairs]
-        if checkpoint_replay:
-            self.cases.append(BenchmarkCase(opening=pairs[-1], resumed=pairs[0]))
+        if cross_engine_replay and not checkpoint_replay:
+            raise ValueError("--cross-engine-replay requires checkpoint replay")
+        self.cross_engine_replay = cross_engine_replay
         self.rows: list[dict] = []
         # Read .env once, not once per case. The real process environment
         # retains precedence, just as in simulation_main.
@@ -116,6 +131,43 @@ class WorkerBenchmark:
             "MPLBACKEND": "Agg",
         }
         self.environment.pop("DAEDALUS_ENSEMBLE_WORKER", None)
+        # Keep the existing worker-only matrix unchanged by default. An
+        # explicit cross-engine matrix always uses Python 1/1 as its reference.
+        matching = MatchingBackendSpec(
+            self.environment.get(MatchingBackendSpec.ENV, "python").strip().lower()
+        ).name
+        if cross_engine_replay:
+            matching = "python"
+        self.cases = [BenchmarkCase(pair, opening_matching=matching) for pair in pairs]
+        if checkpoint_replay:
+            self.cases.append(
+                BenchmarkCase(
+                    opening=pairs[-1],
+                    resumed=pairs[0],
+                    opening_matching=matching,
+                    resumed_matching=matching,
+                )
+            )
+        if cross_engine_replay:
+            self.cases.extend(
+                (
+                    BenchmarkCase(pairs[-1], opening_matching="rust", label="rust_uninterrupted"),
+                    BenchmarkCase(
+                        opening=pairs[0],
+                        resumed=pairs[-1],
+                        opening_matching="python",
+                        resumed_matching="rust",
+                        label="checkpoint_python_to_rust",
+                    ),
+                    BenchmarkCase(
+                        opening=pairs[-1],
+                        resumed=pairs[0],
+                        opening_matching="rust",
+                        resumed_matching="python",
+                        label="checkpoint_rust_to_python",
+                    ),
+                )
+            )
 
     @staticmethod
     def _digest(path: Path) -> str:
@@ -183,7 +235,13 @@ class WorkerBenchmark:
             )
 
     def _launch(
-        self, *, args: list[str], workers: WorkerCounts, directory: Path, log_name: str
+        self,
+        *,
+        args: list[str],
+        workers: WorkerCounts,
+        matching: str,
+        directory: Path,
+        log_name: str,
     ) -> float:
         environment = {
             **self.environment,
@@ -191,6 +249,7 @@ class WorkerBenchmark:
             "DAEDALUS_AGENT_WORKERS": str(workers.agents),
             "DAEDALUS_MARKET_BACKEND": "auto",
             "DAEDALUS_MARKET_WORKERS": str(workers.markets),
+            MatchingBackendSpec.ENV: matching,
         }
         command = [sys.executable, "-m", "run.simulation_main", *args]
         started = perf_counter()
@@ -290,6 +349,9 @@ class WorkerBenchmark:
             "case",
             "opening_workers",
             "resumed_workers",
+            "opening_matching_backend",
+            "resumed_matching_backend",
+            "matching_backend_by_day",
             "status",
             "wall_seconds",
             *PHASES.values(),
@@ -325,16 +387,29 @@ class WorkerBenchmark:
         pause = days // 2
         if case.resumed is not None:
             args += ["--stop-after-day", str(pause)]
+        history = case.matching_history(days=days)
         elapsed = self._launch(
-            args=args, workers=case.opening, directory=directory, log_name="console.log"
+            args=args,
+            workers=case.opening,
+            matching=case.opening_matching,
+            directory=directory,
+            log_name="console.log",
         )
         if case.resumed is not None:
+            # Prove the opening segment selected the expected engine before
+            # launching a fresh interpreter with different deployment settings.
+            self._validate_matching_history(directory=directory, expected=history[:pause])
+            self._verify_inputs(digests=digests)
             elapsed += self._launch(
                 args=["--continue", str(directory)],
                 workers=case.resumed,
+                matching=case.resumed_matching or case.opening_matching,
                 directory=directory,
                 log_name="resume_console.log",
             )
+        row["matching_backend_by_day"] = "/".join(
+            self._validate_matching_history(directory=directory, expected=history)
+        )
         self._verify_inputs(digests=digests)
         actual_config = yaml.safe_load(
             (directory / "market_structure.yaml").read_text(encoding="utf-8")
@@ -366,6 +441,17 @@ class WorkerBenchmark:
         )
         row["tick_speedup"] = self.rows[0]["tick_seconds"] / row["tick_seconds"]
         self._validate_replay(row=row, directory=directory, baseline=baseline, days=days)
+
+    @staticmethod
+    def _validate_matching_history(*, directory: Path, expected: list[str]) -> list[str]:
+        manifest_path = directory / "checkpoints" / f"day_{len(expected):04d}" / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        actual = manifest.get("matching_backend_by_day")
+        if manifest.get("next_day") != len(expected) or actual != expected:
+            raise ValueError(
+                f"Matching-engine selection disagrees with checkpoint: {manifest_path}"
+            )
+        return actual
 
     @staticmethod
     def _validate_worker_counts(
@@ -447,6 +533,8 @@ class WorkerBenchmark:
                     "case": case.name,
                     "opening": str(case.opening),
                     "resumed": str(case.resumed) if case.resumed else None,
+                    "opening_matching_backend": case.opening_matching,
+                    "resumed_matching_backend": case.resumed_matching,
                 }
                 for case in self.cases
             ],
@@ -457,9 +545,8 @@ class WorkerBenchmark:
             )
             .strip()
             .lower(),
-            "matching_backend": self.environment.get("DAEDALUS_MATCHING_BACKEND", "python")
-            .strip()
-            .lower(),
+            "matching_backend": self.cases[0].opening_matching,
+            "cross_engine_replay": self.cross_engine_replay,
             "eod_mode": self.environment.get("DAEDALUS_EOD_MODE", "optimized").strip().lower(),
             "reconcile_accounting": True,
         }
@@ -470,6 +557,8 @@ class WorkerBenchmark:
                 "case": case.name,
                 "opening_workers": str(case.opening),
                 "resumed_workers": str(case.resumed) if case.resumed else "",
+                "opening_matching_backend": case.opening_matching,
+                "resumed_matching_backend": case.resumed_matching or "",
                 "status": "PENDING",
             }
             for case in self.cases
@@ -488,7 +577,10 @@ class WorkerBenchmark:
                     self._write_rows()
                     directory = self.output_dir / case.name
                     directory.mkdir()
-                    print(f"Worker benchmark: {case.name} ({case.opening})", flush=True)
+                    print(
+                        f"Worker benchmark: {case.name} ({case.opening}, {case.opening_matching})",
+                        flush=True,
+                    )
                     self._verify_inputs(digests=digests)
                     if self._digest(scenario) != scenario_digest:
                         raise ValueError("Resolved benchmark scenario changed")
@@ -530,6 +622,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--no-checkpoint-replay", action="store_true", help="Skip the EoD pause/resume case"
     )
+    parser.add_argument(
+        "--cross-engine-replay",
+        action="store_true",
+        help="Add Rust control and Python-to-Rust / Rust-to-Python EoD replays "
+        "(always use a Python reference)",
+    )
     args = parser.parse_args(argv)
     output = args.output_dir or ROOT / "output" / datetime.now().strftime(
         "worker_benchmark_%Y%m%d_%H%M%S_%f"
@@ -541,6 +639,7 @@ def main(argv: list[str] | None = None) -> int:
             output_dir=output,
             pairs=tuple(args.pairs),
             checkpoint_replay=not args.no_checkpoint_replay,
+            cross_engine_replay=args.cross_engine_replay,
         )
         benchmark.run()
     except Exception as exc:

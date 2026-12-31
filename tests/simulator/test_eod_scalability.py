@@ -1,5 +1,6 @@
 """EoD 5.d: persisted economics, risk, barriers, and checkpoint compatibility."""
 
+import json
 from collections import Counter
 from functools import partial
 from pathlib import Path
@@ -22,6 +23,8 @@ def run_mixed(
     audited: bool,
     resume: bool,
     monkeypatch: pytest.MonkeyPatch,
+    resume_matching: str | None = None,
+    resume_workers: int = 1,
 ) -> tuple:
     monkeypatch.setenv("DAEDALUS_EOD_MODE", mode)
     monkeypatch.setenv("DAEDALUS_AGENT_BACKEND", "auto")
@@ -53,6 +56,7 @@ def run_mixed(
             ),
         )
         sim = mixed.mixed_simulator(output_dir=root)
+    opening_matching = sim._matching_backend_spec.name
     sim.risk_greeks["calibration_id"] = sim.current_risk_calibration_id
     # Start with balanced long/short option positions so nonempty agent-level
     # Greeks are exercised even when no option trades match in ten ticks.
@@ -71,15 +75,40 @@ def run_mixed(
                 sim.step()
             sim.eod(day=day)
             if day == 0 and resume:
-                save_checkpoint(simulator=sim, next_day=1)
+                spec = sim._matching_backend_spec
+                executor = sim._market_execution_executor
+                books = {key: market.order_book for key, market in sim.markets.items()}
+                boundary = save_checkpoint(simulator=sim, next_day=1)
+                manifest = json.loads((boundary / "manifest.json").read_text())
+                assert manifest["matching_backend_by_day"] == [opening_matching]
+                # Serialization must not modify the live simulator or stop its workers.
+                assert sim._matching_backend_spec is spec
+                assert sim._market_execution_executor is executor
+                assert all(sim.markets[key].order_book is book for key, book in books.items())
                 sim._close_workers()
                 sim.close_loggers()
-                # Operational EoD mode and the worker count may both change at a checkpoint.
+                # Deployment can change only for the reloaded simulator.
                 monkeypatch.setenv("DAEDALUS_EOD_MODE", "optimized")
-                monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "1")
-                monkeypatch.setenv("DAEDALUS_MARKET_WORKERS", "1")
+                monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", str(resume_workers))
+                monkeypatch.setenv("DAEDALUS_MARKET_WORKERS", str(resume_workers))
+                if resume_matching is not None:
+                    monkeypatch.setenv("DAEDALUS_MATCHING_BACKEND", resume_matching)
                 sim, next_day = load_checkpoint(run_dir=root)
                 assert next_day == 1
+                assert sim._matching_backend_spec is None
+                assert sim._market_execution_executor is None
+                assert sim._agent_decision_executor is None
+                assert all(
+                    market.order_book is None
+                    and market.event_queue is None
+                    and market._session_matching_backend is None
+                    for market in sim.markets.values()
+                )
+                assert sim._matching_backend_history == [opening_matching]
+        assert sim._matching_backend_history == [
+            opening_matching,
+            resume_matching if resume and resume_matching else opening_matching,
+        ]
         conn = sim.repository.connection
         tables = [row[0] for row in conn.execute("SHOW TABLES").fetchall()]
         # DuckDB storage compression at a checkpoint can change the sign bit
