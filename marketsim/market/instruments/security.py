@@ -122,6 +122,7 @@ class Security(ABC):
         # instrument retains reporting, prices, and participant registration.
         self._exchange_audit = ExchangeAudit(asset_id=self.asset_id, day=0)
         self._matching_backend: MatchingBackend = PythonMatchingBackend()
+        self._session_matching_backend: MatchingBackend | None = None
         self.order_book = self._create_order_book()
         self.event_queue = EventQueue(asset_id=self.asset_id)
         # Set once by the simulation entry point. Pickled with checkpoints.
@@ -1266,6 +1267,9 @@ class Security(ABC):
     def initialize_session(self) -> None:
         if self.status == "active":
             SessionContext.require(SessionPhase.INSTRUMENT_INITIALIZATION, day=self.current_day)
+            # Managed engine ownership is established at the first preparation
+            # barrier. The fresh opening book remains the standalone/default book.
+            self._session_matching_backend = None
             self.logger.info(
                 f"\n\n\nStarting Start-of-Day procedure for {self.name}, day: {self.current_day}"
             )
@@ -1677,6 +1681,11 @@ class Security(ABC):
 
     @property
     def _backend(self) -> MatchingBackend:
+        # The managed serial executor may bind a process-local engine for this
+        # session. The standalone backend remains independent and pickleable.
+        session_backend = getattr(self, "_session_matching_backend", None)
+        if session_backend is not None:
+            return session_backend
         # Standalone fixtures can construct the instrument without __init__.
         backend = getattr(self, "_matching_backend", None)
         if backend is None:

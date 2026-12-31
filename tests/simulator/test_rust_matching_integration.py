@@ -1,4 +1,4 @@
-"""A real serial simulation with explicitly injected native matching (no config change)."""
+"""Native matching equivalence in managed and explicitly injected runs."""
 
 from pathlib import Path
 from typing import Literal
@@ -66,7 +66,7 @@ def test_native_serial_matching_matches_economics_and_risk(
     assert native == reference
 
 
-def test_native_serial_100_to_101_priorities(
+def test_native_worker_100_to_101_priorities(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     if NativeNumericBridge.load_optional() is None:
@@ -77,14 +77,16 @@ def test_native_serial_100_to_101_priorities(
     monkeypatch.setenv("DAEDALUS_AGENT_BACKEND", "serial")
     monkeypatch.setenv("DAEDALUS_MARKET_BACKEND", "serial")
     monkeypatch.setenv("RECONCILE_ACCOUNTING", "true")
-    monkeypatch.setenv("DAEDALUS_PROFILE_PHASES", "false")
+    monkeypatch.setenv("DAEDALUS_PROFILE_PHASES", "true")
 
     def run(name: str, *, extra: Literal["none", "passive", "active"], native: bool) -> list:
         with monkeypatch.context() as settings:
-            if native:
-                settings.setattr(security, "PythonMatchingBackend", RustMatchingBackend)
+            workers = (2 if extra == "passive" else 3) if native else 1
+            settings.setenv("DAEDALUS_MATCHING_BACKEND", "rust" if native else "python")
+            settings.setenv("DAEDALUS_MARKET_BACKEND", "process" if native else "serial")
+            settings.setenv("DAEDALUS_MARKET_WORKERS", str(workers))
             scenario = ScriptedArrivalScenario(root=tmp_path / name, extra=extra, reverse=False)
-            return scenario.run(workers=1, monkeypatch=settings)
+            return scenario.run(workers=workers, monkeypatch=settings)
 
     reference = run("python", extra="none", native=False)
     reference_active = run("python_active", extra="active", native=False)

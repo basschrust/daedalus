@@ -80,7 +80,9 @@ def test_worker_matrix_real_commands_and_checkpoint(
     )
     benchmark.run()
     assert (source / "market_structure.yaml").read_bytes() == source_bytes
-    assert json.loads((target / "benchmark_manifest.json").read_text())["status"] == "PASS"
+    manifest = json.loads((target / "benchmark_manifest.json").read_text())
+    assert manifest["status"] == "PASS"
+    assert manifest["matching_backend"] == "python"
     with (target / "worker_matrix.csv").open(newline="", encoding="utf-8") as stream:
         rows = list(csv.DictReader(stream))
     assert [row["status"] for row in rows] == ["REFERENCE", "PASS", "PASS"]

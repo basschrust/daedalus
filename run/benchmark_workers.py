@@ -457,6 +457,9 @@ class WorkerBenchmark:
             )
             .strip()
             .lower(),
+            "matching_backend": self.environment.get("DAEDALUS_MATCHING_BACKEND", "python")
+            .strip()
+            .lower(),
             "eod_mode": self.environment.get("DAEDALUS_EOD_MODE", "optimized").strip().lower(),
             "reconcile_accounting": True,
         }

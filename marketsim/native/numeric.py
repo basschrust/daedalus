@@ -184,7 +184,7 @@ class NumericBatch:
 
 @dataclass(frozen=True)
 class NativeNumericBridge:
-    """An explicitly loaded optional extension, never auto-selected by workers."""
+    """An explicitly loaded optional extension, never implicitly selected."""
 
     module: ModuleType
 

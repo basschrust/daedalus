@@ -33,6 +33,7 @@ from marketsim.database.connectors.duckdb_storage import Repository as DuckDBRep
 from marketsim.database.market_fingerprint import market_outcome_fingerprints
 from marketsim.database.repositories.factory import create_repository
 from marketsim.loggers.basic import SubjectLogger, terminal
+from marketsim.market.execution.backend_spec import MatchingBackendSpec
 from marketsim.market.fx_rate_provider import FXRateProvider
 from marketsim.market.gateway.prepared_decision import PreparedDecision
 from marketsim.market.gateway.router import MarketMessageRouter
@@ -110,6 +111,7 @@ class Simulator:
         self.logger = logger.bind()
         self.logger.info("Initializing simulation with parameters in market_structure.yaml ...")
         self.output_dir = output_dir
+        self._matching_backend_spec = MatchingBackendSpec.configured()
         # self.repository = Repository(output_dir=self.output_dir)
         database = database or {"driver": "duckdb"}
         driver = database.get("driver", "duckdb")
@@ -906,7 +908,18 @@ class Simulator:
             # instrument lifecycle still runs under the same phase contract.
             return SerialMarketExecutionBackend()
         if executor is None:
-            executor = MarketExecutionBackendFactory.create(tradable_count=len(markets))
+            matching = getattr(self, "_matching_backend_spec", None)
+            if matching is None:
+                # Restored EoD state chooses its deployment settings anew.
+                matching = self._matching_backend_spec = MatchingBackendSpec.configured()
+            executor = MarketExecutionBackendFactory.create(
+                tradable_count=len(markets), matching=matching
+            )
+            terminal.write(
+                f"Matching engine selected: {matching.name} | "
+                f"market execution: {type(executor).__name__} | workers: {executor.workers}\n"
+            )
+            terminal.flush()
             self._market_execution_executor = executor
         return executor
 

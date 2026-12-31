@@ -176,6 +176,8 @@ def _serialize_state(simulator: DailyCalibratedSimulator, next_day: int) -> byte
         # serializing so periodic checkpoints need not restart the pool.
         detach(simulator, "_agent_decision_executor")
         detach(simulator, "_market_execution_executor")
+        # Deployment selection is not economic state. Re-resolve on continuation.
+        detach(simulator, "_matching_backend_spec")
         detach(simulator, "_participant_order_view_cache")
         detach(simulator, "_phase_timings")  # Completed CSVs own diagnostic state.
         detach(simulator, "repository")
@@ -192,6 +194,7 @@ def _serialize_state(simulator: DailyCalibratedSimulator, next_day: int) -> byte
             detach(market, "logger")
             detach(market, "output_dir", ".")
             detach(market, "order_book")
+            detach(market, "_session_matching_backend")
             detach(market, "event_queue")
             detach(market, "_completed_order_flow_index")
             detach(market, "_resting_observation_cache")

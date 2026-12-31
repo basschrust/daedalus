@@ -1,4 +1,4 @@
-"""Opt-in, in-process Rust matching prototype; never selected by the simulator."""
+"""Opt-in Rust matching engine; native handles remain process-local."""
 
 from __future__ import annotations
 
@@ -737,7 +737,7 @@ class RustMatchingBook:
 
 
 class RustMatchingBackend(OrderedMatchingBackend):
-    """Explicitly constructed prototype, sharing validation and command policy."""
+    """Explicitly constructed process-local engine, sharing validation and command policy."""
 
     # Bound input buffering without imposing an economic batch boundary.
     # A single large sweep can still produce many fills, just as before.
