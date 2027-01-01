@@ -41,18 +41,18 @@ class HBLPriceOptimizer:
         best_buy: float,
         best_ask: float,
         grace_period: float,
+        belief: HistoricalBelief | None = None,
     ) -> tuple[Price | float, float] | None:
         if not (math.isfinite(best_buy) and math.isfinite(best_ask) and 0 < best_buy <= best_ask):
             return None
-        # Both sides must have arrived historically. Check existence without
-        # sorting order objects; HistoricalBelief already indexes price levels.
-        if not any(order.order_type == BUY for order in flow.orders) or not any(
-            order.order_type == SELL for order in flow.orders
-        ):
-            return None
-        belief = HistoricalBelief(
-            flow, grace_period=grace_period, side=BUY if side == BUY else SELL
-        )
+        # The managed path supplies a prevalidated, shared two-sided index.
+        # Standalone/manual observations retain the original one-sided path.
+        if belief is None:
+            if not flow.has_both_sides:
+                return None
+            belief = HistoricalBelief(
+                flow, grace_period=grace_period, side=BUY if side == BUY else SELL
+            )
         private_value = float(private_value)
         valuation = float(estimate) + private_value
         if not math.isfinite(valuation):

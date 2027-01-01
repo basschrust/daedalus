@@ -129,12 +129,12 @@ def test_one_sided_belief_matches_full_history(seed: int, side: int) -> None:
     expected = FullHistoryReference(flow, grace_period=grace)
     actual = HistoricalBelief(flow, grace_period=grace, side=side)
     two_sided = HistoricalBelief(flow, grace_period=grace)
-    assert set(actual._success) == set(actual._rejection) == {side}
+    assert (actual.buy is not None, actual.sell is not None) == (side == BUY, side == SELL)
     for belief in (actual, two_sided):
         # Even cancellation-weight roundoff must match the old prefix exactly.
         for index, reference in (
-            (belief._success[side], expected.success[side]),
-            (belief._rejection[side], expected.rejection[side]),
+            (belief.for_side(side).success, expected.success[side]),
+            (belief.for_side(side).rejection, expected.rejection[side]),
         ):
             assert index.prices == reference[0]
             assert len(index.prefix) == len(reference[1])
@@ -183,7 +183,7 @@ def test_all_filled_and_duplicate_price_levels_are_retained(side: int) -> None:
     reference = FullHistoryReference(flow, grace_period=2.5)
     assert actual.order_price_bounds(side) == (Decimal(99), Decimal(101))
     assert actual.worst_order(side) == reference.worst_order(side)
-    assert actual._rejection[side].prefix == (0.0, 0.0, 0.0, 0.0)
+    assert actual.for_side(side).rejection.prefix == (0.0, 0.0, 0.0, 0.0)
 
 
 @pytest.mark.parametrize("side", [BUY, SELL])
@@ -254,7 +254,7 @@ def test_sequential_fractional_rejections_and_zero_success_boundary(side: int) -
     zero_price = orders[0].price
     assert actual.worst_order(side) == reference.worst_order(side) == (zero_price, 0.0)
     for observed, expected in zip(
-        actual._rejection[side].prefix, reference.rejection[side][1], strict=True
+        actual.for_side(side).rejection.prefix, reference.rejection[side][1], strict=True
     ):
         assert_float_equal(observed, expected)
     for price in (orders[0].price, orders[2].price, Decimal(100)):

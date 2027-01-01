@@ -53,12 +53,17 @@ def test_all_existing_strategy_declarations_are_supported(agent_type, channel):
     actor = object.__new__(agent_type)
     if agent_type is HBLAgent:
         actor.L = 37
+        actor.grace_period = 2.5
     service = ObservationService(day=0, tick=0)
     expected = (
         ()
         if channel is None
         else (ObservationRequest(channel, lookback=37 if agent_type is HBLAgent else None),)
     )
+    if agent_type is HBLAgent:
+        expected += (
+            ObservationRequest(ObservationChannel.HBL_EVIDENCE, lookback=37, grace_period=2.5),
+        )
     assert service.requests_for(actor) == expected
 
 

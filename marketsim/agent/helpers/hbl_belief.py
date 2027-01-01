@@ -36,8 +36,15 @@ class _PriceTotals:
         return max(0.0, self.prefix[-1] - self.prefix[bisect_left(self.prices, price)])
 
 
+@dataclass(frozen=True, slots=True)
+class _SideEvidence:
+    success: _PriceTotals
+    rejection: _PriceTotals
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class HistoricalBelief:
-    """Volume-weighted success/rejection evidence, indexed once per decision.
+    """Volume-weighted success/rejection evidence, indexed from a frozen public history.
 
     Opposite-side arrivals and actual same-side fills are success evidence.
     Unfilled quantities contribute rejection evidence at their limit price,
@@ -45,6 +52,9 @@ class HistoricalBelief:
     stops the exposure clock; a subsequent order by an unknown participant
     does not. No eventual outcome beyond the snapshot cutoff is used.
     """
+
+    buy: _SideEvidence | None
+    sell: _SideEvidence | None
 
     def __init__(
         self, flow: OrderFlowView, *, grace_period: float, side: int | None = None
@@ -102,16 +112,32 @@ class HistoricalBelief:
             if rejected is not None:
                 rejected[order.price] += weighted
 
-        self._success = {s: _PriceTotals.build(weights) for s, weights in success.items()}
-        self._rejection = {s: _PriceTotals.build(weights) for s, weights in rejection.items()}
+        # Only immutable values leave the builder; the accumulation dictionaries
+        # are local to this invocation and cannot leak into a decision worker.
+        for name, direction in (("buy", BUY), ("sell", SELL)):
+            evidence = (
+                _SideEvidence(
+                    _PriceTotals.build(success[direction]),
+                    _PriceTotals.build(rejection[direction]),
+                )
+                if direction in sides
+                else None
+            )
+            object.__setattr__(self, name, evidence)
+
+    def for_side(self, side: int) -> _SideEvidence:
+        evidence = self.buy if side == BUY else self.sell if side == SELL else None
+        if evidence is None:
+            raise ValueError("HBL evidence does not contain requested side")
+        return evidence
 
     def order_price_bounds(self, side: int) -> tuple[Decimal, Decimal]:
         """Lowest and highest historical order limit, including filled orders."""
-        prices = self._rejection[side].prices
+        prices = self.for_side(side).rejection.prices
         return prices[0], prices[-1]
 
     def _successful(self, price: Decimal, side: int) -> float:
-        evidence = self._success[side]
+        evidence = self.for_side(side).success
         return evidence.at_most(price) if side == BUY else evidence.at_least(price)
 
     def probability(self, price: Decimal | float, side: int) -> float:
@@ -119,7 +145,7 @@ class HistoricalBelief:
         successful = self._successful(price, side)
         if successful == 0:
             return 0.0
-        evidence = self._rejection[side]
+        evidence = self.for_side(side).rejection
         rejected = evidence.at_least(price) if side == BUY else evidence.at_most(price)
         return successful / (successful + rejected)
 
@@ -130,7 +156,7 @@ class HistoricalBelief:
         Duplicated limits cannot change a zero-success boundary; searching
         the indexed levels avoids sorting all orders a second time.
         """
-        prices = self._rejection[side].prices
+        prices = self.for_side(side).rejection.prices
         if side == SELL:
             prices = prices[::-1]
         low, high = 0, len(prices)

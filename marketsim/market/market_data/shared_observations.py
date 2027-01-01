@@ -9,8 +9,10 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+from marketsim.agent.helpers.hbl_belief import HistoricalBelief
 from marketsim.agent.helpers.index_arbitrage_portfolio import FuturesHedgePortfolio
 from marketsim.agent.helpers.option_liquidity import option_otm_distance
+from marketsim.market.market_data.order_flow_view import HBLBeliefView, OrderFlowView
 
 
 class SharedObservations:
@@ -20,6 +22,9 @@ class SharedObservations:
         self._replication: dict[int, tuple[tuple[int, Decimal], ...]] = {}
         self._option_models: dict[int, tuple[float, float]] = {}
         self._otm_distances: dict[int, float] = {}
+        self._hbl_evidence: dict[
+            tuple[int, int, float], tuple[OrderFlowView, HBLBeliefView | None]
+        ] = {}
         # Private allocation registry. Only (size, own slot) ever leaves it.
         self._group_slots: dict[tuple[int, str], dict[int, int]] = {}
 
@@ -58,3 +63,33 @@ class SharedObservations:
         if agent_id not in slots:
             raise ValueError("Participant is not registered in its requested allocation group")
         return len(slots), slots[agent_id]
+
+    def hbl_evidence(
+        self, flow: OrderFlowView, *, lookback: int, grace_period: float
+    ) -> HBLBeliefView | None:
+        self.require_tick(day=flow.day, tick=flow.tick)
+        key = flow.asset_id, lookback, grace_period
+        cached = self._hbl_evidence.get(key)
+        if cached is not None:
+            original, evidence = cached
+            # The order-flow publisher interns each exact frozen window. An
+            # unexpected different view for the same key is not safe to reuse.
+            if original is not flow:
+                raise RuntimeError("Conflicting public order-flow snapshots in one tick")
+            return evidence
+        evidence = None
+        if flow.execution_count >= lookback and flow.has_both_sides:
+            evidence = HBLBeliefView(
+                asset_id=flow.asset_id,
+                day=flow.day,
+                tick=flow.tick,
+                start_tick=flow.start_tick,
+                execution_count=flow.execution_count,
+                lookback=lookback,
+                grace_period=grace_period,
+                # Both sides must be available before private side choice. Each
+                # side keeps the same sequential summation as the local path.
+                belief=HistoricalBelief(flow, grace_period=grace_period),
+            )
+        self._hbl_evidence[key] = (flow, evidence)
+        return evidence

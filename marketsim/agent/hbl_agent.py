@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from marketsim.agent.agent import Agent
+from marketsim.agent.helpers.hbl_belief import HistoricalBelief
 from marketsim.agent.helpers.hbl_optimizer import HBLPriceOptimizer
 from marketsim.agent.helpers.rng import choice, random_value
 from marketsim.market.fourheap.constants import BUY, SELL
@@ -50,7 +51,14 @@ class HBLAgent(Agent):
     decision_state_fields = Agent.decision_state_fields + ("pv",)
 
     def information_requirements(self) -> tuple[ObservationRequest, ...]:
-        return (ObservationRequest(ObservationChannel.ORDER_FLOW, lookback=self.L),)
+        return (
+            ObservationRequest(ObservationChannel.ORDER_FLOW, lookback=self.L),
+            ObservationRequest(
+                ObservationChannel.HBL_EVIDENCE,
+                lookback=self.L,
+                grace_period=self.grace_period,
+            ),
+        )
 
     def __init__(
         self,
@@ -124,6 +132,7 @@ class HBLAgent(Agent):
         position: int,
         best_bid: Decimal | float,
         best_ask: Decimal | float,
+        belief: HistoricalBelief | None = None,
     ) -> tuple[Price | float, float] | None:
         optimizer = HBLPriceOptimizer(
             buy_upper_mid_shade=self.buy_upper_mid_shade,
@@ -139,6 +148,7 @@ class HBLAgent(Agent):
             best_buy=float(best_bid),
             best_ask=float(best_ask),
             grace_period=self.grace_period,
+            belief=belief,
         )
 
     def determine_optimal_price(
@@ -218,6 +228,11 @@ class HBLAgent(Agent):
         ) or gateway.agent_id != self.agent_id:
             raise RuntimeError("HBL observations disagree with the decision identity")
         positions = {p.asset_id: p.quantity for p in participant_view.positions}
+        evidence_by_asset = {item.asset_id: item for item in participant_view.hbl_evidence}
+        if len(evidence_by_asset) != len(participant_view.hbl_evidence) or not set(
+            evidence_by_asset
+        ).issubset(flow.asset_id for flow in participant_view.order_flow):
+            raise ValueError("Unexpected shared HBL evidence")
         for flow in participant_view.order_flow:
             asset_id = flow.asset_id
             market = market_views[asset_id]
@@ -228,6 +243,9 @@ class HBLAgent(Agent):
                 market.tick,
             ) != (gateway.day, gateway.tick):
                 raise RuntimeError("Stale HBL observation")
+            evidence = evidence_by_asset.get(asset_id)
+            if evidence is not None:
+                evidence.require_flow(flow, lookback=self.L, grace_period=self.grace_period)
             side = choice(self, [BUY, SELL], purpose="order_side", asset_id=asset_id)
             position = positions.get(asset_id, 0)
             optimum = None
@@ -243,6 +261,7 @@ class HBLAgent(Agent):
                     position=position,
                     best_bid=market.best_bid,
                     best_ask=market.best_ask,
+                    belief=evidence.belief if evidence is not None else None,
                 )
             quote = self._quote(
                 side=side,

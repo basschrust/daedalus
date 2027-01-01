@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, fields, replace
 
 from marketsim.market.market_data.arbitrage_publisher import ArbitrageInputsPublisher
+from marketsim.market.market_data.hbl_evidence_publisher import HBLEvidencePublisher
 from marketsim.market.market_data.market_maker_publisher import MarketMakerInputsPublisher
 from marketsim.market.market_data.market_view import MarketView
 from marketsim.market.market_data.momentum_publisher import MomentumInputsPublisher
@@ -116,6 +117,11 @@ class ObservationService:
                 ObservationChannel.ORDER_FLOW,
                 OrderFlowPublisher.capture_subscriptions,
             ),
+            ObservationProvider(
+                ObservationChannel.HBL_EVIDENCE,
+                HBLEvidencePublisher.capture,
+                shared=True,
+            ),
         )
 
     def requests_for(self, agent) -> tuple[ObservationRequest, ...]:
@@ -198,6 +204,8 @@ class ObservationService:
                 kwargs = {}
                 if request.lookback is not None:
                     kwargs["lookback"] = request.lookback
+                if request.grace_period is not None:
+                    kwargs["grace_period"] = request.grace_period
                 if provider.shared:
                     kwargs["shared"] = self._shared
                 if (

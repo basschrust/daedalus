@@ -4,6 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import TYPE_CHECKING
+
+from marketsim.market.order_side import BUY, SELL
+
+if TYPE_CHECKING:
+    from marketsim.agent.helpers.hbl_belief import HistoricalBelief
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,3 +69,47 @@ class OrderFlowView:
     start_tick: int
     execution_count: int
     orders: tuple[OrderFlowOrder, ...]
+
+    @property
+    def has_both_sides(self) -> bool:
+        return any(order.order_type == BUY for order in self.orders) and any(
+            order.order_type == SELL for order in self.orders
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class HBLBeliefView:
+    """Immutable public evidence, identified by its exact window and policy.
+
+    No positions, private values, chosen sides or order decisions are stored.
+    Raw order flow remains independently available to subscribed strategies.
+    """
+
+    asset_id: int
+    day: int
+    tick: int
+    start_tick: int
+    execution_count: int
+    lookback: int
+    grace_period: float
+    belief: HistoricalBelief
+
+    def require_flow(self, flow: OrderFlowView, *, lookback: int, grace_period: float) -> None:
+        if (
+            self.asset_id,
+            self.day,
+            self.tick,
+            self.start_tick,
+            self.execution_count,
+            self.lookback,
+            self.grace_period,
+        ) != (
+            flow.asset_id,
+            flow.day,
+            flow.tick,
+            flow.start_tick,
+            flow.execution_count,
+            lookback,
+            grace_period,
+        ):
+            raise ValueError("Shared HBL evidence disagrees with observation or policy")
