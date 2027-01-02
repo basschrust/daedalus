@@ -1,24 +1,71 @@
 """Tick-scoped reuse of reference inputs on the trusted observation side.
 
-Caches are owned by one ObservationService for one (day, tick). They never
-cross the agent boundary, contain no live markets/agents, and cannot be
-reused for a later tick. Actor-specific signals/positions are not shared.
+Each ObservationService owns its tick-scoped values. Only the coordinator's
+separate HBLBeliefCache retains derived public evidence across ticks of one
+session. Neither cache crosses the agent boundary or retains live markets
+or agents. Actor-specific signals and positions are not shared.
 """
 
 from __future__ import annotations
 
 from decimal import Decimal
 
-from marketsim.agent.helpers.hbl_belief import HistoricalBelief
+from marketsim.agent.helpers.hbl_belief import HistoricalBelief, IncrementalHistoricalBelief
 from marketsim.agent.helpers.index_arbitrage_portfolio import FuturesHedgePortfolio
 from marketsim.agent.helpers.option_liquidity import option_otm_distance
 from marketsim.market.market_data.order_flow_view import HBLBeliefView, OrderFlowView
+from marketsim.utils.phase_timings import PhaseTimings
+
+
+class HBLBeliefCache:
+    """Coordinator-owned derived evidence for the current trading session."""
+
+    def __init__(self, *, day: int) -> None:
+        self.day = day
+        self._tick = -1
+        self._windows: dict[tuple[int, int, type, float], IncrementalHistoricalBelief] = {}
+
+    def capture(
+        self, flow: OrderFlowView, *, lookback: int, grace_period: float
+    ) -> HistoricalBelief:
+        if flow.day != self.day or flow.tick < self._tick:
+            raise RuntimeError("HBL cache belongs to another session or a newer tick")
+        if flow.tick != self._tick:
+            # Keep only policies observed on the preceding tick. Strategies
+            # may change their lookback or grace; departed windows must not
+            # retain an unbounded history of policy-specific evidence.
+            self._windows = {
+                key: window for key, window in self._windows.items() if window.tick == flow.tick - 1
+            }
+            self._tick = flow.tick
+        # Distinguish numeric representations across ticks (int vs float
+        # division), even when their policy values compare equal.
+        key = flow.asset_id, lookback, type(grace_period), grace_period
+        window = self._windows.get(key)
+        if window is None:
+            window = IncrementalHistoricalBelief(
+                day=flow.day, asset_id=flow.asset_id, grace_period=grace_period
+            )
+        belief = window.capture(flow)
+        self._windows[key] = window
+        return belief
 
 
 class SharedObservations:
-    def __init__(self, *, day: int, tick: int) -> None:
+    def __init__(
+        self,
+        *,
+        day: int,
+        tick: int,
+        hbl_cache: HBLBeliefCache | None = None,
+        timings: PhaseTimings | None = None,
+    ) -> None:
         self._day = day
         self._tick = tick
+        if hbl_cache is not None and hbl_cache.day != day:
+            raise RuntimeError("HBL cache belongs to another session")
+        self._hbl_cache = hbl_cache
+        self._timings = timings if timings is not None else PhaseTimings()
         self._replication: dict[int, tuple[tuple[int, Decimal], ...]] = {}
         self._option_models: dict[int, tuple[float, float]] = {}
         self._otm_distances: dict[int, float] = {}
@@ -85,7 +132,15 @@ class SharedObservations:
         if book_eligible and flow.execution_count >= lookback and flow.has_both_sides:
             # Both sides must be available before private side choice. Keep
             # the original exact sequential sums on each side.
-            belief = HistoricalBelief(flow, grace_period=grace_period)
+            with self._timings.measure("decision.observations.hbl_evidence.belief"):
+                if self._hbl_cache is None:
+                    # Direct router/standalone observations retain the complete
+                    # reference implementation without session state.
+                    belief = HistoricalBelief(flow, grace_period=grace_period)
+                else:
+                    belief = self._hbl_cache.capture(
+                        flow, lookback=lookback, grace_period=grace_period
+                    )
         evidence = HBLBeliefView(
             asset_id=flow.asset_id,
             day=flow.day,

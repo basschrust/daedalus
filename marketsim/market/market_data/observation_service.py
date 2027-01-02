@@ -30,7 +30,7 @@ from marketsim.market.market_data.participant_publisher import (
 )
 from marketsim.market.market_data.participant_view import ParticipantReports, ParticipantView
 from marketsim.market.market_data.publisher import MarketViewPublisher
-from marketsim.market.market_data.shared_observations import SharedObservations
+from marketsim.market.market_data.shared_observations import HBLBeliefCache, SharedObservations
 from marketsim.market.market_data.strategy_inputs_publisher import StrategyInputsPublisher
 from marketsim.market.market_data.trading_parameters_publisher import TradingParametersPublisher
 from marketsim.utils.phase_timings import PhaseTimings
@@ -64,12 +64,15 @@ class ObservationService:
         providers: Iterable[ObservationProvider] | None = None,
         pool_positions: Mapping[int, Mapping[int, int]] | None = None,
         order_cache: ParticipantOrderViewCache | None = None,
+        hbl_cache: HBLBeliefCache | None = None,
     ) -> None:
         self.day = day
         self.tick = tick
         self.timings = timings if timings is not None else PhaseTimings()
         self._pool_positions = pool_positions or {}
-        self._shared = SharedObservations(day=day, tick=tick)
+        self._shared = SharedObservations(
+            day=day, tick=tick, hbl_cache=hbl_cache, timings=self.timings
+        )
         self._completed_reports = CompletedReportCache()
         self._report_batch: ParticipantReportBatch | None = None
         self._order_cache = order_cache

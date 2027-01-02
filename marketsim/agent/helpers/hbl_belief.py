@@ -9,9 +9,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from itertools import accumulate
+from typing import NamedTuple
 
 from marketsim.market.fourheap.constants import BUY, SELL
-from marketsim.market.market_data.order_flow_view import OrderFlowView
+from marketsim.market.market_data.order_flow_view import OrderFlowOrder, OrderFlowView
 from marketsim.market.price import Price
 
 
@@ -112,18 +113,31 @@ class HistoricalBelief:
             if rejected is not None:
                 rejected[order.price] += weighted
 
-        # Only immutable values leave the builder; the accumulation dictionaries
-        # are local to this invocation and cannot leak into a decision worker.
-        for name, direction in (("buy", BUY), ("sell", SELL)):
-            evidence = (
-                _SideEvidence(
-                    _PriceTotals.build(success[direction]),
-                    _PriceTotals.build(rejection[direction]),
-                )
-                if direction in sides
-                else None
-            )
-            object.__setattr__(self, name, evidence)
+        object.__setattr__(self, "buy", self._side_evidence(BUY, success, rejection))
+        object.__setattr__(self, "sell", self._side_evidence(SELL, success, rejection))
+
+    @staticmethod
+    def _side_evidence(
+        side: int,
+        success: Mapping[int, Mapping[Decimal, float]],
+        rejection: Mapping[int, Mapping[Decimal, float]],
+    ) -> _SideEvidence | None:
+        # Both builders use the original ascending, sequential prefix sum.
+        if side not in success:
+            return None
+        return _SideEvidence(_PriceTotals.build(success[side]), _PriceTotals.build(rejection[side]))
+
+    @classmethod
+    def _from_weights(
+        cls,
+        *,
+        success: Mapping[int, Mapping[Decimal, float]],
+        rejection: Mapping[int, Mapping[Decimal, float]],
+    ) -> HistoricalBelief:
+        belief = object.__new__(cls)
+        object.__setattr__(belief, "buy", cls._side_evidence(BUY, success, rejection))
+        object.__setattr__(belief, "sell", cls._side_evidence(SELL, success, rejection))
+        return belief
 
     def for_side(self, side: int) -> _SideEvidence:
         evidence = self.buy if side == BUY else self.sell if side == SELL else None
@@ -169,3 +183,135 @@ class HistoricalBelief:
         if low:
             return prices[low - 1], 0.0
         return prices[0], self.probability(prices[0], side)
+
+
+class _AgingRejection(NamedTuple):
+    """Immutable terms needed until a remaining exposure reaches its cap."""
+
+    remaining: int
+    cancellation_weights: tuple[float, ...]
+
+
+# A fixed contribution is just its original float; it needs no further state.
+type _OrderEvidence = float | _AgingRejection
+
+
+class IncrementalHistoricalBelief:
+    """Session-local builder for one public market/window/policy.
+
+    Retain only the previous visible window. Immutable order identity proves
+    that its lifecycle has not changed; aging remains clock-dependent until
+    the rejection is fixed. Each changed belief still aggregates in original
+    arrival/fill order. Incremental subtraction of floating totals is unsafe.
+    """
+
+    def __init__(self, *, day: int, asset_id: int, grace_period: float) -> None:
+        if not math.isfinite(grace_period) or grace_period <= 0:
+            raise ValueError("HBL grace period must be positive")
+        self.day = day
+        self.asset_id = asset_id
+        self.grace_period = grace_period
+        self.tick = -1
+        # Identity-only lookup, never economic ordering. _orders retains
+        # strong references, so an address cannot alias a different order.
+        self._entries: dict[int, _OrderEvidence] = {}
+        self._orders: tuple[OrderFlowOrder, ...] = ()
+        self._belief: HistoricalBelief | None = None
+        self._fixed = False
+
+    def capture(self, flow: OrderFlowView) -> HistoricalBelief:
+        if (flow.day, flow.asset_id) != (self.day, self.asset_id) or flow.tick <= self.tick:
+            raise RuntimeError(
+                "Incremental HBL evidence requires a newer window in its own session"
+            )
+        # No changed or aging orders: a fresh observation clock can reuse the
+        # entire immutable belief. The enclosing HBLBeliefView is still new.
+        if (
+            self._fixed
+            and self._belief is not None
+            and len(flow.orders) == len(self._orders)
+            and all(a is b for a, b in zip(flow.orders, self._orders, strict=True))
+        ):
+            self.tick = flow.tick
+            return self._belief
+
+        success = {BUY: defaultdict(float), SELL: defaultdict(float)}
+        rejection = {BUY: defaultdict(float), SELL: defaultdict(float)}
+        entries: dict[int, _OrderEvidence] = {}
+        fixed = True
+        previous = self._entries
+        grace = self.grace_period
+        tick = flow.tick
+        for order in flow.orders:
+            identity = id(order)
+            entry = previous.get(identity)
+            side = order.order_type
+            if entry is None:
+                if not 0 <= order.tick < tick:
+                    raise ValueError("HBL order arrival is not historical")
+                if side not in (BUY, SELL):
+                    raise ValueError("Invalid HBL order side")
+            # Success inputs are integers, but the original totals are floats.
+            # Do not regroup even these contributions: quantities can exceed
+            # the exact integer range of binary64. First-seen Decimal key
+            # representations (including scale) must also remain unchanged.
+            success[-side][order.price] += order.quantity
+            own = success[side]
+            if entry is not None:
+                for fill in order.fills:
+                    own[fill.price] += fill.quantity
+                if isinstance(entry, float):
+                    weighted = entry
+                else:
+                    factor = min(1.0, (tick - order.tick) / grace)
+                    weighted = entry.remaining * factor
+                    # Start with current remaining exposure, then add each
+                    # cancellation in original order. Never sum them separately.
+                    for contribution in entry.cancellation_weights:
+                        weighted += contribution
+                    if factor == 1.0:
+                        entry = weighted
+                    else:
+                        fixed = False
+            else:
+                # A replacement immutable order object means new lifecycle
+                # evidence (including price representation). Validate it in
+                # the same pass that adds its individual fill contributions.
+                filled = 0
+                for fill in order.fills:
+                    if not order.tick <= fill.tick < tick:
+                        raise ValueError("HBL fill is not historical")
+                    filled += fill.quantity
+                    own[fill.price] += fill.quantity
+                remaining = order.quantity - filled
+                if order.cancellations:
+                    remaining -= order.cancelled_quantity
+                if remaining < 0:
+                    raise ValueError("Invalid HBL order lifecycle quantities")
+                factor = min(1.0, (tick - order.tick) / grace)
+                weighted = remaining * factor
+                capped = remaining == 0 or factor == 1.0
+                weights = []
+                for cancel in order.cancellations:
+                    if not order.tick <= cancel.tick < tick:
+                        raise ValueError("HBL cancellation is not historical")
+                    contribution = cancel.quantity * min(1.0, (cancel.tick - order.tick) / grace)
+                    weighted += contribution
+                    if not capped:
+                        weights.append(contribution)
+                if capped:
+                    entry = weighted
+                else:
+                    entry = _AgingRejection(remaining, tuple(weights))
+                    fixed = False
+            entries[identity] = entry
+            rejection[side][order.price] += weighted
+
+        belief = HistoricalBelief._from_weights(success=success, rejection=rejection)
+        # Commit only after the entire new window has been validated.
+        self._entries = entries
+        self._orders = flow.orders
+        self._fixed = fixed
+        self._belief = belief
+        self.tick = tick
+        return belief

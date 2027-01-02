@@ -51,6 +51,7 @@ from marketsim.market.market_data.lifecycle_view import (
 from marketsim.market.market_data.observation_service import ObservationService
 from marketsim.market.market_data.participant_publisher import ParticipantOrderViewCache
 from marketsim.market.market_data.price_publication import MarketPricePublisher
+from marketsim.market.market_data.shared_observations import HBLBeliefCache
 from marketsim.market.market_data.strategy_inputs_publisher import StrategyInputsPublisher
 from marketsim.market.price import Price
 from marketsim.market.volume_regime import VolumeRegime
@@ -1018,12 +1019,16 @@ class Simulator:
                 order_cache = self._participant_order_view_cache = ParticipantOrderViewCache(
                     day=self.day
                 )
+            hbl_cache = getattr(self, "_hbl_belief_cache", None)
+            if hbl_cache is None or hbl_cache.day != self.day:
+                hbl_cache = self._hbl_belief_cache = HBLBeliefCache(day=self.day)
             observations = ObservationService(
                 day=self.day,
                 tick=tick,
                 timings=timings,
                 pool_positions=self._pool_positions(),
                 order_cache=order_cache,
+                hbl_cache=hbl_cache,
             )
             active_markets = [
                 market for market in self.markets.values() if market.status == "active"
@@ -1349,6 +1354,7 @@ class Simulator:
                     self.current_time = 0
                     self._market_views = {}
                     self._participant_order_view_cache = None
+                    self._hbl_belief_cache = None
                     market_order = SessionMarketOrder.ordered(self.markets)
                     self._market_publication_order = market_order
 
@@ -1438,6 +1444,7 @@ class Simulator:
                     self.logger.info(f"\nStarting End-of-Day procedure day: {day} ...")
                     self._market_views = {}
                     self._participant_order_view_cache = None
+                    self._hbl_belief_cache = None
                     market_order = SessionMarketOrder.ordered(self.markets)
                     for market in self.markets.values():
                         market.close_session()

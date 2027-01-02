@@ -193,6 +193,7 @@ def _serialize_state(simulator: DailyCalibratedSimulator, next_day: int) -> byte
         # Deployment selection is not economic state. Re-resolve on continuation.
         detach(simulator, "_matching_backend_spec")
         detach(simulator, "_participant_order_view_cache")
+        detach(simulator, "_hbl_belief_cache")
         detach(simulator, "_phase_timings")  # Completed CSVs own diagnostic state.
         detach(simulator, "repository")
         detach(simulator, "logger")
