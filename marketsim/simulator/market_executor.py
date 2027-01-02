@@ -17,8 +17,14 @@ from typing import TYPE_CHECKING
 
 from marketsim.market.execution.audit import ExchangeAudit
 from marketsim.market.execution.audit_transport import AuditDelta
+from marketsim.market.execution.backend_spec import MatchingBackendSpec
 from marketsim.market.execution.book_updates import BookPhase, RestingBookDelta
-from marketsim.market.execution.matching import MatchingBackend, MatchResult, SealedMarketBatch
+from marketsim.market.execution.matching import (
+    MatchingBackend,
+    MatchResult,
+    PythonMatchingBackend,
+    SealedMarketBatch,
+)
 from marketsim.market.execution.remote_book import RemoteBook
 from marketsim.market.fourheap.event_queue import QueueOrdering
 from marketsim.market.fourheap.exchange_events import COMMAND_TYPES
@@ -38,7 +44,7 @@ Operation = BookPhase
 @dataclass(frozen=True, slots=True)
 class MarketSeed:
     asset_id: int
-    backend: MatchingBackend
+    backend: MatchingBackendSpec | MatchingBackend
     child_ids: dict[str, int]
 
 
@@ -92,7 +98,10 @@ class MarketWorkerState:
 
     def __init__(self, *, seed: MarketSeed, day: int) -> None:
         self.asset_id = seed.asset_id
-        self.backend = seed.backend
+        # Built-in engines are constructed here, not in the coordinator.
+        self.backend = (
+            seed.backend.create() if isinstance(seed.backend, MatchingBackendSpec) else seed.backend
+        )
         self.child_ids = MarketChildIds.restore(seed.child_ids)
         self.audit = ExchangeAudit(asset_id=seed.asset_id, day=day)
         self.book = self.backend.create_book(
@@ -242,10 +251,13 @@ class MarketWorker:
 class ProcessMarketExecutionBackend:
     """Stable process pool; membership refreshed only at session boundaries."""
 
-    def __init__(self, *, workers: int) -> None:
+    def __init__(
+        self, *, workers: int, matching: MatchingBackendSpec = MatchingBackendSpec()
+    ) -> None:
         if type(workers) is not int or workers < 1:
             raise ValueError("DAEDALUS_MARKET_WORKERS must be a positive integer")
         self.workers = workers
+        self.matching = matching
         self._context = get_context("spawn")
         self._processes: list[BaseProcess] = []
         self._connections: list[Connection] = []
@@ -437,7 +449,15 @@ class ProcessMarketExecutionBackend:
             for identity, market in by_id.items():
                 if any(market.order_book.resting_orders()):
                     raise RuntimeError("Market workers require a fresh session book")
-                seeds[identity] = MarketSeed(identity, market._backend, market.child_ids.snapshot())
+                # The standard engines transfer only the immutable selection.
+                # Preserve the existing injectable Python-backend test seam.
+                backend = market._backend
+                selection = (
+                    self.matching
+                    if self.matching.name == "rust" or type(backend) is PythonMatchingBackend
+                    else backend
+                )
+                seeds[identity] = MarketSeed(identity, selection, market.child_ids.snapshot())
             # Stable logical IDs, independent of registration and completion order.
             identities = sorted(by_id)
             self._shards = tuple(

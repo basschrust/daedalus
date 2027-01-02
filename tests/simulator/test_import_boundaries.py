@@ -22,16 +22,23 @@ COORDINATOR_MODULES = (
     "run.simulation_main",
 )
 HEAVY_LIBRARIES = ("pandas", "scipy", "matplotlib", "mplfinance", "duckdb", "arch")
+# Observation values may use order side codes, but must never load the book.
+OBSERVATION_FORBIDDEN = (
+    "numpy",
+    *HEAVY_LIBRARIES,
+    *COORDINATOR_MODULES,
+    "marketsim.market.fourheap",
+)
 
 
 @pytest.mark.parametrize(
     ("module", "forbidden"),
     [
         ("marketsim.market.price", ("numpy", *HEAVY_LIBRARIES, *COORDINATOR_MODULES)),
-        (
-            "marketsim.market.market_data.participant_view",
-            ("numpy", *HEAVY_LIBRARIES, *COORDINATOR_MODULES),
-        ),
+        ("marketsim.market.order_side", OBSERVATION_FORBIDDEN),
+        ("marketsim.market.market_data.order_flow_view", OBSERVATION_FORBIDDEN),
+        ("marketsim.market.market_data.participant_view", OBSERVATION_FORBIDDEN),
+        ("marketsim.simulator.decision_shared_inputs", OBSERVATION_FORBIDDEN),
         (
             "marketsim.simulator.shared_public_frame",
             ("numpy", *HEAVY_LIBRARIES, *COORDINATOR_MODULES),

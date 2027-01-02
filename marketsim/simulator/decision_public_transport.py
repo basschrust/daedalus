@@ -20,6 +20,7 @@ from marketsim.market.market_data.market_view import (
     TradeView,
 )
 from marketsim.market.market_data.order_book_view import OrderBookView, PriceLevel
+from marketsim.simulator.decision_shared_inputs import SharedAssetInput, SharedDecisionInputs
 
 Record = TypeVar("Record", BarView, TradeView)
 
@@ -58,6 +59,8 @@ class PublicFrame:
     tick: int
     previous: tuple[int, int] | None
     markets: tuple[MarketDelta, ...]
+    # Current tick only; never part of the rolling market-view delta cache.
+    shared_inputs: tuple[SharedAssetInput, ...] = ()
 
 
 class PublicObservationTransport:
@@ -156,8 +159,16 @@ class PublicObservationTransport:
         if self._clock is not None and (day, tick) <= self._clock:
             raise ValueError("Public observation frame clock must advance")
 
-    def encode(self, *, public: dict[int, MarketView], day: int, tick: int) -> bytes:
+    def encode(
+        self,
+        *,
+        public: dict[int, MarketView],
+        day: int,
+        tick: int,
+        shared_inputs: tuple[SharedAssetInput, ...] = (),
+    ) -> bytes:
         self._check_clock(day=day, tick=tick)
+        SharedDecisionInputs.require_catalog(shared_inputs, public=public, day=day, tick=tick)
         entries = []
         same_session = self._clock is not None and self._clock[0] == day
         for identity, view in public.items():
@@ -190,7 +201,13 @@ class PublicObservationTransport:
                     bars=self._delta(old=old.recent_bars if old else (), new=view.recent_bars),
                 )
             )
-        frame = PublicFrame(day=day, tick=tick, previous=self._clock, markets=tuple(entries))
+        frame = PublicFrame(
+            day=day,
+            tick=tick,
+            previous=self._clock,
+            markets=tuple(entries),
+            shared_inputs=shared_inputs,
+        )
         payload = pickle.dumps(frame, protocol=5)
         self._previous = public.copy()
         self._clock = (day, tick)
@@ -240,6 +257,13 @@ class PublicObservationTransport:
         return tuple(result) if used else parts
 
     def decode(self, *, payload: bytes | memoryview, day: int, tick: int) -> dict[int, MarketView]:
+        public, _ = self.decode_with_shared(payload=payload, day=day, tick=tick)
+        return public
+
+    def decode_with_shared(
+        self, *, payload: bytes | memoryview, day: int, tick: int
+    ) -> tuple[dict[int, MarketView], tuple[SharedAssetInput, ...]]:
+        """Return the public market mapping and this tick's separate input catalog."""
         self._check_clock(day=day, tick=tick)
         frame = pickle.loads(payload)
         if (
@@ -292,6 +316,7 @@ class PublicObservationTransport:
                 ),
                 theoretical_price=entry.theoretical_price,
             )
+        SharedDecisionInputs.require_catalog(frame.shared_inputs, public=public, day=day, tick=tick)
         self._previous = public.copy()
         self._clock = (day, tick)
-        return public
+        return public, frame.shared_inputs

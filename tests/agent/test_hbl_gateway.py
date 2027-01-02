@@ -20,6 +20,7 @@ from marketsim.market.fourheap.order import Order
 from marketsim.market.gateway.router import MarketMessageRouter
 from marketsim.market.instruments.security import Security
 from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
+from marketsim.market.market_data.order_book_view import OrderBookView, PriceLevel
 from marketsim.market.market_data.order_flow_publisher import OrderFlowPublisher
 from marketsim.market.market_data.order_flow_view import (
     OrderFlowCancellation,
@@ -361,9 +362,12 @@ def test_managed_hbl_order_invariant_to_peer_decision_order(monkeypatch, lookbac
                 pending[0].price,
                 pending[0].quantity,
                 pending[0].order_type,
-                seen[0].order_flow,
+                seen[0].hbl_evidence,
             )
         )
+        assert seen[0].order_flow == ()
+        assert len(seen[0].hbl_evidence) == 1
+        assert (seen[0].hbl_evidence[0].belief is not None) == (lookback == 1)
     assert results[0] == results[1]
 
 
@@ -390,7 +394,11 @@ def test_real_simulator_step_dispatches_hbl_and_routes_one_order(monkeypatch):
         market._submitted_order_records[oid] for tick, _, oid in market._order_arrivals if tick == 1
     ]
     assert len(arrived) == 1 and arrived[0]["agent_id"] == 17 and arrived[0]["quantity"] == 10
-    assert all(o.tick < 1 for o in seen[0].order_flow[0].orders)
+    assert seen[0].order_flow == ()
+    (evidence,) = seen[0].hbl_evidence
+    historical = capture(market, 1)
+    evidence.require_flow(historical, lookback=agent.L, grace_period=agent.grace_period)
+    assert evidence.belief == HistoricalBelief(historical, grace_period=agent.grace_period)
 
 
 @pytest.mark.parametrize("lookback", [1, 25])
@@ -420,6 +428,41 @@ def test_standalone_and_managed_hbl_use_same_detached_belief_and_rng(monkeypatch
         assert agent.pv.value_for_exchange.call_args.args[0] == 4
         results.append(submitted)
     assert results[0] == results[1]
+
+
+@pytest.mark.parametrize(
+    ("bid", "ask", "valuation_calls"),
+    [(None, 101, 1), (99, None, 1), (102, 101, 2), (0, 101, 2)],
+)
+def test_compact_evidence_preserves_unusable_book_fallback(monkeypatch, bid, ask, valuation_calls):
+    agent, market = scenario(monkeypatch)
+    controller, views = prepare(market, 1)
+    book = OrderBookView(
+        bids=() if bid is None else (PriceLevel(Decimal(bid), 20, 1),),
+        asks=() if ask is None else (PriceLevel(Decimal(ask), 20, 1),),
+    )
+    views = MappingProxyType({7: replace(views[7], order_book=book)})
+    seen = []
+    isolate(agent, seen)
+    with (
+        controller.phase(TickPhase.DECISION),
+        controller.actor(17),
+        logical_tick(day=0, tick=1),
+    ):
+        MarketMessageRouter.dispatch(
+            agent, {7: market}, views, agent_id=17, day=0, tick=1, session_ticks=40
+        )
+    assert seen[0].order_flow == ()
+    (evidence,) = seen[0].hbl_evidence
+    assert evidence.execution_count == 1
+    assert evidence.belief is None
+    # When both quotes exist the old path evaluated private value once
+    # before rejecting the book; preserve even this call sequence.
+    assert agent.pv.value_for_exchange.call_count == valuation_calls
+    (submitted,) = [
+        record for record in market._submitted_order_records.values() if record["agent_id"] == 17
+    ]
+    assert submitted["quantity"] == 1
 
 
 def test_public_feed_cache_reset_on_new_session():

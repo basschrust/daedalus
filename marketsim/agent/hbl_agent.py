@@ -20,7 +20,7 @@ from marketsim.market.market_data.observation_requirements import (
     ObservationRequest,
 )
 from marketsim.market.market_data.order_flow_publisher import OrderFlowPublisher
-from marketsim.market.market_data.order_flow_view import OrderFlowView
+from marketsim.market.market_data.order_flow_view import HBLBeliefView, OrderFlowView
 from marketsim.market.market_data.participant_view import ParticipantView
 from marketsim.market.price import Price
 from marketsim.market.private_values.private_values import PrivateValues
@@ -50,7 +50,13 @@ class HBLAgent(Agent):
     decision_state_fields = Agent.decision_state_fields + ("pv",)
 
     def information_requirements(self) -> tuple[ObservationRequest, ...]:
-        return (ObservationRequest(ObservationChannel.ORDER_FLOW, lookback=self.L),)
+        return (
+            ObservationRequest(
+                ObservationChannel.HBL_EVIDENCE,
+                lookback=self.L,
+                grace_period=self.grace_period,
+            ),
+        )
 
     def __init__(
         self,
@@ -119,7 +125,7 @@ class HBLAgent(Agent):
         self,
         *,
         side: int,
-        flow: OrderFlowView,
+        flow: OrderFlowView | HBLBeliefView,
         estimate: Decimal,
         position: int,
         best_bid: Decimal | float,
@@ -218,16 +224,24 @@ class HBLAgent(Agent):
         ) or gateway.agent_id != self.agent_id:
             raise RuntimeError("HBL observations disagree with the decision identity")
         positions = {p.asset_id: p.quantity for p in participant_view.positions}
-        for flow in participant_view.order_flow:
+        # Managed HBL needs only the public evidence, not the historical order
+        # records used to construct it. Its sequence still follows the
+        # original configured market subscription order.
+        evidence = participant_view.hbl_evidence
+        if participant_view.order_flow and not evidence:
+            raise ValueError("Managed HBL requires shared evidence")
+        if len({item.asset_id for item in evidence}) != len(evidence):
+            raise ValueError("Duplicate shared HBL evidence")
+        for flow in evidence:
             asset_id = flow.asset_id
             market = market_views[asset_id]
             if asset_id not in gateway.asset_ids or not market.is_tradable:
                 raise RuntimeError("Unauthorized HBL observation")
-            if (flow.day, flow.tick) != (gateway.day, gateway.tick) or (
-                market.day,
-                market.tick,
-            ) != (gateway.day, gateway.tick):
+            if (market.day, market.tick) != (gateway.day, gateway.tick):
                 raise RuntimeError("Stale HBL observation")
+            flow.require_policy(
+                day=gateway.day, tick=gateway.tick, lookback=self.L, grace_period=self.grace_period
+            )
             side = choice(self, [BUY, SELL], purpose="order_side", asset_id=asset_id)
             position = positions.get(asset_id, 0)
             optimum = None

@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, fields, replace
 
 from marketsim.market.market_data.arbitrage_publisher import ArbitrageInputsPublisher
+from marketsim.market.market_data.hbl_evidence_publisher import HBLEvidencePublisher
 from marketsim.market.market_data.market_maker_publisher import MarketMakerInputsPublisher
 from marketsim.market.market_data.market_view import MarketView
 from marketsim.market.market_data.momentum_publisher import MomentumInputsPublisher
@@ -24,11 +25,12 @@ from marketsim.market.market_data.participant_publisher import (
     CompletedReportCache,
     ParticipantOrderBatch,
     ParticipantOrderViewCache,
+    ParticipantReportBatch,
     ParticipantViewPublisher,
 )
 from marketsim.market.market_data.participant_view import ParticipantReports, ParticipantView
 from marketsim.market.market_data.publisher import MarketViewPublisher
-from marketsim.market.market_data.shared_observations import SharedObservations
+from marketsim.market.market_data.shared_observations import HBLBeliefCache, SharedObservations
 from marketsim.market.market_data.strategy_inputs_publisher import StrategyInputsPublisher
 from marketsim.market.market_data.trading_parameters_publisher import TradingParametersPublisher
 from marketsim.utils.phase_timings import PhaseTimings
@@ -62,13 +64,17 @@ class ObservationService:
         providers: Iterable[ObservationProvider] | None = None,
         pool_positions: Mapping[int, Mapping[int, int]] | None = None,
         order_cache: ParticipantOrderViewCache | None = None,
+        hbl_cache: HBLBeliefCache | None = None,
     ) -> None:
         self.day = day
         self.tick = tick
         self.timings = timings if timings is not None else PhaseTimings()
         self._pool_positions = pool_positions or {}
-        self._shared = SharedObservations(day=day, tick=tick)
+        self._shared = SharedObservations(
+            day=day, tick=tick, hbl_cache=hbl_cache, timings=self.timings
+        )
         self._completed_reports = CompletedReportCache()
+        self._report_batch: ParticipantReportBatch | None = None
         self._order_cache = order_cache
         self._order_batch: ParticipantOrderBatch | None = None
         self._providers: dict[ObservationChannel, ObservationProvider] = {}
@@ -115,6 +121,11 @@ class ObservationService:
             ObservationProvider(
                 ObservationChannel.ORDER_FLOW,
                 OrderFlowPublisher.capture_subscriptions,
+            ),
+            ObservationProvider(
+                ObservationChannel.HBL_EVIDENCE,
+                HBLEvidencePublisher.capture,
+                shared=True,
             ),
         )
 
@@ -165,6 +176,26 @@ class ObservationService:
                 markets, tick=self.tick, timings=self.timings
             )
 
+    def prepare_completed_reports(self, markets) -> None:
+        """Publish the prior tick's private reports before any actor runs."""
+        context = TickContext.require_coordinator_decision(tick=self.tick)
+        if context.day != self.day:
+            raise RuntimeError("Completed reports belong to another session")
+        if self.tick == 0:
+            # Opening observations carry the previous session's final reports.
+            return
+        if self._report_batch is not None:
+            raise RuntimeError("Completed participant reports already published")
+        with (
+            self.timings.measure("decision.observations"),
+            self.timings.measure("decision.observations.participant"),
+            self.timings.measure("decision.observations.participant.completed_reports"),
+            self.timings.measure("decision.observations.participant.completed_reports.batch"),
+        ):
+            self._report_batch = ParticipantReportBatch.publish(
+                markets, day=self.day, tick=self.tick - 1
+            )
+
     def capture_participant(
         self,
         agent,
@@ -188,6 +219,7 @@ class ObservationService:
                     tick=self.tick,
                     previous_session_reports=previous_session_reports,
                     report_cache=self._completed_reports,
+                    report_batch=self._report_batch,
                     order_cache=self._order_cache,
                     order_batch=self._order_batch,
                     timings=self.timings,
@@ -198,6 +230,8 @@ class ObservationService:
                 kwargs = {}
                 if request.lookback is not None:
                     kwargs["lookback"] = request.lookback
+                if request.grace_period is not None:
+                    kwargs["grace_period"] = request.grace_period
                 if provider.shared:
                     kwargs["shared"] = self._shared
                 if (
@@ -218,11 +252,14 @@ class ObservationService:
             # One immutable replacement even for multiple requested channels.
             return replace(participant, **updates) if updates else participant
 
-    def completed_reports(self, markets, *, agent_id: int) -> ParticipantReports:
-        return ParticipantViewPublisher.completed_reports(
-            markets,
-            agent_id=agent_id,
-            day=self.day,
-            tick=self.tick,
-            cache=self._completed_reports,
-        )
+    def final_reports(self, markets, *, agent_ids: Iterable[int]) -> dict[int, ParticipantReports]:
+        """Collect settled final-tick reports for the next session's opening."""
+        context = TickContext.require(TickPhase.VALUATION, tick=self.tick)
+        if context is None or context.day != self.day:
+            raise RuntimeError("Final reports require the current valuation phase")
+        batch = ParticipantReportBatch.publish(markets, day=self.day, tick=self.tick)
+        # Preserve the coordinator's participant order for checkpoint state.
+        return {
+            agent_id: batch.for_owner(agent_id=agent_id, day=self.day, tick=self.tick)
+            for agent_id in agent_ids
+        }

@@ -53,6 +53,15 @@ class Market:
             for queue in (self.order_book.buy_unmatched, self.order_book.sell_unmatched)
             for order in queue.order_dict.values()
         )
+        # This small test double deliberately stores only resting values. It
+        # implements the new command contract without simulating heap/index
+        # mutations; those are exercised by the real-book matching tests.
+        self.order_book.resting_orders_for_owner = lambda *, agent_id, root_order_ids=None: (
+            order
+            for order in self.order_book.resting_orders()
+            if order.agent_id == agent_id
+            and (root_order_ids is None or order.root_order_id in root_order_ids)
+        )
         self.event_queue = EventQueue(rand_seed=67)
         self.agents = {45: SimpleNamespace(group="hedger")}
         self.command_results = []

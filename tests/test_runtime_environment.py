@@ -15,6 +15,7 @@ def test_runtime_defaults_take_precedence_over_dotenv(tmp_path: Path) -> None:
     env_file.write_text(
         "DAEDALUS_AGENT_WORKERS=16\n"
         "DAEDALUS_MARKET_WORKERS=16\n"
+        "DAEDALUS_MATCHING_BACKEND=rust\n"
         "DAEDALUS_PROFILE_PHASES=true\n"
         "DAEDALUS_PROFILE_NATIVE=true\n"
         "DAEDALUS_PROFILE_NATIVE_EVERY=99\n"

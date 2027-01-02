@@ -370,6 +370,17 @@ class FourHeap:
         if side in (None, constants.SELL):
             yield from self.sell_unmatched.order_dict.values()
 
+    def resting_orders_for_owner(
+        self, *, agent_id: int, root_order_ids: tuple[int, ...] | None = None
+    ) -> Iterator[Order]:
+        """Live command targets; matched queues and pending arrivals are excluded."""
+        yield from self.buy_unmatched.resting_orders_for_owner(
+            agent_id=agent_id, root_order_ids=root_order_ids
+        )
+        yield from self.sell_unmatched.resting_orders_for_owner(
+            agent_id=agent_id, root_order_ids=root_order_ids
+        )
+
     def get_bid_quote(self) -> Price:
         return max(self.buy_unmatched.peek(), self.sell_matched.peek())
 

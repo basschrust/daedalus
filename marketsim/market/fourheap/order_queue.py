@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import heapq
 import math
+from collections.abc import Iterator
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from marketsim.market.execution.book_updates import RestingOrderChanges, RestingOrderJournal
+from marketsim.market.execution.resting_order_index import RestingOrderIndex
 from marketsim.market.fourheap.order import MatchedOrder
 
 if TYPE_CHECKING:
@@ -23,6 +25,31 @@ class OrderQueue:
         self.order_dict = {}
         self.deleted_ids = set()
         self._resting_journal: RestingOrderJournal | None = None
+        self._resting_index = None if is_matched else RestingOrderIndex()
+
+    def __getstate__(self) -> dict:
+        # Membership is derived from the live dictionary, not serialized state.
+        state = self.__dict__.copy()
+        state.pop("_resting_index", None)
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self._resting_index = None if self.is_matched else RestingOrderIndex()
+        if self._resting_index is not None:
+            for order in self.order_dict.values():
+                self._resting_index.add(order)
+
+    def resting_orders_for_owner(
+        self, *, agent_id: int, root_order_ids: tuple[int, ...] | None = None
+    ) -> Iterator[Order]:
+        """Read the current unmatched entries without scanning other owners."""
+        if self._resting_index is None:
+            raise RuntimeError("Owner lookup requires an unmatched queue")
+        for identity in self._resting_index.order_ids(
+            agent_id=agent_id, root_order_ids=root_order_ids
+        ):
+            yield self.order_dict[identity]
 
     def start_resting_replication(self) -> None:
         if self.is_matched or self._resting_journal is not None:
@@ -53,6 +80,8 @@ class OrderQueue:
         else:
             heapq.heappush(self.heap, (price, order.order_id))
             self.order_dict[order.order_id] = order
+            if self._resting_index is not None:
+                self._resting_index.add(order)
             if self.is_matched:
                 assert order.executed_price is None, (
                     f"Order {order.order_id} already executed at {order.executed_price}"
@@ -117,6 +146,8 @@ class OrderQueue:
             return None
 
     def clear(self) -> None:
+        if self._resting_index is not None:
+            self._resting_index.clear()
         if self._resting_journal is not None:
             for order_id in self.order_dict:
                 self._resting_journal.remove(order_id=order_id)
@@ -162,9 +193,8 @@ class OrderQueue:
     def remove(self, order_id: int) -> None:
         if self.contains(order_id):
             self.deleted_ids.add(order_id)
-            self.size -= self.order_dict[
-                order_id
-            ].quantity  # ?? AK - so what does the size contain?
+            order = self.order_dict[order_id]
+            self.size -= order.quantity  # ?? AK - so what does the size contain?
             # is it the size of the queue or the size of the order?
             # the size is the sum of quantities on one side of LOB?
 
@@ -178,7 +208,9 @@ class OrderQueue:
             except (KeyError, AttributeError, IndexError):
                 pass
 
-            # Remove from order dict
+            # Remove membership before the entry disappears.
+            if self._resting_index is not None:
+                self._resting_index.remove(order)
             del self.order_dict[order_id]
             if self._resting_journal is not None:
                 self._resting_journal.remove(order_id=order_id)
@@ -196,6 +228,8 @@ class OrderQueue:
             if order_id not in self.deleted_ids:
                 order = self.order_dict[order_id]
                 self.size -= order.quantity
+                if self._resting_index is not None:
+                    self._resting_index.remove(order)
                 del self.order_dict[order.order_id]
                 if self._resting_journal is not None:
                     self._resting_journal.remove(order_id=order_id)

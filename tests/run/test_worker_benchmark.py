@@ -80,10 +80,13 @@ def test_worker_matrix_real_commands_and_checkpoint(
     )
     benchmark.run()
     assert (source / "market_structure.yaml").read_bytes() == source_bytes
-    assert json.loads((target / "benchmark_manifest.json").read_text())["status"] == "PASS"
+    manifest = json.loads((target / "benchmark_manifest.json").read_text())
+    assert manifest["status"] == "PASS"
+    assert manifest["matching_backend"] == "python"
     with (target / "worker_matrix.csv").open(newline="", encoding="utf-8") as stream:
         rows = list(csv.DictReader(stream))
     assert [row["status"] for row in rows] == ["REFERENCE", "PASS", "PASS"]
+    assert [row["matching_backend_by_day"] for row in rows] == ["python/python"] * 3
     # Market workers capped to 3 initially, persist after the future expires.
     assert [row["market_workers_by_day"] for row in rows] == ["1/1", "3/3", "3/1"]
     assert [row["agent_workers_by_day"] for row in rows] == ["1/1", "3/3", "3/1"]
@@ -185,16 +188,16 @@ def test_matrix_freezes_history_and_refuses_overwrite(tmp_path: Path) -> None:
         output_dir=tmp_path / "matrix",
         pairs=(WorkerCounts(1, 1), WorkerCounts(2, 3)),
     )
-    settings, digests = benchmark._freeze()
+    settings, digests = benchmark.freeze_inputs()
     frozen = Path(settings["historical_prices"]["path"])
     assert frozen.read_bytes() == history.read_bytes() and frozen != history
     history.write_text("changed original", encoding="utf-8")
-    benchmark._verify_inputs(digests=digests)
+    benchmark.verify_inputs(digests=digests)
     frozen.write_text("changed snapshot", encoding="utf-8")
     with pytest.raises(ValueError, match="changed"):
-        benchmark._verify_inputs(digests=digests)
+        benchmark.verify_inputs(digests=digests)
     with pytest.raises(FileExistsError):
-        benchmark._freeze()
+        benchmark.freeze_inputs()
 
 
 def test_matrix_rejects_missing_baseline_or_duplicate_pairs(tmp_path: Path) -> None:
@@ -230,3 +233,46 @@ def test_failed_case_preserves_manifest_and_pending_rows(
     assert json.loads((target / "benchmark_manifest.json").read_text())["status"] == "FAIL"
     with (target / "worker_matrix.csv").open(newline="", encoding="utf-8") as stream:
         assert [row["status"] for row in csv.DictReader(stream)] == ["FAIL", "PENDING", "PENDING"]
+
+
+def test_cross_engine_matrix_plan_and_checkpoint_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DAEDALUS_MATCHING_BACKEND", "rust")
+    pairs = (WorkerCounts(1, 1), WorkerCounts(3, 5))
+    settings = dict(root=ROOT, source_run=tmp_path, output_dir=tmp_path / "matrix", pairs=pairs)
+    normal = WorkerBenchmark(**settings)
+    assert all(case.matching_history(days=3) == ["rust"] * 3 for case in normal.cases)
+    matrix = WorkerBenchmark(**settings, cross_engine_replay=True)
+    assert {case.name: case.matching_history(days=3) for case in matrix.cases} == {
+        "agents_1_markets_1": ["python"] * 3,
+        "agents_3_markets_5": ["python"] * 3,
+        "checkpoint_replay": ["python"] * 3,
+        "rust_uninterrupted": ["rust"] * 3,
+        "checkpoint_python_to_rust": ["python", "rust", "rust"],
+        "checkpoint_rust_to_python": ["rust", "python", "python"],
+    }
+    assert (matrix.cases[-2].opening, matrix.cases[-2].resumed) == pairs
+    assert (matrix.cases[-1].opening, matrix.cases[-1].resumed) == pairs[::-1]
+    with pytest.raises(ValueError, match="requires checkpoint replay"):
+        WorkerBenchmark(**settings, cross_engine_replay=True, checkpoint_replay=False)
+
+    # A launcher cannot receive credit for cross-engine replay merely because
+    # hashes agree; the checkpoint must prove the requested segment selection.
+    manifest_path = tmp_path / "checkpoints" / "day_0003" / "manifest.json"
+    manifest_path.parent.mkdir(parents=True)
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "next_day": 3,
+                "matching_backend_by_day": ["rust", "python", "python"],
+            }
+        )
+    )
+    assert WorkerBenchmark._validate_matching_history(
+        directory=tmp_path, expected=["rust", "python", "python"]
+    ) == ["rust", "python", "python"]
+    with pytest.raises(ValueError, match="selection disagrees"):
+        WorkerBenchmark._validate_matching_history(
+            directory=tmp_path, expected=["rust", "rust", "rust"]
+        )

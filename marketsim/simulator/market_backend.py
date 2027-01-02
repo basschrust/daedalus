@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING, Protocol
 
+from marketsim.market.execution.backend_spec import MatchingBackendSpec
 from marketsim.market.fourheap.order import MatchedOrder
 from marketsim.simulator.market_executor import ProcessMarketExecutionBackend
 from marketsim.utils.phase_timings import PhaseTimings
@@ -30,6 +31,8 @@ class MarketExecutionBackend(Protocol):
     Runtime backend resources are detached from EOD checkpoints.
     """
 
+    workers: int
+
     def prepare(
         self, *, markets: list[Security], day: int, tick: int, timings: PhaseTimings
     ) -> None: ...
@@ -48,11 +51,42 @@ class MarketExecutionBackend(Protocol):
 
 
 class SerialMarketExecutionBackend:
-    """The existing in-process instrument and matching path, no worker resources."""
+    """In-process instrument and matching path, including an optional native engine."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, matching: MatchingBackendSpec = MatchingBackendSpec()) -> None:
         self.workers = 1
+        self.matching = matching
+        self._session_day: int | None = None
+        self._session_roster: frozenset[int] = frozenset()
         self._closed = False
+
+    def _initialize_native_session(self, *, markets: list[Security], day: int, tick: int) -> None:
+        if self.matching.name != "rust":
+            return
+        tradable = [market for market in markets if market.is_tradable]
+        roster = frozenset(market.asset_id for market in tradable)
+        if self._session_day == day:
+            if roster != self._session_roster:
+                raise RuntimeError("Native matching roster changed inside a session")
+            return
+        if not tradable:
+            return
+        if tick != 0 or any(any(market.order_book.resting_orders()) for market in tradable):
+            raise RuntimeError("Native matching requires fresh session books")
+        backend = self.matching.create()
+        # Build every book before installing any, at the same barrier as
+        # process-worker book initialization. Child IDs and audit stay local.
+        books = [
+            backend.create_book(
+                asset_id=market.asset_id, child_ids=market.child_ids, audit=market._audit
+            )
+            for market in tradable
+        ]
+        for market, book in zip(tradable, books, strict=True):
+            market._session_matching_backend = backend
+            market.order_book = book
+        self._session_day = day
+        self._session_roster = roster
 
     @property
     def worker_pids(self) -> tuple[int, ...]:
@@ -64,6 +98,7 @@ class SerialMarketExecutionBackend:
         if self._closed:
             raise RuntimeError("Market executor is closed")
         try:
+            self._initialize_native_session(markets=markets, day=day, tick=tick)
             for market in markets:
                 market.prepare_tick(current_time=tick)
         except BaseException:
@@ -121,13 +156,16 @@ class MarketExecutionBackendFactory:
         return workers
 
     @staticmethod
-    def create(*, tradable_count: int) -> MarketExecutionBackend:
+    def create(
+        *, tradable_count: int, matching: MatchingBackendSpec | None = None
+    ) -> MarketExecutionBackend:
         if type(tradable_count) is not int or tradable_count < 0:
             raise ValueError("Tradable market count must be a nonnegative integer")
         backend = os.environ.get(MarketExecutionBackendFactory.BACKEND_ENV, "auto").strip().lower()
         if backend not in ("auto", "serial", "process"):
             raise ValueError("DAEDALUS_MARKET_BACKEND must be auto, serial or process")
         workers = min(MarketExecutionBackendFactory.configured_workers(), max(1, tradable_count))
+        matching = matching if matching is not None else MatchingBackendSpec.configured()
         if backend == "serial" or (backend == "auto" and workers == 1):
-            return SerialMarketExecutionBackend()
-        return ProcessMarketExecutionBackend(workers=workers)
+            return SerialMarketExecutionBackend(matching=matching)
+        return ProcessMarketExecutionBackend(workers=workers, matching=matching)

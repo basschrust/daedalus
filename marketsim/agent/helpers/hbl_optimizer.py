@@ -13,7 +13,7 @@ from scipy.optimize import minimize
 
 from marketsim.agent.helpers.hbl_belief import HistoricalBelief
 from marketsim.market.fourheap.constants import BUY, SELL
-from marketsim.market.market_data.order_flow_view import OrderFlowView
+from marketsim.market.market_data.order_flow_view import HBLBeliefView, OrderFlowView
 from marketsim.market.price import Price
 
 
@@ -35,30 +35,30 @@ class HBLPriceOptimizer:
         self,
         *,
         side: int,
-        flow: OrderFlowView,
+        flow: OrderFlowView | HBLBeliefView,
         estimate: Price,
         private_value: float,
         best_buy: float,
         best_ask: float,
         grace_period: float,
+        belief: HistoricalBelief | None = None,
     ) -> tuple[Price | float, float] | None:
-        buy_orders_memory = sorted(
-            (order for order in flow.orders if order.order_type == BUY),
-            key=lambda order: order.price,
-        )
-        sell_orders_memory = sorted(
-            (order for order in flow.orders if order.order_type == SELL),
-            key=lambda order: order.price,
-        )
-        if (
-            not buy_orders_memory
-            or not sell_orders_memory
-            or not (
-                math.isfinite(best_buy) and math.isfinite(best_ask) and 0 < best_buy <= best_ask
-            )
-        ):
+        if not (math.isfinite(best_buy) and math.isfinite(best_ask) and 0 < best_buy <= best_ask):
             return None
-        belief = HistoricalBelief(flow, grace_period=grace_period)
+        # The managed path supplies a prevalidated, shared two-sided index.
+        # Standalone/manual observations retain the original one-sided path.
+        if isinstance(flow, HBLBeliefView):
+            if belief is not None:
+                raise ValueError("HBL optimization cannot override published evidence")
+            belief = flow.belief
+            if belief is None:
+                return None
+        elif belief is None:
+            if not flow.has_both_sides:
+                return None
+            belief = HistoricalBelief(
+                flow, grace_period=grace_period, side=BUY if side == BUY else SELL
+            )
         private_value = float(private_value)
         valuation = float(estimate) + private_value
         if not math.isfinite(valuation):
@@ -75,7 +75,7 @@ class HBLPriceOptimizer:
                 return None
 
             def objective(value):
-                price = float(np.asarray(value).item())
+                price = float(value.item()) if isinstance(value, np.ndarray) else float(value)
                 for lower, upper, left, right in segments:
                     if lower <= price <= upper:
                         # Preserve the old interpolation epsilon at the upper knot.
@@ -108,9 +108,10 @@ class HBLPriceOptimizer:
             best_buy_belief = belief.probability(best_buy, BUY)
             best_ask_belief = 1
 
-            buy_high = float(buy_orders_memory[-1].price)
+            _, highest = belief.order_price_bounds(BUY)
+            buy_high = float(highest)
             buy_high_belief = belief.probability(buy_high, BUY)
-            buy_low, buy_low_belief = belief.worst_order(buy_orders_memory, BUY)
+            buy_low, buy_low_belief = belief.worst_order(BUY)
 
             if buy_high >= best_ask:
                 buy_high = best_ask
@@ -200,9 +201,10 @@ class HBLPriceOptimizer:
         else:
             best_buy_belief = 1
             best_ask_belief = belief.probability(Price(best_ask), SELL)
-            sell_high, sell_high_belief = belief.worst_order(sell_orders_memory[::-1], SELL)
+            sell_high, sell_high_belief = belief.worst_order(SELL)
             sell_high = float(sell_high)
-            sell_low = float(sell_orders_memory[0].price)
+            lowest, _ = belief.order_price_bounds(SELL)
+            sell_low = float(lowest)
             sell_low_belief = belief.probability(sell_low, SELL)
 
             if best_buy > sell_low:

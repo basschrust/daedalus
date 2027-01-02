@@ -15,6 +15,8 @@ from marketsim.market.fourheap.event_queue import EventQueue
 from marketsim.market.gateway.router import MarketMessageRouter
 from marketsim.market.instruments.security import Security
 from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
+from marketsim.market.market_data.observation_service import ObservationService
+from marketsim.market.market_data.participant_publisher import ParticipantViewPublisher
 from marketsim.market.price import Price
 from marketsim.simulator.decision_backend import (
     AgentDecisionBackendFactory,
@@ -197,8 +199,11 @@ def test_phase_profiling_preserves_real_matching_and_records_phase_totals(
     for phase in ("preparation", "decision", "seal", "execution", "settlement", "valuation"):
         assert rows[phase]["calls"] == 2
     assert rows["tick.total"]["calls"] == 2
-    # Two participant captures per tick plus one coordinator-only order batch.
-    assert rows["decision.observations.participant"]["calls"] == 6
+    # Two participant captures per tick, one order batch each tick and a
+    # completed-report batch only after a prior tick has settled.
+    assert rows["decision.observations.participant"]["calls"] == 7
+    assert rows["decision.observations.participant.completed_reports"]["calls"] == 5
+    assert rows["decision.observations.participant.completed_reports.batch"]["calls"] == 1
     assert rows["decision.observations.participant.orders_and_pending"]["calls"] == 2
     assert rows["decision.observations.participant.open_orders"]["calls"] == 2
     assert rows["decision.observations.participant.pending_commands"]["calls"] == 2
@@ -211,6 +216,33 @@ def test_phase_profiling_preserves_real_matching_and_records_phase_totals(
     assert rows["eod.contract_settlement.variation_margin"]["calls"] == 1
     assert rows["eod.portfolio_valuation"]["calls"] == 1
     assert "cpu_inclusive_seconds" in rows["decision"]
+
+
+def test_batched_reports_preserve_matching_and_final_checkpoint_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DAEDALUS_AGENT_WORKERS", "1")
+    monkeypatch.setenv("DAEDALUS_MARKET_WORKERS", "1")
+
+    def legacy_final_reports(self, markets, *, agent_ids):
+        return {
+            agent_id: ParticipantViewPublisher.completed_reports(
+                markets,
+                agent_id=agent_id,
+                day=self.day,
+                tick=self.tick,
+                cache=self._completed_reports,
+            )
+            for agent_id in agent_ids
+        }
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ObservationService, "prepare_completed_reports", lambda self, markets: None)
+        patch.setattr(ObservationService, "final_reports", legacy_final_reports)
+        legacy, _ = scenario(tmp_path / "legacy", enabled=False)
+    batched, _ = scenario(tmp_path / "batched", enabled=False)
+    # Includes the serialized final report map, as carried across sessions.
+    assert batched == legacy
 
 
 @pytest.mark.parametrize("workers", [2, 4])

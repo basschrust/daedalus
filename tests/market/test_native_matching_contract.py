@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-from dataclasses import fields, is_dataclass
 from decimal import Context, Decimal, localcontext
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from marketsim.analysis.matching_transcript import MatchingTranscript
 from marketsim.market.execution.audit import ExchangeAudit
 from marketsim.market.execution.matching import MarketBatch, MatchingBackend, PythonMatchingBackend
 from marketsim.market.fourheap.exchange_events import CancelAllOrders, CancelOrder, ModifyOrder
@@ -38,26 +38,9 @@ class MatchingContractVector:
             "decimal_rounding": Context(prec=cls.DECIMAL_PRECISION).rounding,
         }
 
-    @classmethod
-    def value(cls, item: Any) -> Any:
-        # Keep decimal precision, numeric types, and command variants. Never
-        # compare Order objects (their equality intentionally checks only IDs).
-        if isinstance(item, Decimal):
-            return {"decimal": str(item)}
-        if isinstance(item, float):
-            return {"float_hex": item.hex()}
-        if is_dataclass(item):
-            return {
-                "type": type(item).__name__,
-                **{field.name: cls.value(getattr(item, field.name)) for field in fields(item)},
-            }
-        if isinstance(item, dict):
-            return {str(key): cls.value(value) for key, value in item.items()}
-        if isinstance(item, (list, tuple)):
-            return [cls.value(value) for value in item]
-        if item is None or type(item) in (str, int, bool):
-            return item
-        raise TypeError(f"Unspecified contract value: {type(item)}")
+    @staticmethod
+    def value(item: Any) -> Any:
+        return MatchingTranscript.value(item)
 
     @classmethod
     def run(cls, *, mode: str, backend: MatchingBackend) -> list[dict]:

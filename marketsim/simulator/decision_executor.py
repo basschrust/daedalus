@@ -28,6 +28,7 @@ from marketsim.simulator.decision_private_transport import (
 from marketsim.simulator.decision_public_transport import PublicObservationTransport
 from marketsim.simulator.decision_replica import DecisionReplica
 from marketsim.simulator.decision_request_codec import DecisionRequestCodec
+from marketsim.simulator.decision_shared_inputs import SharedDecisionInputs, SharedInputReferences
 from marketsim.simulator.decision_workload import (
     DecisionWorkloadPlanner,
     DecisionWorkloadSchedule,
@@ -55,6 +56,7 @@ class DecisionTask:
     gateway: MarketGateway
     feedback: dict[str, Any]
     current_time: int
+    shared_inputs: SharedInputReferences | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,11 +174,11 @@ class DecisionWorker:
                             with shared_reader.read(
                                 frame=request.public, day=request.day, tick=request.tick
                             ) as public:
-                                decoded = public_transport.decode(
+                                decoded, shared_inputs = public_transport.decode_with_shared(
                                     payload=public, day=request.day, tick=request.tick
                                 )
                         elif isinstance(request.public, bytes):
-                            decoded = public_transport.decode(
+                            decoded, shared_inputs = public_transport.decode_with_shared(
                                 payload=request.public, day=request.day, tick=request.tick
                             )
                         else:
@@ -197,6 +199,12 @@ class DecisionWorker:
                             with timings.measure("decision.worker_decode_private"):
                                 participant = private_transports[identity].decode(
                                     frame=task.participant, day=request.day, tick=request.tick
+                                )
+                                participant = SharedDecisionInputs.restore(
+                                    view=participant,
+                                    references=task.shared_inputs,
+                                    entries=shared_inputs,
+                                    gateway=task.gateway,
                                 )
                             with (
                                 TickContext.worker_decision(
@@ -411,9 +419,23 @@ class ProcessDecisionBackend:
                 else:
                     initializations = {}
                 with timings.measure("decision.worker_send"):
+                    # Build once in canonical participant order, before shard
+                    # dispatch. The public frame carries values; tasks carry
+                    # owner-scoped references. Private delta caches stay small.
+                    with timings.measure("decision.worker_send.shared_inputs"):
+                        catalog = SharedDecisionInputs(day=day, tick=tick)
+                        inputs = {
+                            identity: catalog.split(
+                                view=decision.participant, gateway=decision.gateway
+                            )
+                            for identity, decision in by_id.items()
+                        }
                     with timings.measure("decision.worker_send.public_encode"):
                         encoded_public = self._public_transport.encode(
-                            public=dict(decisions[0].market_views), day=day, tick=tick
+                            public=dict(decisions[0].market_views),
+                            day=day,
+                            tick=tick,
+                            shared_inputs=catalog.entries,
                         )
                     public: bytes | SharedPublicFrame = encoded_public
                     public_size = len(encoded_public)
@@ -431,11 +453,12 @@ class ProcessDecisionBackend:
                             tasks = tuple(
                                 DecisionTask(
                                     self._private_transports[identity].encode(
-                                        view=by_id[identity].participant, day=day, tick=tick
+                                        view=inputs[identity][0], day=day, tick=tick
                                     ),
                                     by_id[identity].gateway,
                                     DecisionReplica.capture_feedback(actor=by_id[identity].agent),
                                     getattr(by_id[identity].agent, "current_time", 0),
+                                    shared_inputs=inputs[identity][1],
                                 )
                                 for identity in shard
                             )

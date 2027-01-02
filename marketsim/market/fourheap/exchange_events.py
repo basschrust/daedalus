@@ -170,7 +170,9 @@ class CommandResult:
 class CommandBook(Protocol):
     """The book operations needed by cancellation and replacement."""
 
-    def resting_orders(self, *, side: int | None = None) -> Iterable[Order]: ...
+    def resting_orders_for_owner(
+        self, *, agent_id: int, root_order_ids: tuple[int, ...] | None = None
+    ) -> Iterable[Order]: ...
 
     def remove(self, order_id: int, *, reason: str, tick: int | None = None) -> None: ...
 
@@ -195,15 +197,15 @@ class ExchangeCommandExecutor:
         if command.agent_id not in registered_ids:
             return CommandResult(command, "REJECTED", "UNKNOWN_AGENT"), None
 
-        live = [order for order in book.resting_orders() if order.agent_id == command.agent_id]
         if isinstance(command, CancelAllOrders):
-            roots = None if command.root_order_ids is None else set(command.root_order_ids)
+            live = book.resting_orders_for_owner(
+                agent_id=command.agent_id, root_order_ids=command.root_order_ids
+            )
             selected = sorted(
                 (
                     order
                     for order in live
-                    if (roots is None or order.root_order_id in roots)
-                    and (
+                    if (
                         command.resting_before_tick is None
                         or order.time < command.resting_before_tick
                     )
@@ -224,7 +226,11 @@ class ExchangeCommandExecutor:
             return result, None
 
         # A partial fill creates a child ID. Resolve via the stable root ID.
-        matches = [order for order in live if order.root_order_id == command.root_order_id]
+        matches = tuple(
+            book.resting_orders_for_owner(
+                agent_id=command.agent_id, root_order_ids=(command.root_order_id,)
+            )
+        )
         if not matches:
             # Includes already executed, cancelled, expired, unknown and not-yet-
             # arrived roots, and attempts to cancel another agent's orders. No

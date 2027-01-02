@@ -38,6 +38,7 @@ class ParticipantViewPublisher:
         tick: int,
         previous_session_reports: ParticipantReports | None = None,
         report_cache: CompletedReportCache | None = None,
+        report_batch: ParticipantReportBatch | None = None,
         order_cache: ParticipantOrderViewCache | None = None,
         order_batch: ParticipantOrderBatch | None = None,
         timings: PhaseTimings | None = None,
@@ -111,9 +112,13 @@ class ParticipantViewPublisher:
                         )
         with timings.measure("decision.observations.participant.completed_reports"):
             if tick == 0:
+                if report_batch is not None:
+                    raise RuntimeError("The opening decision uses carried session reports")
                 reports = previous_session_reports
                 if reports is not None and (reports.agent_id, reports.day) != (agent_id, day - 1):
                     raise RuntimeError("Carried reports belong to another participant or session")
+            elif report_batch is not None:
+                reports = report_batch.for_owner(agent_id=agent_id, day=day, tick=tick - 1)
             else:
                 reports = cls.completed_reports(
                     markets, agent_id=agent_id, day=day, tick=tick - 1, cache=report_cache
@@ -404,6 +409,88 @@ class ParticipantViewPublisher:
             )
             for owner in arrivals.keys() | executions.keys() | acknowledgements.keys()
         }
+
+
+class ParticipantReportBatch:
+    """Coordinator-local, completed-tick reports indexed by owner.
+
+    Reuse the existing market audit-tail publisher. Assemble partitions in
+    ascending asset order, retaining the exact within-market row order. The
+    batch itself is never sent to a strategy, worker or checkpoint.
+    """
+
+    def __init__(self, *, day: int, tick: int, reports: dict[int, ParticipantReports]) -> None:
+        self.day = day
+        self.tick = tick
+        self._reports = reports
+
+    @staticmethod
+    def _require_clock(*, day: int, tick: int) -> TickContext:
+        context = TickContext.require(TickPhase.DECISION, TickPhase.VALUATION)
+        if (
+            context is None
+            or context.day != day
+            or context.asset_id is not None
+            or tick < 0
+            or tick != context.tick - (1 if context.phase is TickPhase.DECISION else 0)
+        ):
+            raise RuntimeError("Private report batch requires the completed report clock")
+        return context
+
+    @classmethod
+    def publish(cls, markets, *, day: int, tick: int) -> ParticipantReportBatch:
+        context = cls._require_clock(day=day, tick=tick)
+        if context.agent_id is not None:
+            raise RuntimeError("Private report batching requires the coordinator")
+        # Scan every eligible market once, not once for every participant.
+        # Check membership just as in the direct, owner-scoped publisher;
+        # historical audit rows can belong to a no-longer-registered owner.
+        groups: dict[int, list[ParticipantReports]] = defaultdict(list)
+        for market in sorted(markets.values(), key=lambda market: market.asset_id):
+            if (
+                market.status != "active"
+                or not market.is_tradable
+                or market.current_day != day
+                or not market.agents
+            ):
+                continue
+            for owner, reports in ParticipantViewPublisher._market_reports(
+                market, day=day, tick=tick
+            ).items():
+                if owner in market.agents:
+                    groups[owner].append(reports)
+
+        # A one-market partition is already an immutable ParticipantReports.
+        # Multi-market owners get the same concatenation as the direct path.
+        result = {
+            owner: parts[0]
+            if len(parts) == 1
+            else ParticipantReports(
+                owner,
+                day,
+                tick,
+                tuple(chain.from_iterable(part.arrivals for part in parts)),
+                tuple(chain.from_iterable(part.executions for part in parts)),
+                tuple(chain.from_iterable(part.acknowledgements for part in parts)),
+            )
+            for owner, parts in groups.items()
+        }
+        return cls(day=day, tick=tick, reports=result)
+
+    def for_owner(self, *, agent_id: int, day: int, tick: int) -> ParticipantReports:
+        context = self._require_clock(day=day, tick=tick)
+        if (day, tick) != (self.day, self.tick):
+            raise RuntimeError("Private report batch belongs to another completed tick")
+        if context.phase is TickPhase.DECISION:
+            TickContext.require_owner(agent_id)
+        elif context.agent_id is not None:
+            raise RuntimeError("Final report collection requires the coordinator")
+        # Empty reports (rather than None) are part of the existing contract
+        # for every completed tick, including participants with no activity.
+        reports = self._reports.get(agent_id)
+        if reports is not None:
+            return reports
+        return ParticipantReports(agent_id, day, tick, (), (), ())
 
 
 class ParticipantOrderBatch:

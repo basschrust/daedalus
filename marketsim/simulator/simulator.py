@@ -33,6 +33,7 @@ from marketsim.database.connectors.duckdb_storage import Repository as DuckDBRep
 from marketsim.database.market_fingerprint import market_outcome_fingerprints
 from marketsim.database.repositories.factory import create_repository
 from marketsim.loggers.basic import SubjectLogger, terminal
+from marketsim.market.execution.backend_spec import MatchingBackendSpec
 from marketsim.market.fx_rate_provider import FXRateProvider
 from marketsim.market.gateway.prepared_decision import PreparedDecision
 from marketsim.market.gateway.router import MarketMessageRouter
@@ -50,6 +51,7 @@ from marketsim.market.market_data.lifecycle_view import (
 from marketsim.market.market_data.observation_service import ObservationService
 from marketsim.market.market_data.participant_publisher import ParticipantOrderViewCache
 from marketsim.market.market_data.price_publication import MarketPricePublisher
+from marketsim.market.market_data.shared_observations import HBLBeliefCache
 from marketsim.market.market_data.strategy_inputs_publisher import StrategyInputsPublisher
 from marketsim.market.price import Price
 from marketsim.market.volume_regime import VolumeRegime
@@ -110,6 +112,9 @@ class Simulator:
         self.logger = logger.bind()
         self.logger.info("Initializing simulation with parameters in market_structure.yaml ...")
         self.output_dir = output_dir
+        self._matching_backend_spec = MatchingBackendSpec.configured()
+        # Diagnostic provenance for completed sessions, not a deployment lock.
+        self._matching_backend_history: list[str] = []
         # self.repository = Repository(output_dir=self.output_dir)
         database = database or {"driver": "duckdb"}
         driver = database.get("driver", "duckdb")
@@ -906,7 +911,18 @@ class Simulator:
             # instrument lifecycle still runs under the same phase contract.
             return SerialMarketExecutionBackend()
         if executor is None:
-            executor = MarketExecutionBackendFactory.create(tradable_count=len(markets))
+            matching = getattr(self, "_matching_backend_spec", None)
+            if matching is None:
+                # Restored EoD state chooses its deployment settings anew.
+                matching = self._matching_backend_spec = MatchingBackendSpec.configured()
+            executor = MarketExecutionBackendFactory.create(
+                tradable_count=len(markets), matching=matching
+            )
+            terminal.write(
+                f"Matching engine selected: {matching.name} | "
+                f"market execution: {type(executor).__name__} | workers: {executor.workers}\n"
+            )
+            terminal.flush()
             self._market_execution_executor = executor
         return executor
 
@@ -928,6 +944,7 @@ class Simulator:
         timings = observations.timings
         try:
             observations.prepare_private_orders(self.markets)
+            observations.prepare_completed_reports(self.markets)
             for agent_id, agent in self.agents.items():
                 with controller.actor(agent_id), logical_tick(day=self.day, tick=tick):
                     decision = MarketMessageRouter.prepare_decision(
@@ -1002,12 +1019,16 @@ class Simulator:
                 order_cache = self._participant_order_view_cache = ParticipantOrderViewCache(
                     day=self.day
                 )
+            hbl_cache = getattr(self, "_hbl_belief_cache", None)
+            if hbl_cache is None or hbl_cache.day != self.day:
+                hbl_cache = self._hbl_belief_cache = HBLBeliefCache(day=self.day)
             observations = ObservationService(
                 day=self.day,
                 tick=tick,
                 timings=timings,
                 pool_positions=self._pool_positions(),
                 order_cache=order_cache,
+                hbl_cache=hbl_cache,
             )
             active_markets = [
                 market for market in self.markets.values() if market.status == "active"
@@ -1168,12 +1189,9 @@ class Simulator:
                 # reset. Immutable records are checkpoint-safe; no live objects.
                 if self.agents and tick == self.sim_time - 1:
                     with timings.measure("valuation.final_reports"):
-                        self._gateway_final_reports = {
-                            agent_id: observations.completed_reports(
-                                self.markets, agent_id=agent_id
-                            )
-                            for agent_id in self.agents
-                        }
+                        self._gateway_final_reports = observations.final_reports(
+                            self.markets, agent_ids=self.agents
+                        )
             if not controller.completed:
                 raise RuntimeError("Trading tick did not complete every phase")
             self.current_time += 1
@@ -1326,11 +1344,17 @@ class Simulator:
                     timings.measure("sod.session_initialization"),
                     controller.phase(SessionPhase.SESSION_INITIALIZATION),
                 ):
+                    # A restored checkpoint has no selected runtime engine.
+                    # Freeze the new selection before any instrument/agent SoD.
+                    # Periodic checkpoints retain the live selection instead.
+                    if getattr(self, "_matching_backend_spec", None) is None:
+                        self._matching_backend_spec = MatchingBackendSpec.configured()
                     self.logger.info(f"\nStarting Start-of-Day procedure day: {day} ...")
                     self.day = day
                     self.current_time = 0
                     self._market_views = {}
                     self._participant_order_view_cache = None
+                    self._hbl_belief_cache = None
                     market_order = SessionMarketOrder.ordered(self.markets)
                     self._market_publication_order = market_order
 
@@ -1420,6 +1444,7 @@ class Simulator:
                     self.logger.info(f"\nStarting End-of-Day procedure day: {day} ...")
                     self._market_views = {}
                     self._participant_order_view_cache = None
+                    self._hbl_belief_cache = None
                     market_order = SessionMarketOrder.ordered(self.markets)
                     for market in self.markets.values():
                         market.close_session()
@@ -1576,6 +1601,13 @@ class Simulator:
         except BaseException:
             self._close_workers()
             raise
+        history = getattr(self, "_matching_backend_history", None)
+        if history is not None:
+            # Append only after the complete successful EoD, including risk.
+            # Even a session without tradable venues records its selection.
+            if len(history) != day:
+                raise RuntimeError("Matching-engine history disagrees with EoD clock")
+            history.append(self._matching_backend_spec.name)
 
     def calculate_eod_risk(self, *, day: int) -> None:
         """Risk uses completed, persisted portfolio and market state."""

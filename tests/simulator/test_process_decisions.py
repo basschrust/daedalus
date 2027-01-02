@@ -11,6 +11,7 @@ import cloudpickle
 import pandas as pd
 import pytest
 
+from marketsim.market.execution.matching import PythonMatchingBackend
 from marketsim.market.market_data.lifecycle_view import RegisteredParticipant
 from marketsim.simulator.checkpoint import _serialize_state, load_checkpoint, save_checkpoint
 from marketsim.simulator.decision_backend import SerialDecisionBackend
@@ -549,7 +550,7 @@ def test_native_component_profile_preserves_economics_and_worker_scopes(
     assert (rows.self_cpu_seconds >= 0).all()
     assert (
         rows.loc[rows.scope == "market_worker.match", "function"]
-        .str.contains("PythonMatchingBackend.match", regex=False)
+        .eq(PythonMatchingBackend.match.__qualname__)
         .any()
     )
     assert (

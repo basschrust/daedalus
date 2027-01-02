@@ -818,36 +818,46 @@ class Repository:
             orders_df = orders_df.assign(
                 seq_num=pd.Series(pd.NA, index=orders_df.index, dtype="Int64")
             )
+        # Price is a Decimal subclass. DuckDB samples Pandas object columns
+        # and may infer a DECIMAL too narrow for a later order in a large batch.
+        # Both ledger destinations are already DOUBLE; set that input type
+        # explicitly, preserving nullable VWAPs and all integer identifiers.
+        orders_df = orders_df.assign(
+            price=pd.array(orders_df["price"], dtype="Float64"),
+            executed_price=pd.array(orders_df["executed_price"], dtype="Float64"),
+        )
         self.connection.register("orders_df", orders_df)
-        self.connection.execute("""
-            INSERT INTO market_orders (
-                day, price, order_type, quantity, agent_id, time, order_id,
-                asset_id, executed_price, executed_mode, parent_id,
-                root_order_id, seq_num, matched_with, valid_until, status,
-                cancel_reason, cancel_time, executed_quantity
-            )
-            SELECT  day,
-                    price,
-                    order_type,
-                    quantity,
-                    agent_id,
-                    time,
-                    order_id,
-                    asset_id,
-                    executed_price,
-                    executed_mode,
-                    parent_id,
-                    root_order_id,
-                    seq_num,
-                    matched_with,
-                    valid_until,
-                    status,
-                    cancel_reason,
-                    cancel_time,
-                    executed_quantity
-            FROM orders_df
-        """)
-        self.connection.unregister("orders_df")
+        try:
+            self.connection.execute("""
+                INSERT INTO market_orders (
+                    day, price, order_type, quantity, agent_id, time, order_id,
+                    asset_id, executed_price, executed_mode, parent_id,
+                    root_order_id, seq_num, matched_with, valid_until, status,
+                    cancel_reason, cancel_time, executed_quantity
+                )
+                SELECT  day,
+                        price,
+                        order_type,
+                        quantity,
+                        agent_id,
+                        time,
+                        order_id,
+                        asset_id,
+                        executed_price,
+                        executed_mode,
+                        parent_id,
+                        root_order_id,
+                        seq_num,
+                        matched_with,
+                        valid_until,
+                        status,
+                        cancel_reason,
+                        cancel_time,
+                        executed_quantity
+                FROM orders_df
+            """)
+        finally:
+            self.connection.unregister("orders_df")
 
     def save_order_flow_checks(self, checks: dict[str, list[dict]]) -> None:
         """Insert typed facts without registering frames on a busy DuckDB connection."""
