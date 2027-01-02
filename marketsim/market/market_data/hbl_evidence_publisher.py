@@ -39,12 +39,19 @@ class HBLEvidencePublisher:
         for flow in flows:
             market = market_views[flow.asset_id]
             bid, ask = market.best_bid, market.best_ask
-            if bid is None or ask is None:
-                continue
-            bid, ask = float(bid), float(ask)
-            if not (math.isfinite(bid) and math.isfinite(ask) and 0 < bid <= ask):
-                continue
-            evidence = shared.hbl_evidence(flow, lookback=lookback, grace_period=grace_period)
-            if evidence is not None:
-                result.append(evidence)
+            book_eligible = False
+            if bid is not None and ask is not None:
+                bid, ask = float(bid), float(ask)
+                book_eligible = math.isfinite(bid) and math.isfinite(ask) and 0 < bid <= ask
+            # Always publish the metadata in subscription order, even when
+            # the optimizer must fall back. The actor still chooses its side
+            # and computes the same private quotation in deficient markets.
+            result.append(
+                shared.hbl_evidence(
+                    flow,
+                    lookback=lookback,
+                    grace_period=grace_period,
+                    book_eligible=book_eligible,
+                )
+            )
         return tuple(result)

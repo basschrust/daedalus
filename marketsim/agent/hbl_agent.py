@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from marketsim.agent.agent import Agent
-from marketsim.agent.helpers.hbl_belief import HistoricalBelief
 from marketsim.agent.helpers.hbl_optimizer import HBLPriceOptimizer
 from marketsim.agent.helpers.rng import choice, random_value
 from marketsim.market.fourheap.constants import BUY, SELL
@@ -21,7 +20,7 @@ from marketsim.market.market_data.observation_requirements import (
     ObservationRequest,
 )
 from marketsim.market.market_data.order_flow_publisher import OrderFlowPublisher
-from marketsim.market.market_data.order_flow_view import OrderFlowView
+from marketsim.market.market_data.order_flow_view import HBLBeliefView, OrderFlowView
 from marketsim.market.market_data.participant_view import ParticipantView
 from marketsim.market.price import Price
 from marketsim.market.private_values.private_values import PrivateValues
@@ -52,7 +51,6 @@ class HBLAgent(Agent):
 
     def information_requirements(self) -> tuple[ObservationRequest, ...]:
         return (
-            ObservationRequest(ObservationChannel.ORDER_FLOW, lookback=self.L),
             ObservationRequest(
                 ObservationChannel.HBL_EVIDENCE,
                 lookback=self.L,
@@ -127,12 +125,11 @@ class HBLAgent(Agent):
         self,
         *,
         side: int,
-        flow: OrderFlowView,
+        flow: OrderFlowView | HBLBeliefView,
         estimate: Decimal,
         position: int,
         best_bid: Decimal | float,
         best_ask: Decimal | float,
-        belief: HistoricalBelief | None = None,
     ) -> tuple[Price | float, float] | None:
         optimizer = HBLPriceOptimizer(
             buy_upper_mid_shade=self.buy_upper_mid_shade,
@@ -148,7 +145,6 @@ class HBLAgent(Agent):
             best_buy=float(best_bid),
             best_ask=float(best_ask),
             grace_period=self.grace_period,
-            belief=belief,
         )
 
     def determine_optimal_price(
@@ -228,24 +224,24 @@ class HBLAgent(Agent):
         ) or gateway.agent_id != self.agent_id:
             raise RuntimeError("HBL observations disagree with the decision identity")
         positions = {p.asset_id: p.quantity for p in participant_view.positions}
-        evidence_by_asset = {item.asset_id: item for item in participant_view.hbl_evidence}
-        if len(evidence_by_asset) != len(participant_view.hbl_evidence) or not set(
-            evidence_by_asset
-        ).issubset(flow.asset_id for flow in participant_view.order_flow):
-            raise ValueError("Unexpected shared HBL evidence")
-        for flow in participant_view.order_flow:
+        # Managed HBL needs only the public evidence, not the historical order
+        # records used to construct it. Its sequence still follows the
+        # original configured market subscription order.
+        evidence = participant_view.hbl_evidence
+        if participant_view.order_flow and not evidence:
+            raise ValueError("Managed HBL requires shared evidence")
+        if len({item.asset_id for item in evidence}) != len(evidence):
+            raise ValueError("Duplicate shared HBL evidence")
+        for flow in evidence:
             asset_id = flow.asset_id
             market = market_views[asset_id]
             if asset_id not in gateway.asset_ids or not market.is_tradable:
                 raise RuntimeError("Unauthorized HBL observation")
-            if (flow.day, flow.tick) != (gateway.day, gateway.tick) or (
-                market.day,
-                market.tick,
-            ) != (gateway.day, gateway.tick):
+            if (market.day, market.tick) != (gateway.day, gateway.tick):
                 raise RuntimeError("Stale HBL observation")
-            evidence = evidence_by_asset.get(asset_id)
-            if evidence is not None:
-                evidence.require_flow(flow, lookback=self.L, grace_period=self.grace_period)
+            flow.require_policy(
+                day=gateway.day, tick=gateway.tick, lookback=self.L, grace_period=self.grace_period
+            )
             side = choice(self, [BUY, SELL], purpose="order_side", asset_id=asset_id)
             position = positions.get(asset_id, 0)
             optimum = None
@@ -261,7 +257,6 @@ class HBLAgent(Agent):
                     position=position,
                     best_bid=market.best_bid,
                     best_ask=market.best_ask,
-                    belief=evidence.belief if evidence is not None else None,
                 )
             quote = self._quote(
                 side=side,

@@ -38,6 +38,7 @@ OBSERVATION_FORBIDDEN = (
         ("marketsim.market.order_side", OBSERVATION_FORBIDDEN),
         ("marketsim.market.market_data.order_flow_view", OBSERVATION_FORBIDDEN),
         ("marketsim.market.market_data.participant_view", OBSERVATION_FORBIDDEN),
+        ("marketsim.simulator.decision_shared_inputs", OBSERVATION_FORBIDDEN),
         (
             "marketsim.simulator.shared_public_frame",
             ("numpy", *HEAVY_LIBRARIES, *COORDINATOR_MODULES),

@@ -82,6 +82,8 @@ class HBLBeliefView:
     """Immutable public evidence, identified by its exact window and policy.
 
     No positions, private values, chosen sides or order decisions are stored.
+    A missing belief is an explicit fallback observation (unusable book or
+    insufficient two-sided history), not a missing market subscription.
     Raw order flow remains independently available to subscribed strategies.
     """
 
@@ -92,7 +94,24 @@ class HBLBeliefView:
     execution_count: int
     lookback: int
     grace_period: float
-    belief: HistoricalBelief
+    belief: HistoricalBelief | None
+
+    def require_policy(self, *, day: int, tick: int, lookback: int, grace_period: float) -> None:
+        if (
+            (self.day, self.tick, self.lookback, self.grace_period)
+            != (day, tick, lookback, grace_period)
+            or not 0 <= self.start_tick <= tick
+            or self.execution_count < 0
+            or (
+                self.belief is not None
+                and (
+                    self.execution_count < lookback
+                    or self.belief.buy is None
+                    or self.belief.sell is None
+                )
+            )
+        ):
+            raise ValueError("Shared HBL evidence disagrees with observation or policy")
 
     def require_flow(self, flow: OrderFlowView, *, lookback: int, grace_period: float) -> None:
         if (

@@ -55,11 +55,21 @@ def test_shared_evidence_is_scoped_to_exact_window_policy_and_tick(monkeypatch):
     assert cache.hbl_evidence(replace(flow, asset_id=8), lookback=10, grace_period=2.5) is not first
     assert builder.call_count == 4
     # No calculation for insufficient history, including repeated subscriptions.
-    assert cache.hbl_evidence(flow, lookback=100, grace_period=2.5) is None
-    assert cache.hbl_evidence(flow, lookback=100, grace_period=2.5) is None
+    insufficient = cache.hbl_evidence(flow, lookback=100, grace_period=2.5)
+    assert insufficient.belief is None
+    assert cache.hbl_evidence(flow, lookback=100, grace_period=2.5) is insufficient
+    unusable = cache.hbl_evidence(flow, lookback=10, grace_period=1.5, book_eligible=False)
+    assert unusable.belief is None
+    assert cache.hbl_evidence(flow, lookback=10, grace_period=1.5, book_eligible=False) is unusable
+    one_side = replace(
+        flow, asset_id=9, orders=tuple(o for o in flow.orders if o.order_type == BUY)
+    )
+    assert cache.hbl_evidence(one_side, lookback=10, grace_period=2.5).belief is None
     assert builder.call_count == 4
     with pytest.raises(RuntimeError, match="Conflicting"):
         cache.hbl_evidence(replace(flow), lookback=10, grace_period=2.5)
+    with pytest.raises(RuntimeError, match="Conflicting"):
+        cache.hbl_evidence(flow, lookback=10, grace_period=2.5, book_eligible=False)
     for later_flow in (replace(flow, tick=flow.tick + 1), replace(flow, day=flow.day + 1)):
         with pytest.raises(RuntimeError, match="another decision tick"):
             cache.hbl_evidence(later_flow, lookback=10, grace_period=2.5)
@@ -68,6 +78,8 @@ def test_shared_evidence_is_scoped_to_exact_window_policy_and_tick(monkeypatch):
     for kwargs in ({"lookback": 11, "grace_period": 2.5}, {"lookback": 10, "grace_period": 7.5}):
         with pytest.raises(ValueError, match="disagrees"):
             first.require_flow(flow, **kwargs)
+        with pytest.raises(ValueError, match="disagrees"):
+            first.require_policy(day=flow.day, tick=flow.tick, **kwargs)
     for changed in (
         replace(flow, tick=21),
         replace(flow, day=1),
@@ -149,17 +161,20 @@ def test_shared_optimizer_matches_local_exactly_for_private_valuations(side, mon
                     best_ask=ask,
                     grace_period=grace,
                 )
-                cases.append((args, optimizer.optimize(**args), shared.belief))
+                cases.append((args, optimizer.optimize(**args), shared))
     # A shared query must never rebuild the order history.
     builder = Mock(side_effect=AssertionError("Unexpected local belief rebuild"))
     monkeypatch.setattr("marketsim.agent.helpers.hbl_optimizer.HistoricalBelief", builder)
-    for args, reference, belief in cases:
-        actual = optimizer.optimize(**args, belief=belief)
-        assert type(actual) is type(reference)
-        if actual is not None:
-            assert type(actual[0]) is type(reference[0])
-            assert pack("!d", float(actual[0])) == pack("!d", float(reference[0]))
-            assert pack("!d", actual[1]) == pack("!d", reference[1])
+    for args, reference, shared in cases:
+        for actual in (
+            optimizer.optimize(**args, belief=shared.belief),
+            optimizer.optimize(**(args | {"flow": shared})),
+        ):
+            assert type(actual) is type(reference)
+            if actual is not None:
+                assert type(actual[0]) is type(reference[0])
+                assert pack("!d", float(actual[0])) == pack("!d", float(reference[0]))
+                assert pack("!d", actual[1]) == pack("!d", reference[1])
     builder.assert_not_called()
 
 

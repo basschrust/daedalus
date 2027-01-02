@@ -13,7 +13,7 @@ from scipy.optimize import minimize
 
 from marketsim.agent.helpers.hbl_belief import HistoricalBelief
 from marketsim.market.fourheap.constants import BUY, SELL
-from marketsim.market.market_data.order_flow_view import OrderFlowView
+from marketsim.market.market_data.order_flow_view import HBLBeliefView, OrderFlowView
 from marketsim.market.price import Price
 
 
@@ -35,7 +35,7 @@ class HBLPriceOptimizer:
         self,
         *,
         side: int,
-        flow: OrderFlowView,
+        flow: OrderFlowView | HBLBeliefView,
         estimate: Price,
         private_value: float,
         best_buy: float,
@@ -47,7 +47,13 @@ class HBLPriceOptimizer:
             return None
         # The managed path supplies a prevalidated, shared two-sided index.
         # Standalone/manual observations retain the original one-sided path.
-        if belief is None:
+        if isinstance(flow, HBLBeliefView):
+            if belief is not None:
+                raise ValueError("HBL optimization cannot override published evidence")
+            belief = flow.belief
+            if belief is None:
+                return None
+        elif belief is None:
             if not flow.has_both_sides:
                 return None
             belief = HistoricalBelief(

@@ -46,7 +46,7 @@ from marketsim.utils.tick_phases import TickController, TickPhase
         (MMZOHAgent, ObservationChannel.QUOTE_CALIBRATION),
         (OptionMMZOHAgent, ObservationChannel.OPTION_MODEL),
         (IndexFuturesArbitrageAgent, ObservationChannel.FUTURES_REPLICATION),
-        (HBLAgent, ObservationChannel.ORDER_FLOW),
+        (HBLAgent, ObservationChannel.HBL_EVIDENCE),
     ],
 )
 def test_all_existing_strategy_declarations_are_supported(agent_type, channel):
@@ -55,15 +55,12 @@ def test_all_existing_strategy_declarations_are_supported(agent_type, channel):
         actor.L = 37
         actor.grace_period = 2.5
     service = ObservationService(day=0, tick=0)
-    expected = (
-        ()
-        if channel is None
-        else (ObservationRequest(channel, lookback=37 if agent_type is HBLAgent else None),)
-    )
     if agent_type is HBLAgent:
-        expected += (
+        expected = (
             ObservationRequest(ObservationChannel.HBL_EVIDENCE, lookback=37, grace_period=2.5),
         )
+    else:
+        expected = () if channel is None else (ObservationRequest(channel),)
     assert service.requests_for(actor) == expected
 
 
