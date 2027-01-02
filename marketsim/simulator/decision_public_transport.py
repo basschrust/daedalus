@@ -20,7 +20,9 @@ from marketsim.market.market_data.market_view import (
     TradeView,
 )
 from marketsim.market.market_data.order_book_view import OrderBookView, PriceLevel
+from marketsim.market.market_data.order_flow_view import HBLBeliefView
 from marketsim.simulator.decision_shared_inputs import SharedAssetInput, SharedDecisionInputs
+from marketsim.simulator.observation_pickle import ObservationPickle
 
 Record = TypeVar("Record", BarView, TradeView)
 
@@ -32,13 +34,21 @@ class TapeDelta(Generic[Record]):
 
 
 @dataclass(frozen=True, slots=True)
+class RetainedLevels:
+    """One contiguous range of immutable levels in the preceding side."""
+
+    start: int
+    count: int
+
+
+@dataclass(frozen=True, slots=True)
 class MarketDelta:
     """One market's public state, relative to the preceding session-local frame.
 
     The frame carries the clock once. None for instrument or a book side
     means retain the previous value. An empty side explicitly clears it.
-    Integer side entries refer to exact immutable levels in the old side;
-    all others are newly published levels, in current price priority order.
+    Integer and range entries refer to exact immutable levels in the old
+    side; all others are newly published levels, in current price priority order.
     """
 
     asset_id: int
@@ -47,8 +57,8 @@ class MarketDelta:
     last_traded_price: Decimal
     reference_price: Decimal
     theoretical_price: Decimal | None
-    bids: tuple[int | PriceLevel, ...] | None
-    asks: tuple[int | PriceLevel, ...] | None
+    bids: tuple[int | RetainedLevels | PriceLevel, ...] | None
+    asks: tuple[int | RetainedLevels | PriceLevel, ...] | None
     trades: TapeDelta[TradeView]
     bars: TapeDelta[BarView]
 
@@ -65,6 +75,24 @@ class PublicFrame:
 
 class PublicObservationTransport:
     """One bounded cache per coordinator/worker, discarded with the session."""
+
+    # Only public DTOs and wire records are registered here. Strategy-specific
+    # value internals (e.g. HBL belief indexes) retain standard pickle semantics;
+    # importing the transport must not import any agent implementation.
+    _CODEC = ObservationPickle(
+        record_types=(
+            PublicFrame,
+            MarketDelta,
+            TapeDelta,
+            RetainedLevels,
+            InstrumentView,
+            IndexComponentView,
+            PriceLevel,
+            TradeView,
+            BarView,
+            HBLBeliefView,
+        )
+    )
 
     def __init__(self) -> None:
         self._previous: dict[int, MarketView] = {}
@@ -140,7 +168,7 @@ class PublicObservationTransport:
     @staticmethod
     def _side_delta(
         *, old: tuple[PriceLevel, ...] | None, new: tuple[PriceLevel, ...]
-    ) -> tuple[int | PriceLevel, ...] | None:
+    ) -> tuple[int | RetainedLevels | PriceLevel, ...] | None:
         if old is None:
             return new
         if old is new:
@@ -152,8 +180,30 @@ class PublicObservationTransport:
         # after a level changes rank; new objects are always sent literally.
         # Consume a reference at most once (also safe for standalone DTOs).
         indices = {id(level): index for index, level in enumerate(old)}
-        parts = tuple(indices.pop(id(level), level) for level in new)
-        return parts
+        parts: list[int | RetainedLevels | PriceLevel] = []
+        start, count = 0, 0
+        for level in new:
+            index = indices.pop(id(level), None)
+            if index is not None and count and index == start + count:
+                count += 1
+                continue
+            if count:
+                # Short runs use individual indices: the extra range record
+                # would cost more to pickle. Long runs avoid per-level references.
+                if count < 5:
+                    parts.extend(range(start, start + count))
+                else:
+                    parts.append(RetainedLevels(start, count))
+                count = 0
+            if index is None:
+                parts.append(level)
+            else:
+                start, count = index, 1
+        if count < 5:
+            parts.extend(range(start, start + count))
+        else:
+            parts.append(RetainedLevels(start, count))
+        return tuple(parts)
 
     def _check_clock(self, *, day: int, tick: int) -> None:
         if self._clock is not None and (day, tick) <= self._clock:
@@ -208,7 +258,7 @@ class PublicObservationTransport:
             markets=tuple(entries),
             shared_inputs=shared_inputs,
         )
-        payload = pickle.dumps(frame, protocol=5)
+        payload = self._CODEC.encode(value=frame)
         self._previous = public.copy()
         self._clock = (day, tick)
         return payload
@@ -234,7 +284,9 @@ class PublicObservationTransport:
 
     @staticmethod
     def _restore_side(
-        *, old: tuple[PriceLevel, ...] | None, parts: tuple[int | PriceLevel, ...] | None
+        *,
+        old: tuple[PriceLevel, ...] | None,
+        parts: tuple[int | RetainedLevels | PriceLevel, ...] | None,
     ) -> tuple[PriceLevel, ...]:
         if parts is None:
             if old is None:
@@ -252,6 +304,21 @@ class PublicObservationTransport:
             ):
                 used.add(part)
                 result.append(old[part])
+            elif type(part) is RetainedLevels:
+                if (
+                    old is None
+                    or type(part.start) is not int
+                    or type(part.count) is not int
+                    or part.start < 0
+                    or part.count <= 0
+                    or part.start + part.count > len(old)
+                ):
+                    raise ValueError("Invalid public price level range")
+                indices = range(part.start, part.start + part.count)
+                if used.intersection(indices):
+                    raise ValueError("Duplicate public price level reference")
+                used.update(indices)
+                result.extend(old[part.start : part.start + part.count])
             else:
                 raise ValueError("Invalid or duplicate public price level reference")
         return tuple(result) if used else parts

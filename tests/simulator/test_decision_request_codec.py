@@ -30,10 +30,8 @@ from marketsim.simulator.decision_private_transport import (
     RetainedRecords,
     SequenceDelta,
 )
-from marketsim.simulator.decision_request_codec import (
-    DecisionRequestCodec,
-    _PositionalRecordReducer,
-)
+from marketsim.simulator.decision_request_codec import DecisionRequestCodec
+from marketsim.simulator.observation_pickle import PositionalRecordReducer
 from marketsim.simulator.shared_public_frame import SharedPublicFrame
 from marketsim.utils.native_component_profile import NativeProfileSettings
 from tests.simulator.test_decision_private_transport import (
@@ -253,8 +251,8 @@ class NormalizedRecord:
 def test_unrecognized_or_custom_records_keep_standard_pickle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert not _PositionalRecordReducer.supports(record_type=KeywordOnlyRecord)
-    assert not _PositionalRecordReducer.supports(record_type=NormalizedRecord)
+    assert not PositionalRecordReducer.supports(record_type=KeywordOnlyRecord)
+    assert not PositionalRecordReducer.supports(record_type=NormalizedRecord)
     normalized = NormalizedRecord(3)
     keyword = KeywordOnlyRecord(value=9)
     # Respect external copyreg registrations for non-observation types.

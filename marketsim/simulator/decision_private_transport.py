@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, fields, is_dataclass, replace
 from decimal import Decimal
 from operator import attrgetter
@@ -103,8 +104,6 @@ class PrivateObservationTransport:
         RelativeMomentumHistoryView: {"histories": attrgetter("asset_id")},
         OrderFlowView: {"orders": attrgetter("sequence")},
     }
-    _CLOCK_FIELDS = frozenset({"agent_id", "day", "tick"})
-
     # Prebind field readers once for the known immutable observation schemas.
     # Only types are shared, never participant values or comparison results.
     # Derive the fields from the existing record contract, so an added field
@@ -143,9 +142,19 @@ class PrivateObservationTransport:
         # for any future zero- or one-field observation record.
         if len(record.__match_args__) > 1
     }
-    _CONTAINER_FIELDS = {
-        record: tuple(field.name for field in fields(record)) for record in _CONTAINERS
+    # The root clock is carried once, in ParticipantFrame, and cannot be patched.
+    _DELTA_FIELDS = {
+        record: tuple(
+            field.name
+            for field in fields(record)
+            if record is not ParticipantView or field.name not in ("agent_id", "day", "tick")
+        )
+        for record in _CONTAINERS
     }
+    _DELTA_READERS = {
+        record: attrgetter(*names) for record, names in _DELTA_FIELDS.items() if len(names) > 1
+    }
+    _ALLOWED_FIELDS = {record: frozenset(names) for record, names in _DELTA_FIELDS.items()}
     _PLAIN_TYPES = frozenset({int, str, bool, bytes, type(None)})
 
     def __init__(self, *, agent_id: int) -> None:
@@ -219,10 +228,15 @@ class PrivateObservationTransport:
         changes = []
         kind = type(new)
         keys = cls._KEYED_FIELDS.get(kind, {})
-        for name in cls._CONTAINER_FIELDS[kind]:
-            if kind is ParticipantView and name in cls._CLOCK_FIELDS:
-                continue
-            before, after = getattr(old, name), getattr(new, name)
+        names = cls._DELTA_FIELDS[kind]
+        reader = cls._DELTA_READERS.get(kind)
+        before_values = (
+            reader(old) if reader is not None else tuple(getattr(old, name) for name in names)
+        )
+        after_values = (
+            reader(new) if reader is not None else tuple(getattr(new, name) for name in names)
+        )
+        for name, before, after in zip(names, before_values, after_values, strict=True):
             if before is after:
                 continue
             if kind is OrderFlowView and name == "orders":
@@ -297,28 +311,42 @@ class PrivateObservationTransport:
     ) -> tuple[bool, tuple | SequenceDelta]:
         if not old or not new:
             return bool(old or new), new
-        # The incremental publisher can retain all records while constructing
-        # a new tuple. Identical immutable records need no key tables or patch.
+        # An unchanged aligned prefix is already exact, including newly
+        # materialized values with equal representations. Do not compare it
+        # again when a later record changes.
+        prefix = 0
         if type(old) is tuple and type(new) is tuple and len(old) == len(new):
             for before, after in zip(old, new, strict=True):
-                if before is not after:
+                if before is not after and not cls._exact_equal(before, after):
                     break
+                prefix += 1
             else:
                 return False, new
-        old_indices = {key(record): index for index, record in enumerate(old)}
-        new_keys = tuple(key(record) for record in new)
-        # Ambiguous logical keys are not safe for references; transmit a full
-        # exact replacement rather than guessing which occurrence was retained.
-        if len(old_indices) != len(old) or len(set(new_keys)) != len(new):
-            return not cls._exact_equal(old, new), new
+        old_keys = tuple(map(key, old))
+        new_keys = tuple(map(key, new))
+        # Positions and other subscriptions normally retain their exact key
+        # order. Use positional indices when this has been proved; only
+        # build a lookup table for changed membership/order.
+        indices: Iterable[int | None]
+        if old_keys == new_keys:
+            if len(set(new_keys)) != len(new):
+                return not cls._exact_equal(old, new), new
+            indices = range(prefix, len(new))
+        else:
+            old_indices = {identity: index for index, identity in enumerate(old_keys)}
+            # Ambiguous logical keys are not safe for references.
+            if len(old_indices) != len(old) or len(set(new_keys)) != len(new):
+                return not cls._exact_equal(old, new), new
+            if old_keys[:prefix] != new_keys[:prefix]:
+                prefix = 0
+            indices = map(old_indices.get, new_keys[prefix:])
 
         parts: list[RetainedRecords | ChangedRecord | tuple] = []
         pending: list = []
-        start, count = 0, 0
-        references = False
+        start, count = 0, prefix
+        references = bool(prefix)
 
-        for identity, record in zip(new_keys, new, strict=True):
-            index = old_indices.get(identity)
+        for index, record in zip(indices, new[prefix:], strict=True):
             patch = None
             same = False
             if index is not None:
@@ -364,12 +392,12 @@ class PrivateObservationTransport:
         return True, SequenceDelta(parts=tuple(parts))
 
     @classmethod
-    def _apply_record(cls, *, old: Any, delta: RecordDelta) -> Any:
-        if type(old) not in cls._CONTAINERS or type(delta) is not RecordDelta:
+    def _apply_record(
+        cls, *, old: Any, delta: RecordDelta, clock: tuple[int, int] | None = None
+    ) -> Any:
+        allowed = cls._ALLOWED_FIELDS.get(type(old))
+        if allowed is None or type(delta) is not RecordDelta:
             raise ValueError("Invalid private record delta")
-        allowed = {field.name for field in fields(old)}
-        if type(old) is ParticipantView:
-            allowed -= cls._CLOCK_FIELDS
         updates = {}
         for name, value in delta.changes:
             if name not in allowed or name in updates:
@@ -384,6 +412,12 @@ class PrivateObservationTransport:
             elif isinstance(value, RecordDelta):
                 value = cls._apply_record(old=before, delta=value)
             updates[name] = value
+        if clock is not None:
+            # One reconstructed ParticipantView, rather than a second full
+            # dataclass replacement just to update the authenticated clock.
+            if type(old) is not ParticipantView:
+                raise ValueError("Private clock requires a participant record")
+            updates["day"], updates["tick"] = clock
         return replace(old, **updates)
 
     @classmethod
@@ -477,7 +511,7 @@ class PrivateObservationTransport:
         else:
             if frame.full is not None or frame.delta is None:
                 raise ValueError("Private participant tick requires a delta")
-            view = replace(self._apply_record(old=previous, delta=frame.delta), day=day, tick=tick)
+            view = self._apply_record(old=previous, delta=frame.delta, clock=(day, tick))
         self._require_view(view=view, day=day, tick=tick)
         self._previous = view
         return view
