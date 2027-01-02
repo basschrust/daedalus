@@ -25,6 +25,7 @@ from marketsim.market.price import Price
 from marketsim.plot.agent_portfolio_report import (
     plot_agent_history_multicurrency,
 )
+from marketsim.plot.report_session import ReportSession
 from marketsim.portfolio.account import Portfolio, PortfolioMark
 from marketsim.portfolio.persistence import PortfolioPersistence
 from marketsim.settlement.daily import ExpiryBatch, VariationMarginBatch
@@ -627,14 +628,16 @@ class Agent(ABC):
         return None
 
     def show_summary(self) -> None:
+        report = ReportSession.current(repository=self.repository)
+        repository = report.data if report is not None else self.repository
         agent_output_file = f"{self.output_dir}/agents_multimarket/{self.agent_id}_{str(self)}.png"
 
         with PhaseTimings.report_measure("db.positions"):
-            positions_df = self.repository.get_eod_positions(agent_id=self.agent_id)
+            positions_df = repository.get_eod_positions(agent_id=self.agent_id)
         positions_df.rename(columns={"day": "time_step"}, inplace=True)
 
         with PhaseTimings.report_measure("db.futures_positions"):
-            futures_positions_df = self.repository.get_eod_futures_positions(agent_id=self.agent_id)
+            futures_positions_df = repository.get_eod_futures_positions(agent_id=self.agent_id)
         futures_positions_df.rename(columns={"day": "time_step"}, inplace=True)
 
         with PhaseTimings.report_measure("prepare.positions"):
@@ -647,13 +650,11 @@ class Agent(ABC):
 
         self.logger.info(f"Plotting eod positions for {self.agent_id} ...")
         with PhaseTimings.report_measure("db.cash"):
-            eod_cash_df = self.repository.get_eod_cash(agent_id=self.agent_id)
+            eod_cash_df = repository.get_eod_cash(agent_id=self.agent_id)
         eod_cash_df.rename(columns={"day": "time_step"}, inplace=True)
 
         with PhaseTimings.report_measure("db.portfolio_values"):
-            eod_portfolio_values_df = self.repository.get_eod_portfolio_values(
-                agent_id=self.agent_id
-            )
+            eod_portfolio_values_df = repository.get_eod_portfolio_values(agent_id=self.agent_id)
         eod_portfolio_values_df.rename(columns={"day": "time_step"}, inplace=True)
 
         with PhaseTimings.report_measure("prepare.market_metadata"):
@@ -680,8 +681,12 @@ class Agent(ABC):
                 for asset_id, market in market_map.items()
             }
         with PhaseTimings.report_measure("db.trade_activity"):
-            trade_activity = load_agent_daily_trade_value(
-                repository=self.repository, agent_id=self.agent_id
+            trade_activity = (
+                report.data.trade_activity(agent_id=self.agent_id)
+                if report is not None
+                else load_agent_daily_trade_value(
+                    repository=self.repository, agent_id=self.agent_id
+                )
             )
         with PhaseTimings.report_measure("prepare.calendar"):
             n_steps = 0
@@ -691,21 +696,32 @@ class Agent(ABC):
                 n_steps = int(positions_df["time_step"].nunique())
             calendar_dates = self._infer_calendar_dates(n_steps=n_steps)
 
-        with PhaseTimings.report_measure("plot"):
-            plot_agent_history_multicurrency(
-                position_history=positions_df,
-                cash_history=eod_cash_df,
-                value_history=eod_portfolio_values_df,
-                output_file=agent_output_file,
-                title=f"Agent {self.agent_id} {str(self)} summary",
-                labels_map=labels_map,
-                time_label="Simulation day",
-                markets_map=market_map,
-                calendar_dates=calendar_dates,
-                trade_activity=trade_activity,
-                reporting_currency=self.base_currency,
-                fx_rate_provider=self.fx_rate_provider,
+        inputs = dict(
+            position_history=positions_df,
+            cash_history=eod_cash_df,
+            value_history=eod_portfolio_values_df,
+            output_file=agent_output_file,
+            title=f"Agent {self.agent_id} {str(self)} summary",
+            labels_map=labels_map,
+            markets_map=market_map,
+            calendar_dates=calendar_dates,
+            trade_activity=trade_activity,
+            reporting_currency=self.base_currency,
+            fx_rate_provider=self.fx_rate_provider,
+        )
+        if (
+            report is not None
+            and (self.fx_rate_provider is None or type(self.fx_rate_provider) is FXRateProvider)
+            and all(
+                getattr(market, "repository", None) is self.repository
+                for market in market_map.values()
             )
+        ):
+            report.agent_report(**inputs)
+        else:
+            # Standalone/custom providers keep their existing synchronous path.
+            with PhaseTimings.report_measure("plot"):
+                plot_agent_history_multicurrency(**inputs, time_label="Simulation day")
 
     def __str__(self) -> str:
         return f"{self.agent_id}_{self.group}"

@@ -74,6 +74,10 @@ class FXRateProvider:
 
         raise KeyError(f"No FX rate for {base}/{quote} on day {day}")
 
+    def snapshot(self) -> FXRateProvider:
+        """Detached copy of day-indexed rates for completed-run reports."""
+        return FXRateProvider(rates=self._rates)
+
     def convert(
         self, amount: Decimal | str | int | float, *, day: int, base: str, quote: str
     ) -> Decimal:

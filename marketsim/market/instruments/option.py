@@ -15,6 +15,9 @@ from marketsim.market.price import Price
 from marketsim.market.valuation_libs.BlackScholes import BSCall, BSPut
 from marketsim.market.valuation_libs.historical_volatility import annualized_historical_volatility
 from marketsim.plot.candle import plot_candlestick_derivative
+from marketsim.plot.option_history import OptionHistoryCache
+from marketsim.plot.report_session import ReportSession
+from marketsim.plot.report_tasks import SessionCandleReport
 from marketsim.settlement.daily import ExpiryBatch
 from marketsim.settlement.execution import SettlementTerms
 
@@ -253,21 +256,20 @@ class Option(Security):
         historical_values: dict[pd.Timestamp, float] = {}
         underlying_history = getattr(self.underlying, "historical_ohlcv", None)
 
+        report = ReportSession.current(repository=self.repository)
         if isinstance(underlying_history, pd.DataFrame) and not underlying_history.empty:
-            underlying = underlying_history.copy()
-            if "date" in underlying.columns:
-                underlying = underlying.set_index("date")
-            if "close" not in underlying.columns:
-                raise ValueError("Underlying historical OHLCV missing close column")
-
-            underlying.index = pd.DatetimeIndex(pd.to_datetime(underlying.index)).normalize()
-            underlying = underlying.loc[underlying.index < start_date].sort_index()
-            if underlying.index.has_duplicates:
-                raise ValueError("Duplicate underlying dates in option theoretical history")
-
-            # Time to expiry is measured in trading sessions, not option trades.
-            # This also includes sessions when the option did not trade at all.
-            dates = underlying.index
+            # A report-local history cache shares only underlying inputs, not
+            # option prices. It never participates in simulated valuation.
+            cache = report.option_history if report is not None else OptionHistoryCache()
+            source = getattr(self, "volatility_source", "fixed")
+            fallback = getattr(self, "volatility_fallback", getattr(self, "volatility", 0.157))
+            inputs = cache.inputs(
+                history=underlying_history,
+                start_date=start_date,
+                source=source,
+                lookback_sessions=getattr(self, "volatility_lookback_sessions", 60),
+                min_returns=getattr(self, "volatility_min_returns", 20),
+            )
             model = (
                 BSCall
                 if self.option_side.upper() == "CALL"
@@ -277,33 +279,17 @@ class Option(Security):
             )
             if model is None:
                 raise ValueError(f"Unknown option side: {self.option_side}")
-
-            for i, dt in enumerate(dates):
-                spot = pd.to_numeric(underlying.at[dt, "close"], errors="coerce")
-                if pd.isna(spot) or not 0 < float(spot) < float("inf"):
+            for i, (dt, spot, sigma) in enumerate(
+                zip(inputs.dates, inputs.spots, inputs.sigmas, strict=True)
+            ):
+                if spot is None:
                     continue
-                remaining = self.expiration + len(dates) - i
-                # Minimal legacy option fixtures expose `volatility` alone.
-                # They retain their explicit fixed sigma; initialized options
-                # normally use rolling history with point-in-time calibration.
-                source = getattr(self, "volatility_source", "fixed")
-                fallback = getattr(self, "volatility_fallback", getattr(self, "volatility", 0.157))
-                historical_sigma = None
-                if source == "historical":
-                    historical_sigma = annualized_historical_volatility(
-                        closes=underlying.loc[underlying.index <= dt, "close"],
-                        lookback_sessions=getattr(self, "volatility_lookback_sessions", 60),
-                        min_returns=getattr(self, "volatility_min_returns", 20),
-                    )
+                remaining = self.expiration + len(inputs.dates) - i
                 theoretical = model(
-                    S=float(spot),
+                    S=spot,
                     K=float(self.strike),
                     r=self.r,
-                    volatility=(
-                        fallback
-                        if source == "fixed" or historical_sigma is None
-                        else historical_sigma
-                    ),
+                    volatility=fallback if sigma is None else sigma,
                     Time=max(0, remaining) / 248.0,
                     d=0.0,
                 )["price"]
@@ -313,7 +299,8 @@ class Option(Security):
 
         # Preserve the simulation's actual recorded EoD model marks; this change
         # intentionally does not alter option valuation or market trading logic.
-        eod = self.repository.get_eod_prices(asset_id=self.asset_id)
+        repository = report.data if report is not None else self.repository
+        eod = repository.get_eod_prices(asset_id=self.asset_id)
         simulated = pd.Series(dtype=float, name="theoretical")
         if eod is not None and not eod.empty and {"day", "theoretical"}.issubset(eod.columns):
             values = eod[["day", "theoretical"]].copy()
@@ -344,7 +331,7 @@ class Option(Security):
         # TODO we need the day number here, too to calculate it
         #  "theoretical": self.get_theoretical_price(), }
 
-    def plot_history(self, traded_prices: dict):
+    def plot_history(self, traded_prices: dict) -> Path | None:
         # ensure that theoretical will be plotted, too:
         # self.fill_theoretical_price() # TODO: check if in historical analysis this takes proper Time
 
@@ -356,12 +343,27 @@ class Option(Security):
         df_candlestick.index.name = "time"
         self.logger.info(f"Option candlestick to plot: {df_candlestick.head()}")
 
+        report = ReportSession.current(repository=getattr(self, "repository", None))
+        if report is not None:
+            output_file = Path(self.output_dir) / "candle_plots" / f"{self.candle_plot_stem()}.png"
+            report.submit(
+                task=SessionCandleReport(
+                    prices=df_candlestick,
+                    output_file=str(output_file),
+                    title=self.name,
+                    derivative=True,
+                ),
+                prefix="finalization.market_reports",
+            )
+            return output_file
+
         candlestick_filename = str(
             Path(self.output_dir) / "candle_plots" / f"candlestick_{self}.png"
         )
         plot_candlestick_derivative(
             df=df_candlestick, output_file=candlestick_filename, title=self.name
         )
+        return None
 
     def sod(self) -> None:
         super().sod()

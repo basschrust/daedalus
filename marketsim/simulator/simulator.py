@@ -57,6 +57,7 @@ from marketsim.market.price import Price
 from marketsim.market.volume_regime import VolumeRegime
 from marketsim.plot.execution_volumes import plot_execution_volumes_by_asset
 from marketsim.plot.group_flows import plot_group_flows
+from marketsim.plot.report_session import ReportSession
 from marketsim.risk.eod_greeks import write_eod_greeks
 from marketsim.settlement.engine import SettlementEngine
 from marketsim.settlement.execution import SettlementBatch
@@ -1235,73 +1236,79 @@ class Simulator:
 
             labels_map = {asset_id: market.short_name for asset_id, market in self.markets.items()}
 
-            with timings.measure("finalization.plots"):
-                # Plotting is optional because it can be expensive.
-                if self.plot_group_flows_enabled:
-                    terminal.write("Plotting group flows...\n")
-                    self.logger.info("Plotting group-level asset and cash flows...")
+            with ReportSession(
+                repository=self.repository, agent_ids=self.agents, timings=timings
+            ) as reports:
+                terminal.write(f"Report rendering: up to {reports.workers} worker(s)\n")
+                with timings.measure("finalization.plots"):
+                    # Plotting is optional because it can be expensive.
+                    if self.plot_group_flows_enabled:
+                        terminal.write("Plotting group flows...\n")
+                        self.logger.info("Plotting group-level asset and cash flows...")
 
-                    plot_group_flows(
-                        self.repository.get_all_eod_group_flows(),
-                        output_dir=Path(self.output_dir) / "group_flows",
+                        plot_group_flows(
+                            self.repository.get_all_eod_group_flows(),
+                            output_dir=Path(self.output_dir) / "group_flows",
+                            labels_map=labels_map,
+                        )
+
+                    terminal.write("Plotting execution volumes...\n")
+                    self.logger.info("Plotting execution volumes...")
+                    plot_execution_volumes_by_asset(
+                        self.repository.get_execution_volumes_by_group(),
+                        output_dir=Path(self.output_dir) / "execution_volumes",
                         labels_map=labels_map,
+                        filename_stems={
+                            asset_id: market.candle_plot_stem()
+                            for asset_id, market in self.markets.items()
+                        },
+                        report_session=reports,
+                        include_asset_ids=[
+                            asset_id
+                            for asset_id, market in self.markets.items()
+                            if market.instrument_class == "option"
+                        ],
                     )
 
-                terminal.write("Plotting execution volumes...\n")
-                self.logger.info("Plotting execution volumes...")
-                plot_execution_volumes_by_asset(
-                    self.repository.get_execution_volumes_by_group(),
-                    output_dir=Path(self.output_dir) / "execution_volumes",
-                    labels_map=labels_map,
-                    filename_stems={
-                        asset_id: market.candle_plot_stem()
-                        for asset_id, market in self.markets.items()
-                    },
-                    include_asset_ids=[
-                        asset_id
-                        for asset_id, market in self.markets.items()
-                        if market.instrument_class == "option"
-                    ],
+                self._render_summaries(
+                    actors=self.agents, reports=reports, timings=timings, agents=True
                 )
-
-            with timings.measure("finalization.agent_reports"):
-                terminal.write("Preparing agents summary...\n")
-                self.last_progress = -1
-                self.show_progress_bar(step=0, total=len(self.agents), step_name="Agents")
-                agent_steps = 0
-                for agent_key, agent in self.agents.items():
-                    with (
-                        timings.measure(
-                            f"finalization.agent_reports.{type(agent).__name__}.{agent_key}"
-                        ),
-                        timings.reporting("finalization.agent_reports"),
-                    ):
-                        agent.show_summary()
-
-                    self.show_progress_bar(
-                        step=agent_steps, total=len(self.agents), step_name="Agents"
-                    )
-                    agent_steps += 1
-
-            with timings.measure("finalization.market_reports"):
-                terminal.write("\n\nPreparing markets summary...\n")
-                self.last_progress = -1
-                self.show_progress_bar(step=0, total=len(self.markets), step_name="Markets")
-                market_steps = 0
-                for market_key, market in self.markets.items():
-                    with (
-                        timings.measure(
-                            f"finalization.market_reports.{market.instrument_class}.{market_key}"
-                        ),
-                        timings.reporting("finalization.market_reports"),
-                    ):
-                        market.show_summary()
-
-                    self.show_progress_bar(
-                        step=market_steps, total=len(self.markets), step_name="Markets"
-                    )
-                    market_steps += 1
+                self._render_summaries(
+                    actors=self.markets, reports=reports, timings=timings, agents=False
+                )
         timings.persist(self)
+
+    def _render_summaries(
+        self,
+        *,
+        actors: Mapping[int, Agent | Security],
+        reports: ReportSession,
+        timings: PhaseTimings,
+        agents: bool,
+    ) -> None:
+        """A coordinator progress barrier; plot workers never see an actor."""
+        prefix = "finalization.agent_reports" if agents else "finalization.market_reports"
+        step_name = "Agents" if agents else "Markets"
+        terminal.write(f"\nPreparing {step_name.lower()} summary...\n")
+        self.last_progress = -1
+        completed = 0
+
+        def on_complete() -> None:
+            nonlocal completed
+            self.show_progress_bar(step=completed, total=len(actors), step_name=step_name)
+            completed += 1
+
+        with timings.measure(prefix):
+            for identity, actor in actors.items():
+                label = type(actor).__name__ if agents else actor.instrument_class
+                with (
+                    timings.measure(f"{prefix}.{label}.{identity}"),
+                    timings.reporting(prefix),
+                ):
+                    reports.summarize(show_summary=actor.show_summary, on_complete=on_complete)
+            # Barrier: no chart may still be writing when we finish this group.
+            with timings.measure(f"{prefix}.render_wait"):
+                reports.drain()
 
     def show_progress_bar(
         self, step: int, total: int | None = None, step_name: str = "Steps"

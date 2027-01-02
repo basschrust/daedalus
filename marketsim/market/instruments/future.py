@@ -12,6 +12,8 @@ from marketsim.market.instruments.index import Index
 from marketsim.market.instruments.security import Security
 from marketsim.market.price import Price
 from marketsim.plot.candle import plot_candlestick_derivative
+from marketsim.plot.report_session import ReportSession
+from marketsim.plot.report_tasks import SessionCandleReport
 from marketsim.settlement.daily import ExpiryBatch
 from marketsim.settlement.execution import SettlementTerms
 from marketsim.utils.tick_phases import TickContext, TickPhase
@@ -92,7 +94,7 @@ class Future(Security):
                 day_override=valuation_day,
             )
 
-    def plot_history(self, traded_prices: dict):
+    def plot_history(self, traded_prices: dict) -> Path | None:
         traded_prices_float = {
             t: {v: float(price_item) for v, price_item in item.items()}
             for t, item in traded_prices.items()
@@ -101,12 +103,27 @@ class Future(Security):
         df_candlestick.index.name = "time"
         self.logger.info(f"Future candlestick to plot: {df_candlestick.head()}")
 
+        report = ReportSession.current(repository=getattr(self, "repository", None))
+        if report is not None:
+            output_file = Path(self.output_dir) / "candle_plots" / f"{self.candle_plot_stem()}.png"
+            report.submit(
+                task=SessionCandleReport(
+                    prices=df_candlestick,
+                    output_file=str(output_file),
+                    title=self.name,
+                    derivative=True,
+                ),
+                prefix="finalization.market_reports",
+            )
+            return output_file
+
         candlestick_filename = str(
             Path(self.output_dir) / "candle_plots" / f"candlestick_{self}.png"
         )
         plot_candlestick_derivative(
             df=df_candlestick, output_file=candlestick_filename, title=self.name
         )
+        return None
 
     def sod(self) -> None:
         super().sod()
@@ -201,7 +218,9 @@ class Future(Security):
             parts.append(series.astype(float))
 
         if self.simulation_dates is not None:
-            eod = self.repository.get_eod_prices(asset_id=self.asset_id)
+            report = ReportSession.current(repository=self.repository)
+            repository = report.data if report is not None else self.repository
+            eod = repository.get_eod_prices(asset_id=self.asset_id)
 
             if not eod.empty:
                 if "theoretical" not in eod.columns:

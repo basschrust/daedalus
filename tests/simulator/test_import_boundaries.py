@@ -35,6 +35,15 @@ OBSERVATION_FORBIDDEN = (
     ("module", "forbidden"),
     [
         ("marketsim.market.price", ("numpy", *HEAVY_LIBRARIES, *COORDINATOR_MODULES)),
+        (
+            "marketsim.plot.report_tasks",
+            (
+                "numpy",
+                *HEAVY_LIBRARIES,
+                *(module for module in COORDINATOR_MODULES if module != "marketsim.plot"),
+                "marketsim.plot.report_session",
+            ),
+        ),
         ("marketsim.market.order_side", OBSERVATION_FORBIDDEN),
         ("marketsim.market.market_data.order_flow_view", OBSERVATION_FORBIDDEN),
         ("marketsim.market.market_data.participant_view", OBSERVATION_FORBIDDEN),

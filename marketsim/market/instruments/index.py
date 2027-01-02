@@ -11,6 +11,8 @@ from marketsim.market.price import Price
 from marketsim.plot.daedalus_plot_extensions import (
     plot_combined_candles,
 )
+from marketsim.plot.report_session import ReportSession
+from marketsim.plot.report_tasks import MarketReport
 from marketsim.utils.phase_timings import PhaseTimings
 from marketsim.utils.tick_phases import TickContext, TickPhase
 
@@ -217,8 +219,10 @@ class Index(Security):
 
         # plot the security values history for all period - take data from DB:
         # TODO: for one day simulations plot the daily candlestick
+        report = ReportSession.current(repository=self.repository)
+        repository = report.data if report is not None else self.repository
         with PhaseTimings.report_measure("db.prices"):
-            eod_prices_df = self.repository.get_eod_index_values(index_id=self.index_id)
+            eod_prices_df = repository.get_eod_index_values(index_id=self.index_id)
         # The index is non-tradable; its EoD values have no trading volume.
         with PhaseTimings.report_measure("prepare.prices"):
             eod_prices_df = eod_prices_df.copy()
@@ -246,14 +250,27 @@ class Index(Security):
                         f"Expected DataFrame for {self.name}, got {type(history).__name__}"
                     )
 
-                plot_combined_candles(
-                    historical=history,
-                    simulated=eod_prices_df,
-                    simulation_dates=self.simulation_dates,
-                    output_file=str(
-                        Path(self.output_dir) / "candle_plots" / f"{self.candle_plot_stem()}.png"
-                    ),
-                    title=self.name,
+                output_file = str(
+                    Path(self.output_dir) / "candle_plots" / f"{self.candle_plot_stem()}.png"
                 )
+                if report is not None:
+                    report.submit(
+                        task=MarketReport(
+                            historical=history,
+                            simulated=eod_prices_df,
+                            simulation_dates=tuple(self.simulation_dates),
+                            output_file=output_file,
+                            title=self.name,
+                        ),
+                        prefix="finalization.market_reports",
+                    )
+                else:
+                    plot_combined_candles(
+                        historical=history,
+                        simulated=eod_prices_df,
+                        simulation_dates=self.simulation_dates,
+                        output_file=output_file,
+                        title=self.name,
+                    )
             else:
                 self.plot_history(traded_prices=eod_prices)

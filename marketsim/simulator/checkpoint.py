@@ -494,8 +494,16 @@ def _finish_checkpointed_run(
                 for market in _all_markets(simulator):
                     market.simulation_dates = simulator.simulation_dates
         if agent_only:
-            for agent in simulator.agents.values():
-                agent.show_summary()
+            from marketsim.plot.report_session import ReportSession
+            from marketsim.utils.phase_timings import PhaseTimings
+
+            timings = PhaseTimings.for_simulator(simulator, refresh=True)
+            timings.begin_day(-1)
+            with ReportSession(
+                repository=simulator.repository, agent_ids=simulator.agents, timings=timings
+            ):
+                for agent in simulator.agents.values():
+                    agent.show_summary()
         else:
             simulator.end_sim()
             realism = simulator.market_realism_report

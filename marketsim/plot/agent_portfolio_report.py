@@ -9,6 +9,7 @@ from typing import Any
 import matplotlib.pyplot as plt
 import pandas as pd
 
+from marketsim.database.report_data import closing_marks
 from marketsim.utils.phase_timings import PhaseTimings
 
 plt.switch_backend("Agg")
@@ -179,15 +180,7 @@ def _extract_market_series(market: Any) -> dict[int, float]:
     if callable(get_prices):
         with PhaseTimings.report_measure("plot.db_price_query"):
             frame = get_prices(asset_id=market.asset_id)
-        if not isinstance(frame, pd.DataFrame):
-            raise ValueError(f"EOD prices for asset {market.asset_id} must be a DataFrame")
-        if frame.empty:
-            return {}
-        if not {"day", "close"}.issubset(frame.columns):
-            raise ValueError(f"EOD prices for asset {market.asset_id} lack day/close")
-        if frame["day"].isna().any() or frame["day"].duplicated().any():
-            raise ValueError(f"Duplicate or missing EOD days for asset {market.asset_id}")
-        return {int(day): float(close) for day, close in zip(frame["day"], frame["close"])}
+        return closing_marks(frame=frame, asset_id=market.asset_id)
 
     # Lightweight tests or explicitly provided precomputed EOD marks may not
     # have a repository.  These attributes are day-indexed by convention.

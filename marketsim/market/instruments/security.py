@@ -45,6 +45,8 @@ from marketsim.market.order_flow_reconciliation import reconcile_order_flow, sum
 from marketsim.market.price import Price, tick_for_price
 from marketsim.plot.candle import plot_candlestick
 from marketsim.plot.daedalus_plot_extensions import plot_combined_candles
+from marketsim.plot.report_session import ReportSession
+from marketsim.plot.report_tasks import MarketReport, SessionCandleReport
 from marketsim.plot.simple_plot import (
     plot_cash_transfers,
     plot_order_book,
@@ -1163,7 +1165,7 @@ class Security(ABC):
             output_file_tpl=f"{self.output_dir}/{str(self)}/Transfers_cash_{str(self)}_",
         )
 
-    def plot_history(self, traded_prices: dict) -> None:
+    def plot_history(self, traded_prices: dict) -> Path | None:
         traded_prices_float = {
             t: {
                 field: float(value) if value is not None else float("nan")
@@ -1178,11 +1180,24 @@ class Security(ABC):
         candlestick_filename = (
             Path(self.output_dir) / "candle_plots" / f"{self.candle_plot_stem()}.png"
         )
+        report = ReportSession.current(repository=getattr(self, "repository", None))
+        if report is not None:
+            report.submit(
+                task=SessionCandleReport(
+                    prices=df_candlestick,
+                    output_file=str(candlestick_filename),
+                    title=self.candle_title(),
+                ),
+                prefix="finalization.market_reports",
+            )
+            return candlestick_filename
+
         plot_candlestick(
             df=df_candlestick,
             output_file=str(candlestick_filename),
             title=self.candle_title(),
         )
+        return None
 
     def show_summary(self):
         self.logger.info(f"\n\nMarket {str(self)} summary:")
@@ -1192,9 +1207,12 @@ class Security(ABC):
         # plot the security values history for all period - take data from DB:
         # TODO: for one day simulations plot the daily candlestick
 
+        report = ReportSession.current(repository=self.repository)
+        repository = report.data if report is not None else self.repository
+
         # Get simulated daily OHLCV from repository
         with PhaseTimings.report_measure("db.prices"):
-            eod_prices_df = self.repository.get_eod_prices(asset_id=self.asset_id)
+            eod_prices_df = repository.get_eod_prices(asset_id=self.asset_id)
 
         # An indicative/theoretical candle is not a simulated execution.
         # Retain the index benchmark, which is not an executable security.
@@ -1217,22 +1235,38 @@ class Security(ABC):
             if self.historical_ohlcv is not None and self.simulation_dates is not None:
                 with PhaseTimings.report_measure("plot.theoretical_history"):
                     theoretical = self.get_theoretical_history()
-                plot_combined_candles(
-                    historical=self.historical_ohlcv,
-                    simulated=eod_prices_df,
-                    simulation_dates=self.simulation_dates,
-                    output_file=str(candlestick_filename),
-                    title=self.candle_title(),
-                    theoretical=theoretical,
-                )
+                if report is not None:
+                    report.submit(
+                        task=MarketReport(
+                            historical=self.historical_ohlcv,
+                            simulated=eod_prices_df,
+                            simulation_dates=tuple(self.simulation_dates),
+                            output_file=str(candlestick_filename),
+                            title=self.candle_title(),
+                            theoretical=theoretical,
+                        ),
+                        prefix="finalization.market_reports",
+                    )
+                else:
+                    plot_combined_candles(
+                        historical=self.historical_ohlcv,
+                        simulated=eod_prices_df,
+                        simulation_dates=self.simulation_dates,
+                        output_file=str(candlestick_filename),
+                        title=self.candle_title(),
+                        theoretical=theoretical,
+                    )
             else:
                 # Derivatives override plot_history to show the theoretical curve.
                 # Keep that specialized plot but normalize its legacy filename here.
                 eod_prices = eod_prices_df.set_index("day").to_dict(orient="index")
-                self.plot_history(traded_prices=eod_prices)
-                legacy = Path(self.output_dir) / "candle_plots" / f"candlestick_{self}.png"
-                if legacy.is_file() and legacy != candlestick_filename:
-                    legacy.replace(candlestick_filename)
+                scheduled_path = self.plot_history(traded_prices=eod_prices)
+                # Standard deferred plots already target the canonical filename.
+                # Preserve legacy/custom synchronous plot normalization.
+                if scheduled_path != candlestick_filename:
+                    legacy = Path(self.output_dir) / "candle_plots" / f"candlestick_{self}.png"
+                    if legacy.is_file() and legacy != candlestick_filename:
+                        legacy.replace(candlestick_filename)
 
         # plotting by type - TODO: take overall data from DB:
         # plot_by_type(self.orders_by_agent_type,
