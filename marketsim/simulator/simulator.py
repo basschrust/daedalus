@@ -943,6 +943,7 @@ class Simulator:
         timings = observations.timings
         try:
             observations.prepare_private_orders(self.markets)
+            observations.prepare_completed_reports(self.markets)
             for agent_id, agent in self.agents.items():
                 with controller.actor(agent_id), logical_tick(day=self.day, tick=tick):
                     decision = MarketMessageRouter.prepare_decision(
@@ -1183,12 +1184,9 @@ class Simulator:
                 # reset. Immutable records are checkpoint-safe; no live objects.
                 if self.agents and tick == self.sim_time - 1:
                     with timings.measure("valuation.final_reports"):
-                        self._gateway_final_reports = {
-                            agent_id: observations.completed_reports(
-                                self.markets, agent_id=agent_id
-                            )
-                            for agent_id in self.agents
-                        }
+                        self._gateway_final_reports = observations.final_reports(
+                            self.markets, agent_ids=self.agents
+                        )
             if not controller.completed:
                 raise RuntimeError("Trading tick did not complete every phase")
             self.current_time += 1
